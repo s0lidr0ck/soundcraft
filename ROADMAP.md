@@ -1,8 +1,8 @@
 # SoundCraft roadmap
 
-**Stage: pre-alpha** · next: alpha, ~5% and ~110–180 h away (the alpha gate's three failing workflows)
+**Stage: pre-alpha** · next: alpha, ~5% and ~70–110 h away (the alpha gate's three failing workflows)
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-11-27 · **Change:** trivial (Languages table: Spanish full; previously trivial: French and Spanish partial; previously minor: long takes kept whole; previously minor: room tone fill, strict external-WAV AAF import and MIDI input in the progress log; previously trivial: Frequency Shifter plugin, Command-click target priority and cursor, Command-click automation points, plugin editors on Linux/X11, Cancel Zoom Toggle, side panels in dock columns, Auto Pan stereo balance, Alt-click returns a plugin parameter to its default, Clip List Auto Rename, Strip Silence rectangles, Strip Silence Rename, Strip Silence Extract and Separate, Clip Looping dialog, AudioSuite Vari-Fi speed ramps, Auto Pan plugin, Subharmonic plugin, Ring Modulator plugin, Float32 file headroom) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-12-08 · **Last updated:** 2026-12-08 · **Change:** minor (Upcoming in phases, fundamentals first; alpha ~70–110 h with AAF/OMF on craft-aaf; previously trivial: Languages table: Spanish full; previously trivial: French and Spanish partial; previously minor: long takes kept whole; previously minor: room tone fill, strict external-WAV AAF import and MIDI input in the progress log; previously trivial: Frequency Shifter plugin, Command-click target priority and cursor, Command-click automation points, plugin editors on Linux/X11, Cancel Zoom Toggle, side panels in dock columns, Auto Pan stereo balance, Alt-click returns a plugin parameter to its default, Clip List Auto Rename, Strip Silence rectangles, Strip Silence Rename, Strip Silence Extract and Separate, Clip Looping dialog, AudioSuite Vari-Fi speed ramps, Auto Pan plugin, Subharmonic plugin, Ring Modulator plugin, Float32 file headroom) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 SoundCraft is a clean-room, pure-Rust digital audio workstation that aims at full parity with
 Avid Pro Tools, and then beyond it: faster, open, scriptable and agent-controllable. This page is
@@ -20,8 +20,8 @@ menu checklist).
 | **Ready for real work** | **~40 %** | estimated, weighted by dimension |
 | Mainstream practitioner (tracking/mixing engineer) | **~36 %** | estimated: 50.6 % weekly-area depth × 0.90 interaction × 0.92 stability × 0.85 file exchange ([how](docs/target-app-parity.md#mainstream-practitioner-and-essentials-user)) |
 | Essentials user (song or podcast, defaults) | **~57 %** | estimated: 72.4 % core-feature depth × 0.90 launch/stability × 0.90 discoverability × 0.97 files ([how](docs/target-app-parity.md#mainstream-practitioner-and-essentials-user)) |
-| Remaining to alpha | **~110–180 Opus 5.5 agent-hours** (the failing gate rows) | estimated, calibrated on PR history |
-| Remaining to beta | **~350–570 Opus 5.5 agent-hours** (includes the alpha work; ~60–70 % parallelizable) | estimated |
+| Remaining to alpha | **~70–110 Opus 5.5 agent-hours** (the failing gate rows) | estimated, calibrated on PR history |
+| Remaining to beta | **~325–520 Opus 5.5 agent-hours** (includes the alpha work; ~60–70 % parallelizable) | estimated |
 | Remaining to full parity | **~950–1,450 Opus 5.5 agent-hours** | estimated |
 
 | Audience | Ready % | Agent-hours to ~95 % | Work that dominates |
@@ -102,15 +102,25 @@ Other languages shipped: Spanish complete (fixed UI strings and engine errors, n
 
 ## Upcoming
 
-Ranked; the alpha gate, the alpha checklist and the beta plan are in [docs/roadmap.md](docs/roadmap.md).
+Fundamentals first, in phases; the alpha gate, the phases and the beta plan are in
+[docs/roadmap.md](docs/roadmap.md#current-focus). Before new work on an item, review its open pull
+requests and finish or take over a stale one.
 
-1. **Alpha blocker:** audio interfaces: device and buffer-size choice, duplex stream, ASIO (G-01). 35–55 h.
-2. **Alpha blocker:** MIDI devices: keyboard input, live play and recording are in (checked on Linux only; macOS and Windows type-checked, none on FreeBSD or the web); output, clock and loop/merge recording remain (G-02). 12–22 h.
-3. **Alpha blocker:** complete AAF/OMF interchange (G-03): strict external-WAV AAF import works; AAF export and OMF import/export remain. 50–90 h.
-4. macOS plugin entitlement (#153), then AU editors and embedded CLAP editors on macOS (G-05). 1 h for the entitlement (needed for the mix row), then 10–15 h.
-5. Land the open bug-fix PRs and clear the correctness backlog (G-04). 15–25 h.
-6. PR CI running `cargo xtask ci` on three OSes (G-14). 5–10 h.
-7. Fidelity harness against Pro Tools (G-07). 20–30 h.
+Phase 1, the alpha gate:
+
+1. **Audio interfaces** (G-01): duplex stream on one clock, mix block following the device
+   buffer, channel routing, latency compensation. 25–40 h.
+2. **MIDI devices** (G-02): check input on macOS and Windows; output, thru, loop and merge
+   recording. 12–22 h.
+3. **AAF/OMF interchange on `craft-aaf`** (G-03): one session mapping gives import and export of
+   both formats. 30–50 h.
+4. **macOS plugin entitlement** (#153): confirm on a signed build. 1 h.
+
+Phase 2, trust: the open bug-fix PRs and correctness backlog (G-04), streaming sources from disk
+(G-06), the fidelity harness (G-07), AU and embedded CLAP editors on macOS (G-05), MP3/AAC/Opus
+bounce through `craft-audio` (G-21).
+
+Phase 3, depth: sync, sidechain, built-in plugins, UI feel, languages, then everything else.
 
 ## Robustness
 
@@ -193,6 +203,7 @@ mutated and truncated movies. Field reports from the first public week are track
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-08 | minor | Upcoming rewritten as phases, fundamentals first: the alpha gate, then trust, then depth. Alpha ~110–180 → ~70–110 h and beta ~350–570 → ~325–520 h: AAF/OMF build on `craft-aaf`, PR CI already runs the gate on three OSes. Readiness not re-measured |
 | 2026-11-27 | trivial | Languages table: Spanish catalog complete with native-speaker review. Estimates unchanged |
 | 2026-11-24 | trivial | Languages table: French and Spanish catalogs, partial (≈ 62 %), PR #143. Estimates unchanged |
 | 2026-11-22 | minor | Languages table: Simplified Chinese (zh-Hans) covers the fixed UI strings through the `locales/zh-Hans` catalog, with a Han system-font fallback and an OFL web subset; needs native review. Localization estimate 70–110 → 55–90 h |
