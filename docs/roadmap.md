@@ -16,32 +16,47 @@ Before starting an item, look for an open pull request on it: review it, and if 
 ask its author and take it over after 24 hours (craft-contrib `standards/claims.md`), keeping their
 commits and credit.
 
-### Phase 1: pass the alpha gate (≈ 70–115 h)
+### Phase 1: pass the alpha gate (≈ 70–120 h)
 
-1. **Audio interfaces** (G-01): one duplex stream on one clock, the mix block following the device
+1. **Recording without feedback** (G-01, #42): an armed track must not play its live input when
+   input monitoring is off, so a USB microphone records without feedback and echo. Open pull
+   requests: #1677, #1343. ≈ 2–4 h.
+2. **Audio interfaces** (G-01): one duplex stream on one clock, the mix block following the device
    buffer instead of the fixed 512 samples (`crates/playback/src/lib.rs`), input and output channel
    routing in I/O Setup, latency reporting and record-offset compensation. Hardware checks on
    macOS, Windows and Linux. ≈ 25–40 h.
-2. **MIDI devices** (G-02): check input on macOS and Windows (the gate row), then MIDI output to
+3. **MIDI devices** (G-02): check input on macOS and Windows (the gate row), then MIDI output to
    external gear, thru, and loop and merge recording. MIDI clock out is part of G-11. ≈ 12–22 h.
-3. **Session interchange on craft-libs** (G-03): map the session onto `craft-aaf`'s composition
-   model once and get AAF and OMF, import and export, from the same code. Gain, fades, embedded
-   essence and split channels come with the model. The writer lives in craft-libs; SoundCraft
-   keeps only the mapping and its commands. ≈ 30–50 h.
-4. **macOS plugin hosting** (G-05): confirm the entitlement fix (#153) on a signed build with a
+4. **Session interchange on craft-libs** (G-03): AAF and OMF come from `craft-aaf`, where the
+   turnover reader, file-package identity and embedded PCM preview are in progress, with SoundCraft
+   wiring in #1953. Review and land that work rather than start a second import. Then map the
+   session onto `craft-aaf`'s composition model for export, so AAF and OMF go both ways from the
+   same code. SoundCraft keeps only the mapping and its commands. ≈ 30–50 h.
+5. **macOS plugin hosting** (G-05): confirm the entitlement fix (#153) on a signed build with a
    third-party VST3. ≈ 1 h; AU editors and embedded CLAP editors follow in Phase 2.
+
+Phase 1 serves music and post-production alike. For sound mixers working on film and TV, it is
+also the start of the post-production track below.
 
 ### Phase 2: trust (≈ 75–120 h)
 
-5. **Correctness backlog** (G-04): land or close the open bug-fix pull requests, then fix the
+6. **Correctness backlog** (G-04): land or close the open bug-fix pull requests, then fix the
    remaining open bugs in features counted as done. Each fix comes with a test that failed without
    it. ≈ 25–40 h.
-6. **Long sessions** (G-06): stream sources from disk instead of decoding them whole. ≈ 15–25 h.
-7. **Fidelity harness** (G-07): null tests and plugin responses against reference renders, and the
+7. **Long sessions** (G-06): stream sources from disk instead of decoding them whole. ≈ 15–25 h.
+8. **Fidelity harness** (G-07): null tests and plugin responses against reference renders, and the
    fixes they find. ≈ 20–30 h.
-8. **Plugin editors on macOS** (G-05): AU views and embedded CLAP editors. ≈ 9–14 h.
-9. **Compressed export** (G-21): bounce to MP3, AAC/M4A and Opus through `craft-audio`'s encoders
+9. **Plugin editors on macOS** (G-05): AU views and embedded CLAP editors. ≈ 9–14 h.
+10. **Compressed export** (G-21): bounce to MP3, AAC/M4A and Opus through `craft-audio`'s encoders
    (its `encode` feature), which already exist. ≈ 5–10 h.
+
+### Post-production track
+
+Sound mixers use SoundCraft on films, so their path is planned beside the music one, in the same
+phases: AAF and OMF in and out with handles, fades and clip gain (Phase 1); picture and timecode
+locked to the session, and media found by identity through the optional media database (Phase 2);
+stems and deliverables with loudness targets and true-peak ceilings (#1478), then external sync
+(G-11), video depth (G-17) and immersive delivery (G-12) (Phase 3).
 
 ### Phase 3: depth (beta and after)
 
@@ -49,21 +64,6 @@ Sync (G-11), sidechain and plugin sandboxing (G-13), built-in plugin essentials 
 feel pass (G-19), the 8 Pro Tools languages (G-09), then control surfaces, immersive, Elastic
 Audio depth, session templates, video depth, speech-to-text and notation (G-10, G-12, G-15–G-18,
 G-20).
-
-### Open pull requests on the phases (2026-12-08)
-
-Of the 371 open pull requests, these touch Phase 1 and Phase 2 items. Review them before starting
-new work on the same item; numbers are `storytold/soundcraft` pull requests.
-
-| Item | Recent (review) | Older, opened by mid-November (check activity; if quiet, ask the author, then take over) |
-|---|---|---|
-| G-01 audio interfaces | #2115, #2114, #2113, #2112, #2077, #2025, #1963, #1966, #1785, #1784, #1783, #1778, #1777, #1776, #1775, #1769, #1768, #1766, #1765, #1749, #1737, #1736, #1735, #1717, #1634 | #1034 (callback-sized mix blocks), #490 (input ring on the devices' clocks), #491 (JACK, PipeWire), #808, #807, #424, #206 |
-| G-02 MIDI devices | #2099, #2076, #2075, #2071, #2070, #2067, #1994, #1846, #1844, #1843 | #1085 (overlaps landed MIDI input), #182 |
-| G-03 AAF/OMF | #1953 (embedded PCM through the shared reader) | — |
-| G-04 correctness | #2096, #2057, #2024, #1995, #1743 and the other `fix` pull requests | #815, #811, #810, #961, #956, #348 |
-| G-05 macOS plugin editors | — | #1050 and #687 (two AU editor views; one should close), #1048 (embedded CLAP) |
-| G-06 long sessions | #1645 (long WAV and AIFF from disk), #2082 (decoded-audio budget) | — |
-| G-11 sync (Phase 3) | — | #1669, #1663, #1662 |
 
 ### Shared code in craft-libs
 
@@ -155,7 +155,7 @@ There is no `cargo xtask scorecard` in this repo; the measured number is `cargo 
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-08 | minor | Current focus rewritten as three phases, fundamentals first (alpha gate, then trust, then depth); open pull requests are reviewed or taken over before new work, with a table of the open ones per item; shared format code goes in craft-libs. G-03 and M13 on `craft-aaf`, which reads and writes AAF and OMF: G-03 50–90 → 30–50 h, alpha remaining ~110–180 → ~70–110 h. G-21 on `craft-audio`'s encoders moves into Phase 2 |
+| 2026-12-08 | minor | Current focus rewritten as three phases, fundamentals first (alpha gate, then trust, then depth); open pull requests are reviewed or taken over before new work; recording without feedback (#42) added to Phase 1; a post-production track for sound mixers; AAF/OMF builds on the craft-libs work in progress (#1953); shared format code goes in craft-libs. G-03 and M13 on `craft-aaf`, which reads and writes AAF and OMF: G-03 50–90 → 30–50 h, alpha remaining ~110–180 → ~70–110 h. G-21 on `craft-audio`'s encoders moves into Phase 2 |
 | 2026-11-27 | trivial | M15: Spanish catalog complete (UI strings and engine errors, native-speaker review). Estimates unchanged |
 | 2026-11-24 | trivial | M15: French and Spanish catalogs (partial, ≈ 62 %) on the `localization` layer (#143). Estimates unchanged |
 | 2026-11-22 | trivial | M15: the zh-Hans catalog covers the fixed UI strings, with a Han font fallback on the desktop and an OFL web subset; native review still pending |

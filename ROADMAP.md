@@ -108,17 +108,22 @@ requests and finish or take over a stale one.
 
 Phase 1, the alpha gate:
 
-1. **Audio interfaces** (G-01): duplex stream on one clock, mix block following the device
+1. **Recording without feedback** (#42): an armed track doesn't play its live input with
+   monitoring off. 2–4 h.
+2. **Audio interfaces** (G-01): duplex stream on one clock, mix block following the device
    buffer, channel routing, latency compensation. 25–40 h.
-2. **MIDI devices** (G-02): check input on macOS and Windows; output, thru, loop and merge
+3. **MIDI devices** (G-02): check input on macOS and Windows; output, thru, loop and merge
    recording. 12–22 h.
-3. **AAF/OMF interchange on `craft-aaf`** (G-03): one session mapping gives import and export of
-   both formats. 30–50 h.
-4. **macOS plugin entitlement** (#153): confirm on a signed build. 1 h.
+4. **AAF/OMF interchange on `craft-aaf`** (G-03): land the craft-libs work in progress and #1953,
+   then one session mapping gives export of both formats. 30–50 h.
+5. **macOS plugin entitlement** (#153): confirm on a signed build. 1 h.
 
 Phase 2, trust: the open bug-fix PRs and correctness backlog (G-04), streaming sources from disk
 (G-06), the fidelity harness (G-07), AU and embedded CLAP editors on macOS (G-05), MP3/AAC/Opus
 bounce through `craft-audio` (G-21).
+
+Post-production runs beside music in every phase: interchange, picture and timecode, media by
+identity, stems and loudness-targeted deliverables.
 
 Phase 3, depth: sync, sidechain, built-in plugins, UI feel, languages, then everything else.
 
