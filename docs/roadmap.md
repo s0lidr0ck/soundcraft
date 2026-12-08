@@ -50,6 +50,21 @@ feel pass (G-19), the 8 Pro Tools languages (G-09), then control surfaces, immer
 Audio depth, session templates, video depth, speech-to-text and notation (G-10, G-12, G-15–G-18,
 G-20).
 
+### Open pull requests on the phases (2026-12-08)
+
+Of the 371 open pull requests, these touch Phase 1 and Phase 2 items. Review them before starting
+new work on the same item; numbers are `storytold/soundcraft` pull requests.
+
+| Item | Active (review) | Quiet since October or early November (ask the author, then take over) |
+|---|---|---|
+| G-01 audio interfaces | #2115, #2114, #2113, #2112, #2077, #2025, #1963, #1966, #1785, #1784, #1783, #1778, #1777, #1776, #1775, #1769, #1768, #1766, #1765, #1749, #1737, #1736, #1735, #1717, #1634 | #1034 (callback-sized mix blocks), #490 (input ring on the devices' clocks), #491 (JACK, PipeWire), #808, #807, #424, #206 |
+| G-02 MIDI devices | #2099, #2076, #2075, #2071, #2070, #2067, #1994, #1846, #1844, #1843 | #1085 (overlaps landed MIDI input), #182 |
+| G-03 AAF/OMF | #1953 (embedded PCM through the shared reader) | — |
+| G-04 correctness | #2096, #2057, #2024, #1995, #1743 and the other `fix` pull requests | #815, #811, #810, #961, #956, #348 |
+| G-05 macOS plugin editors | — | #1050 and #687 (two AU editor views; one should close), #1048 (embedded CLAP) |
+| G-06 long sessions | #1645 (long WAV and AIFF from disk), #2082 (decoded-audio budget) | — |
+| G-11 sync (Phase 3) | — | #1669, #1663, #1662 |
+
 ### Shared code in craft-libs
 
 Format, codec and media-database code that another Craft app could use goes in
@@ -140,7 +155,7 @@ There is no `cargo xtask scorecard` in this repo; the measured number is `cargo 
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-08 | minor | Current focus rewritten as three phases, fundamentals first (alpha gate, then trust, then depth); open pull requests are reviewed or taken over before new work; shared format code goes in craft-libs. G-03 and M13 on `craft-aaf`, which reads and writes AAF and OMF: G-03 50–90 → 30–50 h, alpha remaining ~110–180 → ~70–110 h. G-21 on `craft-audio`'s encoders moves into Phase 2 |
+| 2026-12-08 | minor | Current focus rewritten as three phases, fundamentals first (alpha gate, then trust, then depth); open pull requests are reviewed or taken over before new work, with a table of the open ones per item; shared format code goes in craft-libs. G-03 and M13 on `craft-aaf`, which reads and writes AAF and OMF: G-03 50–90 → 30–50 h, alpha remaining ~110–180 → ~70–110 h. G-21 on `craft-audio`'s encoders moves into Phase 2 |
 | 2026-11-27 | trivial | M15: Spanish catalog complete (UI strings and engine errors, native-speaker review). Estimates unchanged |
 | 2026-11-24 | trivial | M15: French and Spanish catalogs (partial, ≈ 62 %) on the `localization` layer (#143). Estimates unchanged |
 | 2026-11-22 | trivial | M15: the zh-Hans catalog covers the fixed UI strings, with a Han font fallback on the desktop and an OFL web subset; native review still pending |
