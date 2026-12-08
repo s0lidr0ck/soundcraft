@@ -9,8 +9,8 @@ SoundCraft house rule 15: PRs and commits must not say an agent wrote them.
   AAF on Seventy7's craft-libs work + #1953; monitoring decision; G-04 bugs from FreeDAWm). Docs only.
   Plan agreed with Seventy7: agree it with yafuce first, then PR upstream.
 - `fix/play-selection-insertion-point`: Play Edit from an insertion point plays on instead of one
-  sample. Test `play_selection_plays_on_from_an_insertion_point` (ui-egui) was NOT yet run to
-  completion. Run: `cargo test -p soundcraft-ui-egui --lib play_selection_plays_on`, then `cargo xtask ci`.
+  sample. Test `play_selection_plays_on_from_an_insertion_point` (ui-egui) passes. Not yet run:
+  the full gate `cargo xtask ci`, and the test with the fix reverted (should fail).
 
 ## Ready to post (drafts in this branch)
 - review-1343.md: request changes: keep auto-input monitoring default, put "monitor only with I"
@@ -23,7 +23,7 @@ SoundCraft house rule 15: PRs and commits must not say an agent wrote them.
 - Upstream FreeDAWm baseline fixes one PR at a time; fancy features later.
 
 ## Next
-1. Run the Play Selection test + `cargo xtask ci`; open PR upstream.
+1. Play Selection: check the test fails with the fix reverted, run `cargo xtask ci`, open PR upstream.
 2. Next small fixes (freedawm-vs-soundcraft.md list): All MIDI Notes Off is a no-op
    (ui-egui app/playback.rs `TransportRequest::AllNotesOff => {}`); stereo clip on mono track plays
    left only (mix/src/clips.rs `ch % nsrc`).
