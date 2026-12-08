@@ -18,9 +18,10 @@ commits and credit.
 
 ### Phase 1: pass the alpha gate (≈ 70–120 h)
 
-1. **Recording without feedback** (G-01, #42): an armed track must not play its live input when
-   input monitoring is off, so a USB microphone records without feedback and echo. Open pull
-   requests: #1677, #1343. ≈ 2–4 h.
+1. **Recording without feedback** (G-01, #42): an armed track plays its live input while
+   recording (`crates/mix/src/strip.rs`, Auto Input as in Pro Tools), so a USB microphone near
+   speakers records its own feedback. Give the user a way to record without hearing the input,
+   and say so where the feedback starts. Open pull requests: #1677, #1343. ≈ 2–4 h.
 2. **Audio interfaces** (G-01): one duplex stream on one clock, the mix block following the device
    buffer instead of the fixed 512 samples (`crates/playback/src/lib.rs`), input and output channel
    routing in I/O Setup, latency reporting and record-offset compensation. Hardware checks on

@@ -108,8 +108,8 @@ requests and finish or take over a stale one.
 
 Phase 1, the alpha gate:
 
-1. **Recording without feedback** (#42): an armed track doesn't play its live input with
-   monitoring off. 2–4 h.
+1. **Recording without feedback** (#42): a way to record a microphone near speakers without
+   hearing, and recording, its own feedback. 2–4 h.
 2. **Audio interfaces** (G-01): duplex stream on one clock, mix block following the device
    buffer, channel routing, latency compensation. 25–40 h.
 3. **MIDI devices** (G-02): check input on macOS and Windows; output, thru, loop and merge
