@@ -1,6 +1,6 @@
 # Where SoundCraft falls short of Pro Tools
 
-> **Last reviewed:** 2026-12-08 · **Last updated:** 2026-12-08 · **Change:** minor (G-03 and G-21 build on craft-libs; G-14: PR CI runs the gate on three OSes; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-12-08 · **Last updated:** 2026-12-08 · **Change:** minor (G-04: bugs found by comparison with FreeDAWm; G-03 and G-21 build on craft-libs; G-14: PR CI runs the gate on three OSes; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Every known shortfall, one entry each, ranked by how much it stops a Pro Tools user from doing
 real work in SoundCraft. This is the work list: pick from the top. Rows marked **alpha blocker**
@@ -148,6 +148,29 @@ automation #104 (PR #134); mix/bounce #59 (PR #131), #103 (PR #133), #152; playb
 MIDI #87, #98 (PR #125); import #89 (PR #128); CLI #95, #96 (PR #126, #127); MCP #145 (PR #146);
 web #63, #64, #136; Clip List #4 (PR #75); plugin view #6; shortcuts #7, #41;
 launch #142; Linux #45, #107.
+**Found by code comparison with FreeDAWm (2026-12-08)**, a fork that fixed these; locations
+are in SoundCraft. Not yet reproduced in the app. Each is a small pull request unless noted.
+- Playlists: a loop-record pass after the first goes on a new, empty playlist that becomes active,
+  so the rest of the track goes silent (`io/record.rs`, PR #1939 open); take numbers come from the
+  session's source count, not the track (`io.rs`, `take_no`); Insert/Cut Time move only the active
+  playlist and not the tempo map (`cmd/event.rs`, `edit.rs` `shift_from`); Coalesce to clip gain
+  changes only the active playlist (`cmd/edit_more.rs`).
+- Editing: a Shuffle trim moves automation from the clip's old end, deleting automation under a
+  crossfade partner (`edit.rs`, `follow_automation`); Trim to Selection and Trim Start/End to
+  Insertion ignore Shuffle (`cmd/edit.rs`); a crossfade on a stretched clip measures the incoming
+  handle in file samples (`edit.rs`, `b_handle`); Commit drops pan and automation
+  (`io/render.rs`); Export Clips renders the track range, not the clip alone (`io.rs`).
+- Playback and mix: Play Selection from an insertion point plays one sample
+  (`app/playback.rs`); a stereo clip on a mono track plays its left channel only
+  (`mix/src/clips.rs`); Clip Gain › Bypass erases the gain and its envelope (`cmd/clip.rs`, needs
+  a `craft-scraft-format` field); the trim lane plays with automation Off (`strip.rs`); mute is a
+  hard step, not a ramp (`strip.rs`); the main meter includes the click (`mix/src/lib.rs`).
+- MIDI: All MIDI Notes Off does nothing (`app/playback.rs`, `TransportRequest::AllNotesOff`).
+- Recording: an armed track monitors its input through the whole pass, pre- and post-roll
+  included, instead of playing its clips there (`strip.rs`, PR #1498 open).
+- Missing features rather than bugs: take lanes, swipe comping with crossfades at the joins,
+  Flatten Comp and record modes (Keep Takes as Lanes, New Playlist per Take). Larger work.
+
 - **Impact:** each one is small, but together they say "presence is not parity": an outside
   contributor found seven in one sitting (#116–#122).
 - **Estimate:** ≈ 25–40 h at 0.5–1.5 h each, plus review of the open PRs.
@@ -277,7 +300,7 @@ missing. Out of scope unless the owner decides otherwise.
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-08 | minor | G-03 builds on `craft-aaf`, which reads and writes AAF and OMF: 50–90 → 30–50 h. G-14: PR CI already runs the gate on three OSes; runtime smoke tests remain, 20–40 → 15–30 h. G-21 uses `craft-audio`'s encoders: 10–20 → 5–10 h |
+| 2026-12-08 | minor | G-04: about 20 correctness bugs found by code comparison with FreeDAWm (playlists, trims, playback, mix, MIDI); estimate unchanged until reproduced. G-03 builds on `craft-aaf`, which reads and writes AAF and OMF: 50–90 → 30–50 h. G-14: PR CI already runs the gate on three OSes; runtime smoke tests remain, 20–40 → 15–30 h. G-21 uses `craft-audio`'s encoders: 10–20 → 5–10 h |
 | 2026-11-28 | minor | G-05: library-validation and unsigned-executable-memory entitlements for the macOS app and CLI, so signed builds load third-party plugins (#153, #149); G-05 estimate ≈ 9–14 h |
 | 2026-11-25 | minor | G-01: the Playback Engine shows the current device choice after a command changes it, and Apply keeps it; a buffer size the driver does not take is reported, with the driver's range (#1757); estimates unchanged |
 | 2026-11-23 | trivial | G-04: Clip Looping Number of Loops accepts up to 1,000; crossfade remains open; estimates unchanged |
