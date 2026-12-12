@@ -1,0 +1,182 @@
+//! The Plugin Manager: what it reads, when, and where its results and warnings go.
+use egui::vec2;
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use serde_json::json;
+use soundcraft_ui_egui::{Services, SoundApp, plugin_manager};
+
+fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    h
+}
+
+fn opened(engine: soundcraft_engine::Engine) -> Harness<'static, SoundApp> {
+    let mut h = harness(SoundApp::new(engine, None, Services::default()));
+    h.state_mut().run("window.plugins", json!({})).unwrap();
+    h.run_steps(4);
+    h
+}
+
+#[test]
+fn it_opens_with_the_search_focused_and_reads_the_list_once() {
+    let mut h = opened(soundcraft_engine::Engine::default());
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(plugin_manager::search_id()));
+    let before = h.state().plugin_manager.lists_read();
+    assert!(before > 0);
+    h.run_steps(20);
+    assert_eq!(h.state().plugin_manager.lists_read(), before, "an idle window doesn't ask the engine again");
+}
+
+#[test]
+fn engine_warnings_show_in_the_window_and_the_status_line() {
+    let dir = std::env::temp_dir().join(format!("sc-plugin-manager-warn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("plugins.json"), b"{ not json").unwrap();
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.set_settings_dir(&dir);
+    let h = opened(engine);
+    assert!(h.state().ui.status.contains("plugin favorites not read"), "{}", h.state().ui.status);
+    assert!(h.state().plugin_manager.note.contains("plugin favorites not read"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hiding_a_plugin_puts_the_result_in_the_status_line_too() {
+    let mut h = opened(soundcraft_engine::Engine::default());
+    h.state_mut().ui.status = "an older result".into();
+    let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().name;
+    // The one row the search leaves, so it is drawn.
+    h.state_mut().plugin_manager.search = name.to_string();
+    h.run_steps(3);
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, &format!("Hide {name}")).click();
+    h.run_steps(4);
+    let note = h.state().plugin_manager.note.clone();
+    assert!(note.starts_with(&format!("{name} hidden")), "{note}");
+    assert_eq!(h.state().ui.status, note, "the status line has the result, not an older one");
+}
+
+#[test]
+fn reopening_by_docking_reads_the_list_again() {
+    let mut h = opened(soundcraft_engine::Engine::default());
+    h.state_mut().run("ui.dock", json!({"operation": "close", "panel": "plugins"})).unwrap();
+    h.run_steps(3);
+    assert!(!h.state().ui.show_plugins);
+    let before = h.state().plugin_manager.lists_read();
+    h.state_mut().run("ui.dock", json!({"operation": "open", "panel": "plugins"})).unwrap();
+    h.run_steps(4);
+    assert!(h.state().plugin_manager.lists_read() > before, "marks changed while it was closed are read");
+}
+
+#[test]
+fn a_search_announces_how_many_match() {
+    let mut h = opened(soundcraft_engine::Engine::default());
+    h.event(egui::Event::Text("zzzzqq".into()));
+    h.run_steps(3);
+    assert!(h.state().plugin_manager.note.contains("No plugins match"), "{}", h.state().plugin_manager.note);
+    let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().name;
+    for _ in 0..6 {
+        h.key_press(egui::Key::Backspace);
+    }
+    h.event(egui::Event::Text(name.into()));
+    h.run_steps(3);
+    assert!(
+        h.state().plugin_manager.note.contains("match") && !h.state().plugin_manager.note.contains("No plugins"),
+        "{}",
+        h.state().plugin_manager.note
+    );
+}
+
+#[test]
+fn a_plugin_command_from_elsewhere_shows_without_reopening() {
+    let mut h = opened(soundcraft_engine::Engine::default());
+    let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    let before = h.state().plugin_manager.lists_read();
+    // As an agent would, through the control channel: not through the window.
+    h.state_mut().engine.execute("plugins.set_hidden", &json!({"plugin": name.id, "value": true})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().plugin_manager.lists_read() > before, "the window read the list again");
+    h.run_steps(10);
+    let again = h.state().plugin_manager.lists_read();
+    h.run_steps(10);
+    assert_eq!(h.state().plugin_manager.lists_read(), again, "and then stays idle");
+}
+
+#[test]
+fn switching_the_filter_announces_the_new_count() {
+    let mut h = opened(soundcraft_engine::Engine::default());
+    let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().name;
+    h.event(egui::Event::Text(name.into()));
+    h.run_steps(3);
+    assert!(!h.state().plugin_manager.note.contains("No plugins"), "{}", h.state().plugin_manager.note);
+    h.state_mut().plugin_manager.show = plugin_manager::Show::Hidden;
+    h.run_steps(3);
+    assert!(h.state().plugin_manager.note.contains("No plugins match"), "{}", h.state().plugin_manager.note);
+}
+
+#[test]
+fn a_narrow_window_still_reaches_the_last_columns() {
+    let mut h = opened(soundcraft_engine::Engine::default());
+    // 320 points wide, as narrow as a side column the docking limits allow.
+    h.state_mut().run("ui.dock", json!({"operation": "moveFloating", "panel": "plugins", "rect": [10.0, 60.0, 320.0, 700.0]})).unwrap();
+    h.run_steps(4);
+    let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().name;
+    h.state_mut().plugin_manager.search = name.to_string();
+    h.run_steps(3);
+    let hide = format!("Hide {name}");
+    for _ in 0..80 {
+        if h.query_by_label_contains(&hide).is_some_and(|n| n.is_focused()) {
+            break;
+        }
+        h.key_press(egui::Key::Tab);
+        h.run_steps(2);
+    }
+    h.run_steps(3);
+    let node = h.get_by_label_contains(&hide);
+    assert!(node.is_focused(), "Tab reaches the row's Hide box");
+    let r = node.rect();
+    assert!(r.min.x >= 10.0 && r.max.x <= 330.0, "and it is scrolled into view inside the panel, not clipped: {r:?}");
+}
+
+#[test]
+fn a_narrow_window_scrolls_to_a_focused_toolbar_button() {
+    let mut h = opened(soundcraft_engine::Engine::default());
+    h.state_mut().run("ui.dock", json!({"operation": "moveFloating", "panel": "plugins", "rect": [10.0, 60.0, 320.0, 700.0]})).unwrap();
+    h.run_steps(4);
+    for _ in 0..80 {
+        if h.query_by_label_contains("Rescan all").is_some_and(|n| n.is_focused()) {
+            break;
+        }
+        // Back from the search: the toolbar comes before it, Rescan all last.
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
+        h.run_steps(2);
+    }
+    h.run_steps(3);
+    let node = h.get_by_label_contains("Rescan all");
+    assert!(node.is_focused(), "Shift+Tab reaches Rescan all");
+    let r = node.rect();
+    assert!(r.min.x >= 10.0 && r.max.x <= 330.0, "and it is scrolled into view inside the panel: {r:?}");
+}
+
+#[test]
+fn an_outside_change_that_alters_the_rows_is_announced() {
+    let mut h = opened(soundcraft_engine::Engine::default());
+    let p = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    h.state_mut().plugin_manager.show = plugin_manager::Show::Hidden;
+    h.run_steps(2);
+    h.event(egui::Event::Text(p.name.into()));
+    h.run_steps(3);
+    assert!(h.state().plugin_manager.note.contains("No plugins match"), "{}", h.state().plugin_manager.note);
+    h.state_mut().engine.execute("plugins.set_hidden", &json!({"plugin": p.id, "value": true})).unwrap();
+    h.run_steps(4);
+    assert!(h.state().plugin_manager.note.contains("1 match"), "the live region follows the table: {}", h.state().plugin_manager.note);
+}

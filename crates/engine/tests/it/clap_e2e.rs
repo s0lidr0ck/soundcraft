@@ -127,3 +127,19 @@ fn clap_state_is_captured_stored_and_restored_before_the_first_block() {
     let half = gain_of(e.session());
     assert!((half - reference / 3.0).abs() < 1e-5, "{half} vs {}", reference / 3.0);
 }
+
+#[test]
+fn rescanning_one_plugin_of_a_format_switched_off_is_refused() {
+    install_fixture();
+    let dir = std::env::temp_dir().join(format!("sc-clap-off-rescan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut e = Engine::default();
+    e.set_settings_dir(&dir);
+    e.execute("plugins.set_format", &json!({"format": "clap", "on": false})).unwrap();
+    let err = e.execute("plugins.scan", &json!({"plugin": "clap:org.soundcraft.test.gain"})).unwrap_err();
+    assert!(err.to_string().contains("off"), "{err}");
+    e.execute("plugins.set_format", &json!({"format": "clap", "on": true})).unwrap();
+    assert!(e.execute("plugins.scan", &json!({"plugin": "clap:org.soundcraft.test.gain"})).is_ok(), "with the format on it scans");
+    let _ = std::fs::remove_dir_all(&dir);
+}

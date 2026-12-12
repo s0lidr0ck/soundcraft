@@ -93,12 +93,23 @@ pub struct PluginEntry {
     pub category: &'static str,
     /// Empty when the plugin reports none (built-in plugins go with the app's version).
     pub version: String,
+    /// The file a CLAP or VST3 plugin was read from; none for built-in plugins and Audio Units.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// Every plugin the engine knows about now: the built-in ones, then hosted ones. Hosted lists
 /// come from the hosts' last scan; with `scan` a host that hasn't scanned yet scans now (which
 /// loads every plugin binary, so it can take a while).
 pub fn entries(scan: bool) -> Vec<PluginEntry> {
+    entries_with(scan, |_| true)
+}
+
+/// [`entries`], scanning only the formats `on` lets scan (a format switched off is never scanned; what an earlier
+/// scan found is still listed, for the caller to leave out).
+pub fn entries_with(scan: bool, on: impl Fn(Format) -> bool) -> Vec<PluginEntry> {
+    let scan_clap = scan && on(Format::Clap);
+    let scan_vst3 = scan && on(Format::Vst3);
     let kind = |instrument: bool| if instrument { Kind::Instrument } else { Kind::Effect };
     let mut out: Vec<PluginEntry> = soundcraft_dsp::plugins()
         .iter()
@@ -110,9 +121,10 @@ pub fn entries(scan: bool) -> Vec<PluginEntry> {
             kind: kind(p.is_instrument),
             category: category_id(p.category),
             version: String::new(),
+            path: None,
         })
         .collect();
-    let clap = if scan { soundcraft_clap_host::scan() } else { soundcraft_clap_host::cached().unwrap_or_default() };
+    let clap = if scan_clap { soundcraft_clap_host::scan() } else { soundcraft_clap_host::cached().unwrap_or_default() };
     out.extend(clap.into_iter().map(|d| PluginEntry {
         id: d.id,
         name: d.name,
@@ -121,8 +133,9 @@ pub fn entries(scan: bool) -> Vec<PluginEntry> {
         kind: kind(d.is_instrument),
         category: category_id(d.category),
         version: d.version,
+        path: Some(d.path.display().to_string()),
     }));
-    let vst3 = if scan { soundcraft_vst3_host::scan() } else { soundcraft_vst3_host::cached().unwrap_or_default() };
+    let vst3 = if scan_vst3 { soundcraft_vst3_host::scan() } else { soundcraft_vst3_host::cached().unwrap_or_default() };
     out.extend(vst3.into_iter().map(|d| PluginEntry {
         id: d.id,
         name: d.name,
@@ -131,6 +144,7 @@ pub fn entries(scan: bool) -> Vec<PluginEntry> {
         kind: kind(d.is_instrument),
         category: category_id(d.category),
         version: d.version,
+        path: Some(d.path.display().to_string()),
     }));
     // Listing Audio Units only reads the system's component list; no plugin code is loaded.
     out.extend(soundcraft_au_host::scan().into_iter().map(|d| PluginEntry {
@@ -141,6 +155,7 @@ pub fn entries(scan: bool) -> Vec<PluginEntry> {
         kind: kind(d.is_instrument),
         category: category_id(d.category),
         version: d.version,
+        path: None,
     }));
     out
 }
@@ -151,7 +166,23 @@ pub fn entries(scan: bool) -> Vec<PluginEntry> {
 pub struct SavedMarks {
     favorites: BTreeSet<String>,
     hidden: BTreeSet<String>,
+    /// Hosted plugins the user has seen listed: the rest are new.
+    seen: BTreeSet<String>,
+    /// Formats switched off (`clap`, `vst3`, `au`): not scanned, and their plugins not offered.
+    formats_off: BTreeSet<String>,
+    /// Folders scanned on top of the standard ones, as `<format>:<path>`.
+    folders: BTreeSet<String>,
+    /// How the plugin windows show their lists, as `<setting>=<value>` (see [`VIEW_SETTINGS`]).
+    views: BTreeSet<String>,
+    /// The plugins inserted lately, newest first, at most [`RECENT_CAP`].
+    recent: Vec<String>,
 }
+
+/// How many recently inserted plugins are kept.
+pub const RECENT_CAP: usize = 20;
+
+/// The view settings the plugin windows keep, each with its values; the first is the default.
+pub const VIEW_SETTINGS: [(&str, &[&str]); 2] = [("slot_group", &["category", "maker", "az"]), ("slot_view", &["list", "grid"])];
 
 impl SavedMarks {
     pub fn is_favorite(&self, id: &str) -> bool {
@@ -162,10 +193,46 @@ impl SavedMarks {
         self.hidden.contains(id)
     }
 
+    pub fn is_seen(&self, id: &str) -> bool {
+        self.seen.contains(id)
+    }
+
+    /// Is the format switched on? Built-in plugins always are.
+    pub fn format_on(&self, format: Format) -> bool {
+        !self.formats_off.contains(format.id())
+    }
+
+    /// The folders added for a format, in the order they sort.
+    pub fn folders(&self, format: Format) -> Vec<PathBuf> {
+        let prefix = format!("{}:", format.id());
+        self.folders.iter().filter_map(|f| f.strip_prefix(&prefix)).map(PathBuf::from).collect()
+    }
+
+    /// The plugins inserted lately, newest first.
+    pub fn recent(&self) -> &[String] {
+        &self.recent
+    }
+
+    fn note_recent(&mut self, id: &str) {
+        self.recent.retain(|r| r != id);
+        self.recent.insert(0, id.to_string());
+        self.recent.truncate(RECENT_CAP);
+    }
+
+    /// A view setting's value: the one chosen, else its default.
+    pub fn view(&self, setting: &str) -> Option<&'static str> {
+        let (_, values) = VIEW_SETTINGS.iter().find(|(s, _)| *s == setting)?;
+        values.iter().copied().find(|v| self.views.contains(&format!("{setting}={v}"))).or_else(|| values.first().copied())
+    }
+
     fn has(&self, mark: Mark, id: &str) -> bool {
         match mark {
             Mark::Favorite => self.is_favorite(id),
             Mark::Hidden => self.is_hidden(id),
+            Mark::Seen => self.is_seen(id),
+            Mark::FormatOff => self.formats_off.contains(id),
+            Mark::Folder => self.folders.contains(id),
+            Mark::View => self.views.contains(id),
         }
     }
 
@@ -173,6 +240,10 @@ impl SavedMarks {
         let set = match mark {
             Mark::Favorite => &mut self.favorites,
             Mark::Hidden => &mut self.hidden,
+            Mark::Seen => &mut self.seen,
+            Mark::FormatOff => &mut self.formats_off,
+            Mark::Folder => &mut self.folders,
+            Mark::View => &mut self.views,
         };
         if *value {
             set.insert(id.clone());
@@ -187,6 +258,14 @@ impl SavedMarks {
 pub enum Mark {
     Favorite,
     Hidden,
+    /// A hosted plugin the user has seen listed.
+    Seen,
+    /// A format switched off; the id is the format's.
+    FormatOff,
+    /// An added folder; the id is `<format>:<path>`.
+    Folder,
+    /// A view setting's value; the id is `<setting>=<value>`.
+    View,
 }
 
 /// The user's marks on the catalog: `plugins.json` in the settings folder, plus any change this
@@ -208,6 +287,11 @@ pub struct PluginMarks {
     /// Changes this run couldn't save (no folder, a folder the roots leave out, a failed write),
     /// laid over the file's marks for the rest of the run.
     unsaved: Vec<(Mark, String, bool)>,
+    /// The recent list as this run has it, when the last insert couldn't be saved to the file.
+    unsaved_recent: Option<Vec<String>>,
+    /// Counts the changes made through this engine (marks, settings, recent inserts, scans), so a window can tell
+    /// that a command from elsewhere changed what it shows.
+    changes: u64,
 }
 
 impl PluginMarks {
@@ -296,7 +380,20 @@ impl PluginMarks {
         for change in &self.unsaved {
             marks.apply(change);
         }
+        if let Some(recent) = &self.unsaved_recent {
+            marks.recent.clone_from(recent);
+        }
         marks
+    }
+
+    /// How many changes went through this engine: compare two reads to see whether anything changed between them.
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    /// Counts a change made outside the marks (a scan).
+    pub fn touch(&mut self) {
+        self.changes += 1;
     }
 
     /// Is there a settings folder to keep the marks in?
@@ -311,7 +408,44 @@ impl PluginMarks {
 
     /// [`Self::saved`], for a call that could (`readable`) or could not read the folder.
     pub fn saved_as(&self, readable: bool) -> bool {
-        self.dir.is_some() && readable && self.readable && self.unsaved.is_empty()
+        self.dir.is_some() && readable && self.readable && self.unsaved.is_empty() && self.unsaved_recent.is_none()
+    }
+
+    /// Puts a plugin first in the recent list and saves it, holding the lock file; when the file can't be written
+    /// the list still holds for this run, and the reason comes back.
+    pub fn note_recent(&mut self, id: &str) -> Result<(), String> {
+        self.changes += 1;
+        let saved = (|| {
+            let Some(dir) = self.dir.clone() else { return Err("no settings folder".to_string()) };
+            let _lock = SaveLock::take(&dir)?;
+            if let (Some(note), _) = self.read(true, true) {
+                return Err(note);
+            }
+            if !self.readable {
+                return Err(format!("{} is outside the folders this session may use", dir.display()));
+            }
+            let mut next = self.disk.clone();
+            // Inserts this run couldn't save come first, as they did when made, then the file's.
+            if let Some(unsaved) = &self.unsaved_recent {
+                let mut recent = unsaved.clone();
+                recent.extend(next.recent.iter().filter(|r| !unsaved.contains(r)).cloned());
+                next.recent = recent;
+            }
+            next.note_recent(id);
+            self.write(&dir, next).map_err(|r| match r {
+                Refusal::NotSaved(why) => why,
+                Refusal::Refused => String::new(),
+            })
+        })();
+        match &saved {
+            Ok(()) => self.unsaved_recent = None,
+            Err(_) => {
+                let mut now = self.current();
+                now.note_recent(id);
+                self.unsaved_recent = Some(now.recent);
+            }
+        }
+        saved
     }
 
     /// Sets one mark (`None` toggles it), then, holding the lock file, writes the file as it is
@@ -320,7 +454,10 @@ impl PluginMarks {
     /// mark may only be cleared (a plugin the catalog doesn't know). When the file can't be
     /// written the change still holds for this run, and the reason comes back.
     pub fn set(&mut self, mark: Mark, id: &str, value: Option<bool>, may_mark: bool) -> SetOutcome {
+        self.changes += 1;
         let pending = self.unsaved.iter().position(|(m, i, _)| *m == mark && i == id).map(|at| self.unsaved.remove(at));
+        // A toggle of a mark this run couldn't save flips that mark, not the file's.
+        let value = value.or_else(|| pending.as_ref().map(|(_, _, v)| !*v));
         let (value, saved) = match self.write_through(mark, id, value, may_mark) {
             Ok(v) => (v, Ok(())),
             Err(Refusal::Refused) => {
@@ -328,9 +465,10 @@ impl PluginMarks {
                 return SetOutcome::Refused;
             }
             Err(Refusal::NotSaved(why)) => {
-                // Decided from the marks in force this run: the file's, if read, and this run's.
+                // Decided from the marks in force for this call: the file's, if it may read them, and this run's.
                 self.unsaved.extend(pending);
-                let now = self.current().has(mark, id);
+                let readable = self.dir.as_ref().is_some_and(|d| crate::file_access::check_read(d.join(PREFS_FILE)).is_ok());
+                let now = self.current_as(readable).has(mark, id);
                 let value = value.unwrap_or(!now);
                 if value && !may_mark {
                     return SetOutcome::Refused;
@@ -359,6 +497,48 @@ impl PluginMarks {
         }
         let mut next = self.disk.clone();
         next.apply(&(mark, id.to_string(), value));
+        self.write(&dir, next)?;
+        Ok(value)
+    }
+
+    /// Sets one mark on many ids at once, in one save (marking every listed plugin seen). When the file can't be
+    /// written the change still holds for this run, and the reason comes back.
+    pub fn set_each(&mut self, mark: Mark, ids: &[String], value: bool) -> Result<(), String> {
+        let changes: Vec<(String, bool)> = ids.iter().map(|id| (id.clone(), value)).collect();
+        self.set_changes(mark, &changes)
+    }
+
+    /// Sets each listed mark to its own value, all in one save (a view setting: the chosen value on, the others
+    /// off). When the file can't be written the changes still hold for this run, and the reason comes back.
+    pub fn set_changes(&mut self, mark: Mark, changes: &[(String, bool)]) -> Result<(), String> {
+        self.changes += 1;
+        self.unsaved.retain(|(m, i, _)| !(*m == mark && changes.iter().any(|(id, _)| id == i)));
+        let saved = (|| {
+            let Some(dir) = self.dir.clone() else { return Err("no settings folder".to_string()) };
+            let _lock = SaveLock::take(&dir)?;
+            if let (Some(note), _) = self.read(true, true) {
+                return Err(note);
+            }
+            if !self.readable {
+                return Err(format!("{} is outside the folders this session may use", dir.display()));
+            }
+            let mut next = self.disk.clone();
+            for (id, value) in changes {
+                next.apply(&(mark, id.clone(), *value));
+            }
+            self.write(&dir, next).map_err(|r| match r {
+                Refusal::NotSaved(why) => why,
+                Refusal::Refused => String::new(),
+            })
+        })();
+        if saved.is_err() {
+            self.unsaved.extend(changes.iter().map(|(id, value)| (mark, id.clone(), *value)));
+        }
+        saved
+    }
+
+    /// Writes `next` as the file, beside its final name and moved over it. The caller holds the save lock.
+    fn write(&mut self, dir: &Path, next: SavedMarks) -> Result<(), Refusal> {
         // Compact, and never larger than a reader accepts.
         let text = serde_json::to_string(&next).map_err(|e| Refusal::NotSaved(e.to_string()))?;
         if text.len() as u64 > MAX_PREFS_BYTES {
@@ -372,7 +552,7 @@ impl PluginMarks {
         crate::io::replace_file(&tmp, &path, text.as_bytes()).map_err(|e| Refusal::NotSaved(e.to_string()))?;
         self.disk = next;
         self.content = Some(hash(text.as_bytes()));
-        Ok(value)
+        Ok(())
     }
 }
 
@@ -412,7 +592,11 @@ fn hash(bytes: &[u8]) -> u64 {
 fn unusable(path: &Path) -> bool {
     match crate::io::file_stamp(path) {
         Ok(Some((len, _))) if len > MAX_PREFS_BYTES => true,
-        Ok(Some(_)) => read_capped(path).map_or(true, |b| serde_json::from_slice::<SavedMarks>(&b).is_err()),
+        // Only a file that grew too large or isn't the marks' JSON: one that can't be read now is left where it is.
+        Ok(Some(_)) => match read_capped(path) {
+            Ok(b) => serde_json::from_slice::<SavedMarks>(&b).is_err(),
+            Err(e) => e == too_large(),
+        },
         _ => false,
     }
 }
@@ -450,6 +634,13 @@ impl SaveLock {
             pause = (pause * 2).min(std::time::Duration::from_millis(50));
         }
     }
+}
+
+/// Gives the CLAP and VST3 hosts the folders the user added. Nothing is scanned unless a host has scanned before
+/// (then a new folder is scanned and a removed one's plugins leave the list).
+pub fn sync_hosts(marks: &SavedMarks) {
+    soundcraft_clap_host::set_search_dirs(marks.folders(Format::Clap));
+    soundcraft_vst3_host::set_search_dirs(marks.folders(Format::Vst3));
 }
 
 /// How sure the catalog is of a plugin id.

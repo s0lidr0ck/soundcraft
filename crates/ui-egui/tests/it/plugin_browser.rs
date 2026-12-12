@@ -1,11 +1,12 @@
-//! The Plugins window, driven by keyboard: search, move down the list, insert, mark, and the messages it shows.
+//! The Plugin Browser, driven by keyboard: search, move down the list, insert, mark, and what it announces.
 use egui::{Event, Key, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp, plugin_browser};
+use soundcraft_ui_egui::plugin_browser::{self, Side};
+use soundcraft_ui_egui::{Services, SoundApp};
 
-fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
+pub(crate) fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
     let mut h =
         Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
@@ -19,107 +20,118 @@ fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
     h
 }
 
-fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
+pub(crate) fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
     h.key_press(key);
     h.run_steps(2);
 }
 
-/// An app with one audio track, selected, and the Plugins window open.
-fn opened(select: bool) -> Harness<'static, SoundApp> {
+/// An app with one audio track named Voice, selected or not.
+pub(crate) fn app(select: bool) -> SoundApp {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap_or(1);
-    if select {
-        app.run("edit.select", json!({"tracks": [t], "start": 0, "end": 48_000})).unwrap();
-    } else {
-        app.run("edit.select", json!({"tracks": [], "start": 0, "end": 0})).unwrap();
-    }
-    let mut h = harness(app);
-    h.state_mut().run("window.plugins", json!({})).unwrap();
+    let tracks = if select { json!([t]) } else { json!([]) };
+    app.run("edit.select", json!({"tracks": tracks, "start": 0, "end": 48_000})).unwrap();
+    app
+}
+
+/// The browser open on every plugin.
+fn open(mut h: Harness<'static, SoundApp>) -> Harness<'static, SoundApp> {
+    h.state_mut().run("window.plugin_browser", json!({})).unwrap();
+    h.state_mut().plugin_browser.side = Side::All;
     h.run_steps(4);
     h
 }
 
-/// The engine's own list of effects, in the order the window shows them.
-fn effects() -> Vec<(String, String)> {
+fn opened(select: bool) -> Harness<'static, SoundApp> {
+    open(harness(app(select)))
+}
+
+/// An effect whose name, typed in the search, matches it alone.
+pub(crate) fn unique_effect() -> (String, String) {
     let mut e = soundcraft_engine::Engine::default();
     let v = e.execute("plugins.list", &json!({"kind": "effect"})).unwrap();
-    v["plugins"].as_array().unwrap().iter().map(|p| (p["id"].as_str().unwrap().to_string(), p["name"].as_str().unwrap().to_string())).collect()
+    let all = v["plugins"].as_array().unwrap().clone();
+    let named = |p: &serde_json::Value| p["name"].as_str().unwrap_or_default().to_lowercase();
+    all.iter()
+        .find(|p| all.iter().filter(|q| named(q).contains(&named(p))).count() == 1)
+        .map(|p| (p["id"].as_str().unwrap().to_string(), p["name"].as_str().unwrap().to_string()))
+        .expect("an effect with a name of its own")
 }
 
 fn focused(h: &Harness<'_, SoundApp>) -> Option<egui::Id> {
     h.ctx.memory(|m| m.focused())
 }
 
-#[test]
-fn the_window_opens_with_the_search_field_focused() {
-    let h = opened(true);
-    assert_eq!(focused(&h), Some(plugin_browser::search_id()), "typing filters at once");
-}
-
-#[test]
-fn enter_on_a_highlighted_effect_inserts_it_on_the_selected_track() {
-    let mut h = opened(true);
-    let (id, name) = effects()[0].clone();
-    h.event(Event::Text(name.clone()));
-    h.run_steps(3);
-    press(&mut h, Key::ArrowDown);
-    assert_eq!(focused(&h), Some(plugin_browser::row_id(&id)), "Down from the search moves focus to the first match");
-    press(&mut h, Key::Enter);
+fn voice_inserts(h: &Harness<'_, SoundApp>) -> Vec<String> {
     let s = h.state().engine.session();
-    let track = s.tracks.iter().find(|t| t.name == "Voice").unwrap();
-    assert!(track.mixer.inserts.iter().flatten().any(|i| i.plugin == id), "{name} was inserted on the selected track");
+    s.tracks.iter().find(|t| t.name == "Voice").unwrap().mixer.inserts.iter().flatten().map(|i| i.plugin.clone()).collect()
+}
+
+fn search(h: &mut Harness<'_, SoundApp>, text: &str) {
+    h.event(Event::Text(text.to_string()));
+    h.run_steps(3);
 }
 
 #[test]
-fn arrow_keys_move_focus_down_and_up_the_list_and_escape_returns_to_search() {
+fn typing_then_down_and_enter_inserts_the_match_on_the_selected_track() {
     let mut h = opened(true);
-    h.state_mut().plugin_browser.filters.kind = Some("effect".into());
-    h.run_steps(3);
-    let list = effects();
-    assert!(list.len() >= 3);
+    assert_eq!(focused(&h), Some(plugin_browser::search_id()), "typing filters at once");
+    let (id, name) = unique_effect();
+    search(&mut h, &name);
+    let note = h.state().plugin_browser.note.clone();
+    assert!(note.contains("1 match"), "the count is announced while the search keeps focus: {note}");
     press(&mut h, Key::ArrowDown);
+    assert_eq!(focused(&h), Some(plugin_browser::line_id(&id, None)), "Down from the search moves egui's focus to the match");
+    press(&mut h, Key::Enter);
+    assert_eq!(voice_inserts(&h), vec![id], "{name} was inserted on the selected track");
+}
+
+#[test]
+fn a_search_with_no_match_says_so_in_the_live_region() {
+    let mut h = opened(true);
+    search(&mut h, "zzzzqq");
+    assert!(h.state().plugin_browser.note.contains("No plugins match"), "{}", h.state().plugin_browser.note);
+}
+
+#[test]
+fn up_and_down_move_the_focus_and_escape_returns_to_the_search() {
+    let mut h = opened(true);
     press(&mut h, Key::ArrowDown);
-    assert_eq!(focused(&h), Some(plugin_browser::row_id(&list[1].0)), "the second row has egui's focus, not just a highlight");
+    let first = focused(&h).expect("a row has focus");
     press(&mut h, Key::ArrowDown);
+    let second = focused(&h).expect("a row has focus");
+    assert_ne!(first, second, "Down moves to the next row");
+    assert_ne!(second, plugin_browser::search_id());
     press(&mut h, Key::ArrowUp);
-    assert_eq!(focused(&h), Some(plugin_browser::row_id(&list[1].0)));
+    assert_eq!(focused(&h), Some(first), "Up comes back");
     press(&mut h, Key::Escape);
     assert_eq!(focused(&h), Some(plugin_browser::search_id()), "Escape goes back to the search field");
 }
 
 #[test]
-fn f_marks_the_focused_plugin_a_favorite_and_its_name_says_so() {
+fn f_marks_the_focused_plugin_and_says_so_in_the_window_and_the_status_line() {
     let mut h = opened(true);
-    h.state_mut().plugin_browser.filters.kind = Some("effect".into());
-    h.run_steps(3);
-    let list = effects();
-    let (id, name) = list[2].clone();
-    for _ in 0..3 {
-        press(&mut h, Key::ArrowDown);
-    }
-    assert_eq!(focused(&h), Some(plugin_browser::row_id(&id)));
+    let (id, name) = unique_effect();
+    search(&mut h, &name);
+    press(&mut h, Key::ArrowDown);
     press(&mut h, Key::F);
     let v = h.state_mut().engine.execute("plugins.list", &json!({"favorites": true})).unwrap();
     assert_eq!(v["plugins"][0]["id"], json!(id), "the engine has the mark, so an agent sees it too");
-    let prefix = format!("{name}, ");
-    let row = h.get_by_label_contains(&prefix);
-    let label = row.accesskit_node().label().unwrap_or_default();
-    assert!(label.starts_with(&name) && label.contains("favorite"), "the row's name starts with the plugin and states the mark: {label}");
-    assert_eq!(focused(&h), Some(plugin_browser::row_id(&id)), "focus stays on the plugin as it moves to the top");
+    let note = h.state().plugin_browser.note.clone();
+    assert!(note.starts_with(&format!("{name} is a favorite")), "{note}");
+    assert_eq!(h.state().ui.status, note, "the status line has the same result, not an older one");
+    let label = h.get_by_label_contains(&format!("{name}, ")).accesskit_node().label().unwrap_or_default();
+    assert!(label.ends_with("favorite"), "the row's name states the mark: {label}");
 }
 
 #[test]
-fn h_hides_the_focused_plugin_and_show_hidden_brings_it_back() {
+fn h_hides_the_focused_plugin() {
     let mut h = opened(true);
-    h.state_mut().plugin_browser.filters.kind = Some("effect".into());
-    h.run_steps(3);
-    let (id, name) = effects()[0].clone();
+    let (id, name) = unique_effect();
+    search(&mut h, &name);
     press(&mut h, Key::ArrowDown);
     press(&mut h, Key::H);
     assert!(h.query_by_label_contains(&format!("{name}, ")).is_none(), "a hidden plugin leaves the list");
-    h.state_mut().plugin_browser.filters.hidden = true;
-    h.run_steps(3);
-    assert!(h.query_by_label_contains(&format!("{name}, ")).is_some(), "Show hidden lists it again");
     let v = h.state_mut().engine.execute("plugins.list", &json!({"hidden": true})).unwrap();
     assert_eq!(v["plugins"][0]["id"], json!(id));
 }
@@ -127,12 +139,14 @@ fn h_hides_the_focused_plugin_and_show_hidden_brings_it_back() {
 #[test]
 fn insert_with_no_selected_track_says_why_instead_of_failing_quietly() {
     let mut h = opened(false);
+    let (_, name) = unique_effect();
+    search(&mut h, &name);
     press(&mut h, Key::ArrowDown);
     press(&mut h, Key::Enter);
-    let s = h.state().engine.session();
-    assert!(s.tracks.iter().all(|t| t.mixer.inserts.iter().all(Option::is_none)), "nothing was inserted");
-    assert!(h.state().plugin_browser.note.contains("nothing is selected"), "the window says why: {}", h.state().plugin_browser.note);
-    assert!(h.query_by_label_contains("nothing is selected").is_some(), "and the reason is on screen, in the live region");
+    assert!(voice_inserts(&h).is_empty(), "nothing was inserted");
+    let note = h.state().plugin_browser.note.clone();
+    assert!(note.starts_with(&format!("{name} not inserted")), "the window says why: {note}");
+    assert!(h.query_by_label_contains("not inserted").is_some(), "and the reason is on screen, in the live region");
 }
 
 #[test]
@@ -141,66 +155,24 @@ fn the_list_is_read_once_not_every_frame() {
     let before = h.state().plugin_browser.lists_read();
     h.run_steps(20);
     assert_eq!(h.state().plugin_browser.lists_read(), before, "an idle window doesn't ask the engine again");
-    h.state_mut().plugin_browser.filters.search = "eq".into();
-    h.run_steps(3);
-    assert!(h.state().plugin_browser.lists_read() > before, "a new search reads the list again");
 }
 
 #[test]
 fn engine_warnings_show_in_the_window_and_the_status_line() {
-    let dir = std::env::temp_dir().join(format!("sc-plugin-window-warn-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("sc-plugin-browser-warn-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("plugins.json"), b"{ not json").unwrap();
     let mut engine = soundcraft_engine::Engine::default();
     engine.set_settings_dir(&dir);
-    let mut h = harness(SoundApp::new(engine, None, Services::default()));
-    h.state_mut().run("window.plugins", json!({})).unwrap();
-    h.run_steps(4);
+    let h = open(harness(SoundApp::new(engine, None, Services::default())));
     assert!(h.state().ui.status.contains("plugin favorites not read"), "{}", h.state().ui.status);
     assert!(h.state().plugin_browser.note.contains("plugin favorites not read"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn the_list_is_one_tab_stop() {
-    let mut h = opened(true);
-    let first = effects_and_instruments_first(&mut h);
-    // The last control before the list.
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Scan for Plugins").focus();
-    h.run_steps(2);
-    press(&mut h, Key::Tab);
-    assert_eq!(focused(&h), Some(plugin_browser::row_id(&first)), "Tab from the filters lands on the list's first row");
-    press(&mut h, Key::Tab);
-    let rows: Vec<egui::Id> = h.state().plugin_browser.row_ids();
-    assert!(focused(&h).is_none_or(|f| !rows.contains(&f)), "a second Tab leaves the list instead of walking every row");
-}
-
-/// The first plugin the window lists with no filter.
-fn effects_and_instruments_first(h: &mut Harness<'_, SoundApp>) -> String {
-    let v = h.state_mut().engine.execute("plugins.list", &json!({})).unwrap();
-    v["plugins"][0]["id"].as_str().unwrap().to_string()
-}
-
-#[test]
-fn enter_in_the_search_moves_into_the_list_and_inserts_nothing() {
-    let mut h = opened(true);
-    h.state_mut().plugin_browser.filters.kind = Some("effect".into());
-    h.run_steps(3);
-    let (id, _) = effects()[0].clone();
-    press(&mut h, Key::Enter);
-    let inserted = |h: &Harness<'_, SoundApp>| {
-        let s = h.state().engine.session();
-        s.tracks.iter().find(|t| t.name == "Voice").unwrap().mixer.inserts.iter().flatten().count()
-    };
-    assert_eq!(inserted(&h), 0, "Enter in the search field inserts nothing");
-    assert_eq!(focused(&h), Some(plugin_browser::row_id(&id)), "it moves focus to the first result");
-    press(&mut h, Key::Enter);
-    assert_eq!(inserted(&h), 1, "Enter on the row inserts it");
-}
-
-#[test]
-fn a_mark_that_could_not_be_saved_says_why_in_the_live_region() {
+fn a_mark_that_could_not_be_saved_keeps_its_announcement_after_the_list_is_read_again() {
     // A settings folder that can't be made: its path runs through a file.
     let base = std::env::temp_dir().join(format!("soundcraft-browser-unsaved-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
@@ -208,86 +180,64 @@ fn a_mark_that_could_not_be_saved_says_why_in_the_live_region() {
     std::fs::write(base.join("a-file"), b"").unwrap();
     let mut h = opened(true);
     h.state_mut().engine.set_settings_dir(&base.join("a-file").join("settings"));
-    h.state_mut().plugin_browser.filters.kind = Some("effect".into());
-    h.run_steps(3);
-    let (_, name) = effects()[0].clone();
+    let (_, name) = unique_effect();
+    search(&mut h, &name);
     press(&mut h, Key::ArrowDown);
     press(&mut h, Key::F);
+    h.run_steps(4);
     let note = h.state().plugin_browser.note.clone();
-    assert!(note.starts_with(&name) && note.contains("for this session only"), "{note}");
+    assert!(note.starts_with(&name) && note.contains("for this session only"), "the read that followed kept the result: {note}");
     assert!(note.contains("not saved"), "the engine's reason is in the same announcement: {note}");
-    assert!(h.query_by_label_contains("for this session only").is_some(), "and it is on screen");
     let _ = std::fs::remove_dir_all(&base);
-}
-
-#[test]
-fn the_highlighted_row_is_selected_for_screen_readers_not_toggled() {
-    let mut h = opened(true);
-    h.state_mut().plugin_browser.filters.kind = Some("effect".into());
-    h.run_steps(3);
-    let list = effects();
-    press(&mut h, Key::ArrowDown);
-    press(&mut h, Key::ArrowDown);
-    let node = |h: &Harness<'_, SoundApp>, name: &str| {
-        let label = format!("{name}, ");
-        let n = h.get_by_label_contains(&label);
-        let n = n.accesskit_node();
-        (n.is_selected(), n.toggled())
-    };
-    assert_eq!(node(&h, &list[1].1), (Some(true), None), "the highlighted option is selected");
-    assert_eq!(node(&h, &list[0].1), (Some(false), None), "the others are not");
-}
-
-#[test]
-fn scan_for_plugins_is_a_named_button_in_the_tab_order() {
-    let h = opened(true);
-    let button = h.get_by_role_and_label(egui::accesskit::Role::Button, "Scan for Plugins");
-    assert!(button.accesskit_node().data().supports_action(egui::accesskit::Action::Focus), "reachable by keyboard");
-}
-
-#[test]
-fn tab_into_a_scrolled_list_lands_on_a_row_in_view_not_the_hidden_highlight() {
-    let mut h = opened(true);
-    let first = effects_and_instruments_first(&mut h);
-    // Highlight the first row, go back to the search, then scroll the list well past it.
-    press(&mut h, Key::ArrowDown);
-    assert_eq!(focused(&h), Some(plugin_browser::row_id(&first)));
-    press(&mut h, Key::Escape);
-    let list = h.get_by_role_and_label(egui::accesskit::Role::ListBox, "Plugins").accesskit_node().bounding_box().unwrap();
-    let over = egui::pos2(((list.x0 + list.x1) / 2.0) as f32, ((list.y0 + list.y1) / 2.0) as f32);
-    h.event(Event::PointerMoved(over));
-    h.event(Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point,
-        delta: vec2(0.0, -400.0),
-        modifiers: egui::Modifiers::NONE,
-        phase: egui::TouchPhase::Move,
-        source: egui::MouseWheelSource::Wheel,
-    });
-    h.run_steps(6);
-    assert_eq!(h.state().plugin_browser.highlighted.as_deref(), Some(first.as_str()), "the highlight stays on the first row");
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Scan for Plugins").focus();
-    h.run_steps(2);
-    press(&mut h, Key::Tab);
-    let at = focused(&h).expect("a row has focus");
-    assert!(h.state().plugin_browser.row_ids().contains(&at), "Tab still enters the list");
-    assert_ne!(at, plugin_browser::row_id(&first), "not the highlighted row scrolled out of view");
-    // The row Tab reached is inside the list's visible area.
-    let row = h.ctx.read_response(at).expect("the focused row was drawn").rect;
-    let list = h.get_by_role_and_label(egui::accesskit::Role::ListBox, "Plugins").accesskit_node().bounding_box().unwrap();
-    assert!(row.top() >= list.y0 as f32 - 0.5 && row.bottom() <= list.y1 as f32 + 0.5, "{row:?} is inside {list:?}");
 }
 
 #[test]
 fn a_mark_changed_meanwhile_by_an_agent_is_announced_as_the_engine_left_it() {
     let mut h = opened(true);
-    h.state_mut().plugin_browser.filters.kind = Some("effect".into());
-    h.run_steps(3);
-    let (id, name) = effects()[0].clone();
+    let (id, name) = unique_effect();
+    search(&mut h, &name);
     press(&mut h, Key::ArrowDown);
-    assert_eq!(focused(&h), Some(plugin_browser::row_id(&id)));
-    // An agent marks it while the window still shows it unmarked.
     h.state_mut().engine.execute("plugins.set_favorite", &json!({"plugin": id, "value": true})).unwrap();
     press(&mut h, Key::F);
     let note = h.state().plugin_browser.note.clone();
     assert!(note.starts_with(&format!("{name} is no longer a favorite")), "F toggled the agent's mark off, and says so: {note}");
+}
+
+#[test]
+fn recent_lists_what_was_inserted_lately() {
+    let mut h = harness(app(true));
+    let (id, name) = unique_effect();
+    h.state_mut().run("mix.insert", json!({"plugin": id})).unwrap();
+    let mut h = open(h);
+    h.state_mut().plugin_browser.side = Side::Recent;
+    h.run_steps(3);
+    assert!(h.query_by_label_contains(&format!("{name}, ")).is_some(), "{name} is in Recent");
+    assert!(h.query_by_label_contains("Nothing inserted lately").is_none());
+}
+
+#[test]
+fn reopening_by_docking_reads_marks_changed_while_closed() {
+    let mut h = opened(true);
+    let (id, name) = unique_effect();
+    h.state_mut().run("ui.dock", json!({"operation": "close", "panel": "pluginBrowser"})).unwrap();
+    h.run_steps(3);
+    assert!(!h.state().ui.show_plugin_browser);
+    h.state_mut().engine.execute("plugins.set_favorite", &json!({"plugin": id, "value": true})).unwrap();
+    h.state_mut().run("ui.dock", json!({"operation": "open", "panel": "pluginBrowser"})).unwrap();
+    h.run_steps(4);
+    let label = h.get_by_label_contains(&format!("{name}, ")).accesskit_node().label().unwrap_or_default();
+    assert!(label.ends_with("favorite"), "the reopened window shows the new mark: {label}");
+}
+
+#[test]
+fn it_opens_as_a_floating_window_and_the_window_menu_toggles_it() {
+    use soundcraft_ui_egui::docking::Panel;
+    let mut h = opened(true);
+    let layout = h.state().ui.docking.layout();
+    assert!(layout.floating.iter().any(|w| w.contains(&Panel::PluginBrowser)), "the full browser floats");
+    assert_eq!(focused(&h), Some(plugin_browser::search_id()), "with the keyboard in its search");
+    h.state_mut().run("window.plugin_browser", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(!h.state().ui.show_plugin_browser);
+    assert!(!h.state().ui.docking.layout().contains(&Panel::PluginBrowser));
 }

@@ -21,7 +21,9 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.big_counter", "Big Counter", "Window > Big Counter", Some("Cmd+3")),
     ("window.memory_locations", "Memory Locations", "Window > Memory Locations", Some("Cmd+5")),
     ("window.undo_history", "Undo History", "Window > Undo History", None),
-    ("window.plugins", "Plugins", "Window > Plugins", None),
+    ("window.plugins", "Plugin Manager", "Window > Plugin Manager", None),
+    ("window.plugin_browser", "Plugin Browser", "Window > Plugin Browser", None),
+    ("ui.plugin_slot", "Insert Plugin", "", None),
     ("window.clip_list", "Clip List", "Window > Clip List", None),
     ("window.track_list", "Track List", "View > Other Displays > Track List", None),
     ("window.clip_list_view", "Clip List", "View > Other Displays > Clip List", None),
@@ -254,8 +256,9 @@ pub fn tree() -> Vec<MenuNode> {
         insert_path(&mut roots, line);
     }
     insert_path(&mut roots, "Window > Reset Panel Layout");
-    // Our own window: every plugin, searched and filtered, with favorites and hidden plugins.
-    insert_path(&mut roots, "Window > Plugins");
+    // Our own windows: one looks after the plugins installed, the other picks plugins to use in the session.
+    insert_path(&mut roots, "Window > Plugin Manager");
+    insert_path(&mut roots, "Window > Plugin Browser");
     // Not in the observed catalog either; Pro Tools lists it right under Identify Sync Point.
     if let Some(clip) = roots.iter_mut().find(|n| n.path == "Clip") {
         let at = clip.children.iter().position(|n| n.path == "Clip > Identify Sync Point").map_or(clip.children.len(), |i| i + 1);
@@ -454,6 +457,8 @@ fn preferences_menu_enabled(app: &SoundApp) -> bool {
 fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
     let e = &app.engine.session().edit;
     match id {
+        Some("window.plugins") => app.ui.show_plugins,
+        Some("window.plugin_browser") => app.ui.show_plugin_browser,
         Some("options.loop_playback") => e.loop_playback,
         Some("options.loop_record") => e.loop_record,
         Some("options.quickpunch") => e.quickpunch,
@@ -659,6 +664,35 @@ fn wants_dialog(id: &str) -> bool {
 }
 
 /// Handle UI-layer commands. Returns None when `id` is not a UI command.
+/// `ui.plugin_slot {track?, slot}` (track defaults to the selected one) brings the docked slot panel forward to fill that empty insert slot;
+/// `{}` brings it forward aimed at no slot (an insert goes on the selected track's first free slot); `{value: false}` closes it.
+fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    if p.get("value").and_then(Value::as_bool) == Some(false) {
+        app.plugin_slot.slot = None;
+        app.ui.show_plugin_slot = false;
+        return Ok(json!({"value": false}));
+    }
+    if p.get("slot").is_none_or(Value::is_null) && p.get("track").is_none() {
+        // No slot: the docked panel comes forward aimed at none, inserting on the selected track's first free slot.
+        crate::plugin_slot::SlotPanel::open(app, None);
+        return Ok(json!({"value": true, "slot": null}));
+    }
+    let track = match p.get("track").and_then(Value::as_u64) {
+        Some(t) => soundcraft_model::TrackId(t),
+        None => *app.engine.target_tracks().first().ok_or("ui.plugin_slot: `track` required (no track is selected)")?,
+    };
+    let slot = p.get("slot").and_then(Value::as_u64).and_then(|s| usize::try_from(s).ok()).ok_or("ui.plugin_slot: `slot` required")?;
+    let t = app.engine.session().track(track).ok_or_else(|| format!("ui.plugin_slot: no track {}", track.0))?;
+    if slot >= soundcraft_model::INSERT_SLOTS {
+        return Err(format!("ui.plugin_slot: slot {slot} is out of range (0–{})", soundcraft_model::INSERT_SLOTS - 1));
+    }
+    if t.mixer.inserts.get(slot).is_some_and(Option::is_some) {
+        return Err(format!("ui.plugin_slot: slot {slot} on {} is not empty", t.name));
+    }
+    crate::plugin_slot::SlotPanel::open_for(app, track, slot);
+    Ok(json!({"value": true, "track": track.0, "slot": slot}))
+}
+
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id == "ui.agent_settings" {
         return Some(agent_settings(app, p));
@@ -671,6 +705,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     }
     if let Some(v) = crate::extra_windows::run(app, id, p) {
         return Some(Ok(v));
+    }
+    if id == "ui.plugin_slot" {
+        return Some(plugin_slot_command(app, p));
     }
     if id == "ui.audio_device" {
         return Some(crate::windows::audio_device_command(app, p));
@@ -736,6 +773,15 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.plugins" => {
             let shown = toggle(&mut app.ui.show_plugins);
             if app.ui.show_plugins {
+                app.plugin_manager.opened();
+            }
+            shown
+        }
+        "window.plugin_browser" => {
+            let shown = toggle(&mut app.ui.show_plugin_browser);
+            if app.ui.show_plugin_browser {
+                // Opened from the menu, not a slot: a pick goes to the selected track, not a slot it was opened for.
+                app.plugin_browser.target = None;
                 app.plugin_browser.opened();
             }
             shown
@@ -829,6 +875,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.show_memory_locations = false;
             app.ui.show_undo_history = false;
             app.ui.show_plugins = false;
+            app.ui.show_plugin_browser = false;
+            app.ui.show_plugin_slot = false;
             app.ui.show_session_info = false;
             app.ui.show_audio_health = false;
             app.ui.show_preferences = false;

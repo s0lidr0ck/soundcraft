@@ -11,6 +11,12 @@ pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, oc
         }
         return;
     }
+    // The full browser, aimed at this slot: what is picked there goes here.
+    if ui.button(crate::localization::text("Plugin Browser…")).clicked() {
+        app.plugin_browser.open_for(crate::plugin_browser::Target::Insert(id, slot));
+        app.ui.show_plugin_browser = true;
+        ui.close();
+    }
     if occupied {
         if ui.button(crate::localization::text("Bypass")).clicked() {
             run_pick(app, ui, "mix.insert_bypass", json!({"track": id.0, "slot": slot}));
@@ -179,11 +185,15 @@ fn favorites(ui: &mut Ui, marks: &MenuMarks, instruments: bool) -> Option<String
     list.sort_by_cached_key(|(_, name)| name.to_lowercase());
     ui.weak(crate::localization::text("Favorites"));
     let mut picked = None;
-    for (id, name) in &list {
-        if ui.button(name).clicked() {
-            picked = Some(id.clone());
+    // At most a third of the screen: a long list scrolls in place, and the menus below it stay in reach.
+    let max_h = (ui.ctx().content_rect().height() / 3.0).max(120.0);
+    egui::ScrollArea::vertical().id_salt("favorites").max_height(max_h).show(ui, |ui| {
+        for (id, name) in &list {
+            if ui.button(name).clicked() {
+                picked = Some(id.clone());
+            }
         }
-    }
+    });
     ui.separator();
     picked
 }

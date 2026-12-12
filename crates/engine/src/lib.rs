@@ -297,6 +297,12 @@ impl Engine {
         self.plugin_marks = plugin_catalog::PluginMarks::new(dir);
     }
 
+    /// Changes `plugins.*` commands (and inserts, which note recent plugins) have made through this engine. A window
+    /// that shows the catalog reads it again when this moves, whoever ran the command: a panel, a script or an agent.
+    pub fn plugin_changes(&self) -> u64 {
+        self.plugin_marks.changes()
+    }
+
     /// Hands over audio [`io::decode_import`] made off the UI thread: the next `file.import_audio`
     /// of the same file at the session's rate places it instead of reading the file again. The
     /// command still checks the path may be read. Only the few newest are kept.

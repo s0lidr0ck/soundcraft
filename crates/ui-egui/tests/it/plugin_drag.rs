@@ -1,4 +1,4 @@
-//! Dragging a plugin from the Plugins window onto an insert slot, an instrument slot or a track, and the insert and
+//! Dragging a plugin from the Plugin Browser onto an insert slot, an instrument slot or a track, and the insert and
 //! instrument menus honouring favorite and hidden marks.
 use egui::accesskit::Role;
 use egui::{Event, PointerButton, Pos2, vec2};
@@ -8,16 +8,19 @@ use serde_json::json;
 use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 fn harness(engine: soundcraft_engine::Engine, window: MainWindow) -> Harness<'static, SoundApp> {
+    harness_sized(engine, window, vec2(1600.0, 1400.0))
+}
+
+fn harness_sized(engine: soundcraft_engine::Engine, window: MainWindow, size: egui::Vec2) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(engine, None, Services::default());
     app.ui.window = window;
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1400.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(size).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     h
 }
@@ -51,12 +54,20 @@ fn drag(h: &mut Harness<'_, SoundApp>, from: Pos2, to: Pos2) {
     h.run_steps(3);
 }
 
-/// Opens the Plugins window and narrows it to the plugin named `name`, so its row is in view.
+/// Opens the Plugin Browser and types `name` into its search, so the plugin's line is in view.
 fn browse(h: &mut Harness<'_, SoundApp>, name: &str) {
-    h.state_mut().run("window.plugins", json!({})).unwrap();
+    h.state_mut().run("window.plugin_browser", json!({})).unwrap();
+    h.state_mut().plugin_browser.side = soundcraft_ui_egui::plugin_browser::Side::All;
     h.run_steps(3);
-    h.state_mut().plugin_browser.filters.search = name.to_string();
+    h.event(Event::Text(name.to_string()));
     h.run_steps(3);
+}
+
+/// The browser's list, as the screen shows it: from its search field down to the bottom of its last line.
+fn browser_list(h: &Harness<'_, SoundApp>) -> egui::Rect {
+    let b = h.get_by_role_and_label(Role::TextInput, "Search plugins and presets").accesskit_node().bounding_box().unwrap();
+    let lines = h.get_all_by_role(Role::ListBoxOption).filter_map(|n| n.accesskit_node().bounding_box()).fold(b.y1, |y, r| y.max(r.y1));
+    egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, lines as f32))
 }
 
 fn built_in(instrument: bool) -> &'static soundcraft_dsp::PluginInfo {
@@ -104,7 +115,7 @@ fn an_instrument_dropped_on_an_instrument_slot_becomes_the_instrument() {
 
 #[test]
 fn a_plugin_dropped_on_a_track_goes_into_its_first_free_insert() {
-    // Drums comes last, so its header is below the floating Plugins window.
+    // Drums comes last, so its header is below the floating Plugin Browser.
     let mut tracks: Vec<(&str, &str)> = ["Voice", "Bass", "Keys", "Pad", "Lead", "Choir"].map(|n| (n, "audio")).to_vec();
     tracks.push(("Drums", "audio"));
     let mut h = harness(engine_with(&tracks), MainWindow::Edit);
@@ -114,8 +125,8 @@ fn a_plugin_dropped_on_a_track_goes_into_its_first_free_insert() {
     let row = centre(&h, &format!("{}, ", p.name));
     // Anywhere on the track's header, even over one of its buttons: here, its mute button.
     let to = centre(&h, "Mute for Drums");
-    let panel = h.get_by_role_and_label(Role::ListBox, "Plugins").accesskit_node().bounding_box().unwrap();
-    assert!(f64::from(to.y) > panel.y1 + 40.0, "the target is clear of the Plugins window: {to:?} {panel:?}");
+    let panel = browser_list(&h);
+    assert!(!panel.expand(40.0).contains(to), "the target is clear of the browser's list: {to:?} {panel:?}");
     assert!(to.y < 1300.0, "and on screen, not scrolled under the window's bottom edge: {to:?}");
     drag(&mut h, row, to);
     let drums = h.state().engine.session().tracks.iter().find(|t| t.name == "Drums").unwrap().mixer.inserts.clone();
@@ -130,13 +141,14 @@ fn a_click_on_a_row_still_highlights_it_rather_than_starting_a_drag() {
     browse(&mut h, p.name);
     h.get_by_label_contains(&format!("{}, ", p.name)).click();
     h.run_steps(3);
-    assert_eq!(h.state().plugin_browser.highlighted.as_deref(), Some(p.id));
+    assert_eq!(h.state().plugin_browser.selected.as_deref(), Some(p.id));
     assert!(h.state().engine.session().tracks[0].mixer.inserts.iter().all(Option::is_none));
 }
 
 /// The labels of the insert menu's top level, for the first track.
 fn insert_menu(h: &mut Harness<'_, SoundApp>) -> Vec<String> {
-    h.get_by_label("Insert A for Voice").click();
+    // A right-click: a click on an empty slot opens the slot panel.
+    h.get_by_label("Insert A for Voice").click_secondary();
     h.run_steps(3);
     h.get_all_by_role(Role::Button).filter_map(|n| n.accesskit_node().label()).collect()
 }
@@ -159,6 +171,28 @@ fn the_insert_menu_lists_favorites_first_and_leaves_hidden_plugins_out() {
     h.run_steps(3);
     let names: Vec<String> = h.get_all_by_role(Role::Button).filter_map(|n| n.accesskit_node().label()).collect();
     assert!(!names.iter().any(|l| l == hid.name), "{} is hidden from {category}: {names:?}", hid.name);
+}
+
+/// With more favorites than the screen holds, the favorites scroll in their own part of the menu: the categories
+/// under them stay on screen to point at.
+#[test]
+fn with_many_favorites_the_insert_menu_still_reaches_its_categories() {
+    let mut e = engine_with(&[("Voice", "audio")]);
+    let effects: Vec<&soundcraft_dsp::PluginInfo> = soundcraft_dsp::plugins().iter().copied().filter(|p| !p.is_instrument).collect();
+    for p in &effects {
+        e.execute("plugins.set_favorite", &json!({"plugin": p.id, "value": true})).unwrap();
+    }
+    let height = 600.0;
+    let mut h = harness_sized(e, MainWindow::Mix, vec2(1600.0, height));
+    let top = insert_menu(&mut h);
+    let category = format!("{:?}", effects[0].category);
+    assert!(top.contains(&category), "the category is in the menu: {top:?}");
+    let b = h.get_by_label(&category).accesskit_node().bounding_box().unwrap();
+    assert!(b.y1 <= f64::from(height), "{category} is on screen below {} favorites: {b:?}", effects.len());
+    let before = h.query_all_by_label(effects[0].name).count();
+    h.get_by_label(&category).click();
+    h.run_steps(3);
+    assert!(h.query_all_by_label(effects[0].name).count() > before, "and opens its submenu, which lists {}", effects[0].name);
 }
 
 #[test]
@@ -253,7 +287,7 @@ fn a_hidden_plugin_found_by_a_scan_after_the_menu_opened_stays_hidden() {
     let mut e = engine_with(&[("Voice", "audio")]);
     e.set_settings_dir(&dir);
     let mut h = harness(e, MainWindow::Mix);
-    h.get_by_label("Insert A for Voice").click();
+    h.get_by_label("Insert A for Voice").click_secondary();
     h.run_steps(3);
     install_clap_fixture();
     h.get_by_label("CLAP").click();
