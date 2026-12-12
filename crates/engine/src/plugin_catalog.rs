@@ -93,12 +93,23 @@ pub struct PluginEntry {
     pub category: &'static str,
     /// Empty when the plugin reports none (built-in plugins go with the app's version).
     pub version: String,
+    /// The file a CLAP or VST3 plugin was read from; none for built-in plugins and Audio Units.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// Every plugin the engine knows about now: the built-in ones, then hosted ones. Hosted lists
 /// come from the hosts' last scan; with `scan` a host that hasn't scanned yet scans now (which
 /// loads every plugin binary, so it can take a while).
 pub fn entries(scan: bool) -> Vec<PluginEntry> {
+    entries_with(scan, |_| true)
+}
+
+/// [`entries`], scanning only the formats `on` lets scan (a format switched off is never scanned; what an earlier
+/// scan found is still listed, for the caller to leave out).
+pub fn entries_with(scan: bool, on: impl Fn(Format) -> bool) -> Vec<PluginEntry> {
+    let scan_clap = scan && on(Format::Clap);
+    let scan_vst3 = scan && on(Format::Vst3);
     let kind = |instrument: bool| if instrument { Kind::Instrument } else { Kind::Effect };
     let mut out: Vec<PluginEntry> = soundcraft_dsp::plugins()
         .iter()
@@ -110,9 +121,10 @@ pub fn entries(scan: bool) -> Vec<PluginEntry> {
             kind: kind(p.is_instrument),
             category: category_id(p.category),
             version: String::new(),
+            path: None,
         })
         .collect();
-    let clap = if scan { soundcraft_clap_host::scan() } else { soundcraft_clap_host::cached().unwrap_or_default() };
+    let clap = if scan_clap { soundcraft_clap_host::scan() } else { soundcraft_clap_host::cached().unwrap_or_default() };
     out.extend(clap.into_iter().map(|d| PluginEntry {
         id: d.id,
         name: d.name,
@@ -121,8 +133,9 @@ pub fn entries(scan: bool) -> Vec<PluginEntry> {
         kind: kind(d.is_instrument),
         category: category_id(d.category),
         version: d.version,
+        path: Some(d.path.display().to_string()),
     }));
-    let vst3 = if scan { soundcraft_vst3_host::scan() } else { soundcraft_vst3_host::cached().unwrap_or_default() };
+    let vst3 = if scan_vst3 { soundcraft_vst3_host::scan() } else { soundcraft_vst3_host::cached().unwrap_or_default() };
     out.extend(vst3.into_iter().map(|d| PluginEntry {
         id: d.id,
         name: d.name,
@@ -131,6 +144,7 @@ pub fn entries(scan: bool) -> Vec<PluginEntry> {
         kind: kind(d.is_instrument),
         category: category_id(d.category),
         version: d.version,
+        path: Some(d.path.display().to_string()),
     }));
     // Listing Audio Units only reads the system's component list; no plugin code is loaded.
     out.extend(soundcraft_au_host::scan().into_iter().map(|d| PluginEntry {
@@ -141,6 +155,7 @@ pub fn entries(scan: bool) -> Vec<PluginEntry> {
         kind: kind(d.is_instrument),
         category: category_id(d.category),
         version: d.version,
+        path: None,
     }));
     out
 }
@@ -151,6 +166,12 @@ pub fn entries(scan: bool) -> Vec<PluginEntry> {
 pub struct SavedMarks {
     favorites: BTreeSet<String>,
     hidden: BTreeSet<String>,
+    /// Hosted plugins the user has seen listed: the rest are new.
+    seen: BTreeSet<String>,
+    /// Formats switched off (`clap`, `vst3`, `au`): not scanned, and their plugins not offered.
+    formats_off: BTreeSet<String>,
+    /// Folders scanned on top of the standard ones, as `<format>:<path>`.
+    folders: BTreeSet<String>,
 }
 
 impl SavedMarks {
@@ -162,10 +183,28 @@ impl SavedMarks {
         self.hidden.contains(id)
     }
 
+    pub fn is_seen(&self, id: &str) -> bool {
+        self.seen.contains(id)
+    }
+
+    /// Is the format switched on? Built-in plugins always are.
+    pub fn format_on(&self, format: Format) -> bool {
+        !self.formats_off.contains(format.id())
+    }
+
+    /// The folders added for a format, in the order they sort.
+    pub fn folders(&self, format: Format) -> Vec<PathBuf> {
+        let prefix = format!("{}:", format.id());
+        self.folders.iter().filter_map(|f| f.strip_prefix(&prefix)).map(PathBuf::from).collect()
+    }
+
     fn has(&self, mark: Mark, id: &str) -> bool {
         match mark {
             Mark::Favorite => self.is_favorite(id),
             Mark::Hidden => self.is_hidden(id),
+            Mark::Seen => self.is_seen(id),
+            Mark::FormatOff => self.formats_off.contains(id),
+            Mark::Folder => self.folders.contains(id),
         }
     }
 
@@ -173,6 +212,9 @@ impl SavedMarks {
         let set = match mark {
             Mark::Favorite => &mut self.favorites,
             Mark::Hidden => &mut self.hidden,
+            Mark::Seen => &mut self.seen,
+            Mark::FormatOff => &mut self.formats_off,
+            Mark::Folder => &mut self.folders,
         };
         if *value {
             set.insert(id.clone());
@@ -187,6 +229,12 @@ impl SavedMarks {
 pub enum Mark {
     Favorite,
     Hidden,
+    /// A hosted plugin the user has seen listed.
+    Seen,
+    /// A format switched off; the id is the format's.
+    FormatOff,
+    /// An added folder; the id is `<format>:<path>`.
+    Folder,
 }
 
 /// The user's marks on the catalog: `plugins.json` in the settings folder, plus any change this
@@ -334,6 +382,40 @@ impl PluginMarks {
         }
         let mut next = self.disk.clone();
         next.apply(&(mark, id.to_string(), value));
+        self.write(&dir, next)?;
+        Ok(value)
+    }
+
+    /// Sets one mark on many ids at once, in one save (marking every listed plugin seen). When the file can't be
+    /// written the change still holds for this run, and the reason comes back.
+    pub fn set_each(&mut self, mark: Mark, ids: &[String], value: bool) -> Result<(), String> {
+        self.unsaved.retain(|(m, i, _)| !(*m == mark && ids.contains(i)));
+        let saved = (|| {
+            let Some(dir) = self.dir.clone() else { return Err("no settings folder".to_string()) };
+            let _lock = SaveLock::take(&dir)?;
+            if let Some(note) = self.read(true, true) {
+                return Err(note);
+            }
+            if !self.readable {
+                return Err(format!("{} is outside the folders this session may use", dir.display()));
+            }
+            let mut next = self.disk.clone();
+            for id in ids {
+                next.apply(&(mark, id.clone(), value));
+            }
+            self.write(&dir, next).map_err(|r| match r {
+                Refusal::NotSaved(why) => why,
+                Refusal::Refused => String::new(),
+            })
+        })();
+        if saved.is_err() {
+            self.unsaved.extend(ids.iter().map(|id| (mark, id.clone(), value)));
+        }
+        saved
+    }
+
+    /// Writes `next` as the file, beside its final name and moved over it. The caller holds the save lock.
+    fn write(&mut self, dir: &Path, next: SavedMarks) -> Result<(), Refusal> {
         // Compact, and never larger than a reader accepts.
         let text = serde_json::to_string(&next).map_err(|e| Refusal::NotSaved(e.to_string()))?;
         if text.len() as u64 > MAX_PREFS_BYTES {
@@ -347,7 +429,7 @@ impl PluginMarks {
         crate::io::replace_file(&tmp, &path, text.as_bytes()).map_err(|e| Refusal::NotSaved(e.to_string()))?;
         self.disk = next;
         self.content = Some(hash(text.as_bytes()));
-        Ok(value)
+        Ok(())
     }
 }
 
@@ -425,6 +507,13 @@ impl SaveLock {
             pause = (pause * 2).min(std::time::Duration::from_millis(50));
         }
     }
+}
+
+/// Gives the CLAP and VST3 hosts the folders the user added. Nothing is scanned unless a host has scanned before
+/// (then a new folder is scanned and a removed one's plugins leave the list).
+pub fn sync_hosts(marks: &SavedMarks) {
+    soundcraft_clap_host::set_search_dirs(marks.folders(Format::Clap));
+    soundcraft_vst3_host::set_search_dirs(marks.folders(Format::Vst3));
 }
 
 /// How sure the catalog is of a plugin id.
