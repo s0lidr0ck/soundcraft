@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 /// Imports waiting and the one decoding now. One file decodes at a time: each can take gigabytes.
 #[derive(Default)]
 pub struct Imports {
-    queue: VecDeque<Value>,
+    queue: VecDeque<Queued>,
     #[cfg(not(target_arch = "wasm32"))]
     running: Option<Running>,
     /// Cancelled imports whose workers are still stopping: closing the app waits for them, so a
@@ -25,12 +25,22 @@ pub struct Imports {
 #[cfg(not(target_arch = "wasm32"))]
 const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// An import waiting its turn, with the folders in force when it was asked for: an agent's import
+/// stays inside the agent's folders when it runs later, outside the agent's input.
+struct Queued {
+    params: Value,
+    roots: Option<Roots>,
+}
+
+type Roots = std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>;
+
 #[cfg(not(target_arch = "wasm32"))]
 type Worker = std::sync::mpsc::Receiver<Result<soundcraft_engine::io::DecodedImport, String>>;
 
 #[cfg(not(target_arch = "wasm32"))]
 struct Running {
     params: Value,
+    roots: Option<Roots>,
     name: String,
     /// The session rate the audio is decoded for.
     rate: u32,
@@ -77,13 +87,14 @@ impl Imports {
         }
     }
 
-    /// The file decoding now and how many wait after it.
+    /// The file decoding now (or next, while a cancelled one stops) and how many wait after it.
     fn label(&self) -> Option<(String, usize)> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(r) = &self.running {
             return Some((r.name.clone(), self.queue.len()));
         }
-        None
+        let next = self.queue.front()?.params.get("path").and_then(Value::as_str)?;
+        Some((file_name(next), self.queue.len() - 1))
     }
 }
 
@@ -108,7 +119,8 @@ pub fn start(app: &mut SoundApp, params: Value) {
             })
             .collect();
         if !singles.is_empty() {
-            app.imports.queue.extend(singles);
+            let roots = soundcraft_engine::file_access::current();
+            app.imports.queue.extend(singles.into_iter().map(|params| Queued { params, roots: roots.clone() }));
             return;
         }
     }
@@ -116,7 +128,7 @@ pub fn start(app: &mut SoundApp, params: Value) {
         run_now(app, params);
         return;
     }
-    app.imports.queue.push_back(params);
+    app.imports.queue.push_back(Queued { params, roots: soundcraft_engine::file_access::current() });
 }
 
 /// Starts the next import, and places a finished one. Called every frame from `logic`.
@@ -124,25 +136,29 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         finish(app);
+        // A cancelled decode still running holds its memory (an in-memory one can't stop early):
+        // the next waits for it, so cancelling and importing again never runs two at once.
         if app.imports.running.is_none()
-            && let Some(params) = app.imports.queue.pop_front()
+            && app.imports.stopping.is_empty()
+            && let Some(next) = app.imports.queue.pop_front()
         {
-            spawn(app, params, ctx);
+            spawn(app, next, ctx);
         }
     }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = ctx;
-        while let Some(params) = app.imports.queue.pop_front() {
-            run_now(app, params);
+        while let Some(next) = app.imports.queue.pop_front() {
+            soundcraft_engine::file_access::confine(next.roots.as_ref(), || run_now(app, next.params));
         }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn(app: &mut SoundApp, params: Value, ctx: &egui::Context) {
+fn spawn(app: &mut SoundApp, next: Queued, ctx: &egui::Context) {
+    let Queued { params, roots } = next;
     let path = params.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
-    let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+    let name = file_name(&path);
     let rate = app.engine.session().sample_rate.hz();
     let session = app.engine.session_serial();
     // A file too long to hold in memory is converted into the session's media folder (#675).
@@ -151,17 +167,22 @@ fn spawn(app: &mut SoundApp, params: Value, ctx: &egui::Context) {
     let cancel = large.as_ref().map_or_else(Default::default, |l| std::sync::Arc::clone(&l.cancel));
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
+    let worker_roots = roots.clone();
     let work = move || {
-        let r = soundcraft_engine::io::decode_import_into(&path, rate, large.as_ref()).map_err(|e| e.to_string());
+        // Reading the file, writing a conversion and removing it all stay inside the folders the
+        // import was asked for in.
+        let r = soundcraft_engine::file_access::confine(worker_roots.as_ref(), || {
+            soundcraft_engine::io::decode_import_into(&path, rate, large.as_ref()).map_err(|e| e.to_string())
+        });
         let _ = tx.send(r);
         ctx.request_repaint();
     };
     match std::thread::Builder::new().name("audio-import".into()).spawn(work) {
         // No status line here: it may hold the previous file's failure, and the progress note names this file.
-        Ok(_) => app.imports.running = Some(Running { params, name, rate, session, rx, cancel }),
+        Ok(_) => app.imports.running = Some(Running { params, roots, name, rate, session, rx, cancel }),
         // No thread to spare: import the old way rather than not at all.
         Err(_) => {
-            run_now(app, params);
+            soundcraft_engine::file_access::confine(roots.as_ref(), || run_now(app, params));
         }
     }
 }
@@ -176,23 +197,27 @@ fn finish(app: &mut SoundApp) {
         Err(std::sync::mpsc::TryRecvError::Empty) => return,
         Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(format!("{}: the import stopped", r.name)),
     };
-    let Some(Running { params, name, rate, session, .. }) = app.imports.running.take() else { return };
+    let Some(Running { params, roots, name, rate, session, .. }) = app.imports.running.take() else { return };
     // Another session was opened meanwhile, or the rate changed: decode again for the session open
     // now. A file converted into the old session's folder is removed as `done` is dropped.
     if session != app.engine.session_serial() || rate != app.engine.session().sample_rate.hz() {
-        app.imports.queue.push_front(params);
+        app.imports.queue.push_front(Queued { params, roots });
         return;
     }
     match done {
         Ok(decoded) => {
             app.engine.offer_import(decoded);
-            if run_now(app, params) {
+            if soundcraft_engine::file_access::confine(roots.as_ref(), || run_now(app, params)) {
                 app.ui.status = crate::localized_format!("Imported {name}", name = name);
             }
             app.engine.drop_offered_imports();
         }
         Err(e) => app.ui.status = e,
     }
+}
+
+fn file_name(path: &str) -> String {
+    std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned())
 }
 
 /// Runs `file.import_audio` on this thread; the status line shows a failure. True on success.
@@ -325,6 +350,37 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(app.engine.session().tracks.is_empty(), "a cancelled import was placed");
+    }
+
+    /// An import asked for inside an agent's folders runs (decoding, converting, placing) inside
+    /// them, though it runs later, outside the agent's input.
+    #[test]
+    fn a_queued_import_stays_inside_the_folders_it_was_asked_in() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let none = soundcraft_engine::file_access::AutomationRoots::none();
+        let wav = tone_wav("confined.wav");
+        soundcraft_engine::file_access::confine(Some(&none), || start(&mut app, json!({"path": wav})));
+        settle(&mut app, &ctx);
+        assert!(app.engine.session().tracks.is_empty(), "the file outside the folders was imported");
+        assert!(!app.ui.status.is_empty());
+    }
+
+    /// A cancelled decode that is still running holds back the next import, so cancelling and
+    /// importing again never decodes two files at once.
+    #[test]
+    fn the_next_import_waits_for_a_cancelled_one_to_stop() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let (still_running, rx) = std::sync::mpsc::channel();
+        app.imports.stopping.push(rx);
+        start(&mut app, json!({"path": tone_wav("after-cancel.wav")}));
+        step(&mut app, &ctx);
+        assert!(app.imports.running.is_none(), "a second decode started");
+        assert_eq!(app.imports.label().map(|l| l.0), Some("after-cancel.wav".to_string()), "the waiting import still shows");
+        drop(still_running);
+        settle(&mut app, &ctx);
+        assert_eq!(app.engine.session().tracks.len(), 1);
     }
 
     #[test]

@@ -54,6 +54,10 @@ pub fn open_streamed(_: &Path, _: u32, _: u64) -> Result<Option<Arc<SourceAudio>
     Ok(None)
 }
 
+pub fn open_streamed_until(_: &Path, _: u32, _: u64, _: &dyn Fn() -> bool) -> Result<Option<Arc<SourceAudio>>, String> {
+    Ok(None)
+}
+
 pub(crate) fn render_streamed(_: &SourceAudio, _: impl FnOnce(&mut dyn FnMut(usize, i64) -> f32), _: i64) -> bool {
     false
 }

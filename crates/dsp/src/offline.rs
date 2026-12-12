@@ -394,7 +394,7 @@ impl StreamResampler {
     /// Adds the next block of input (one slice per channel; a missing channel reads as silence,
     /// extra ones are ignored) and returns the output it completes.
     pub fn push(&mut self, block: &[Vec<f32>]) -> Vec<Vec<f32>> {
-        let frames = block.iter().map(Vec::len).max().unwrap_or(0);
+        let frames = block.iter().take(self.buf.len()).map(Vec::len).max().unwrap_or(0);
         if let StreamKernel::Same = self.kernel {
             self.received = self.received.saturating_add(frames as u64);
             return (0..self.buf.len()).map(|c| fit(block.get(c).map_or(&[][..], Vec::as_slice), frames)).collect();
@@ -448,7 +448,9 @@ impl StreamResampler {
     fn produce(&mut self, last: bool) -> Vec<Vec<f32>> {
         let channels = self.buf.len();
         let mut out: Vec<Vec<f32>> = vec![Vec::new(); channels];
-        let end = if last { self.total_out() } else { u64::MAX };
+        // Never past the length a whole-buffer conversion of the input so far gives: that only
+        // grows as input arrives, so output held back here comes with later input or at the end.
+        let end = self.total_out();
         while self.next_out < end {
             let n = self.next_out;
             let Some((lo, hi)) = self.span(n) else { break };
@@ -1031,6 +1033,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn streamed_resampling_ignores_channels_past_its_own() {
+        for (from, to) in [(48_000, 48_000), (44_100, 48_000)] {
+            let mut r = StreamResampler::new(1, from, to);
+            let mut got = r.push(&[vec![0.5; 2], vec![0.0; 100]]).remove(0);
+            got.extend(r.finish().remove(0));
+            assert_eq!(got.len(), resampled_len(2, from, to), "{from}->{to}");
+        }
+    }
+
+    #[test]
+    fn streamed_resampling_never_gives_more_than_a_whole_buffer_conversion() {
+        let x = vec![0.25f32; 3_203];
+        let mut r = StreamResampler::new(1, 1_000_000, 1);
+        let mut got = r.push(std::slice::from_ref(&x)).remove(0);
+        got.extend(r.finish().remove(0));
+        assert_eq!(got.len(), resample(&[x], 1_000_000, 1)[0].len());
     }
 
     #[test]

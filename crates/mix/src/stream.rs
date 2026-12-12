@@ -705,6 +705,12 @@ fn worker() {
 /// it whole instead. The returned audio holds no samples; its waveform overview is built here,
 /// in one pass over the file.
 pub fn open_streamed(path: &Path, rate: u32, min_samples: u64) -> Result<Option<Arc<SourceAudio>>, String> {
+    open_streamed_until(path, rate, min_samples, &|| false)
+}
+
+/// [`open_streamed`], giving up (with an error) as soon as `stop` says to, between blocks of the
+/// pass that builds the overview: a long file takes a while to scan.
+pub fn open_streamed_until(path: &Path, rate: u32, min_samples: u64, stop: &dyn Fn() -> bool) -> Result<Option<Arc<SourceAudio>>, String> {
     let ext = path.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase);
     if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
         return Ok(None);
@@ -724,6 +730,9 @@ pub fn open_streamed(path: &Path, rate: u32, min_samples: u64) -> Result<Option<
     let mut squares = vec![0f64; channels];
     let (mut frames, mut filled) = (0u64, 0usize);
     while let Some(b) = dec.next_block().map_err(|e| e.to_string())? {
+        if stop() {
+            return Err("stopped".into());
+        }
         if b.channels.len() != channels {
             return Ok(None);
         }
@@ -1122,6 +1131,20 @@ mod tests {
         drop(stub);
         worker_step();
         assert!(!held(ptr), "released with no further open");
+    }
+
+    #[test]
+    fn a_stopped_open_gives_up_part_way_through_the_scan() {
+        let dir = Scratch::new("stopped-open");
+        let path = write_long(&dir.0, 4);
+        let blocks = std::cell::Cell::new(0);
+        let stop = || {
+            blocks.set(blocks.get() + 1);
+            blocks.get() > 1
+        };
+        assert!(open_streamed_until(&path, 48_000, 0, &stop).is_err());
+        assert_eq!(blocks.get(), 2, "stopped at the first block after it was asked to");
+        assert!(open_streamed_until(&path, 48_000, 0, &|| false).unwrap().is_some());
     }
 
     #[test]

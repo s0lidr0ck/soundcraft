@@ -693,6 +693,27 @@ fn a_converted_file_that_is_never_placed_is_removed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An import of several files that fails part way keeps none of them, so a file it converted is
+/// removed with the clips it would have placed.
+#[test]
+fn a_failed_import_removes_the_files_it_converted() {
+    let dir = fresh_dir("import-partial");
+    let flac = tone_flac(&dir, "long.flac");
+    let missing = dir.join("missing.flac").to_string_lossy().into_owned();
+    let media = dir.join("Audio Files");
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let mut e = Engine { path: Some(dir.join("song.scs").to_string_lossy().into_owned()), ..Default::default() };
+    assert!(e.execute("file.import_audio", &json!({"paths": [flac, missing]})).is_err());
+    assert!(e.session().sources.is_empty());
+    assert_eq!(files_in(&media), 0, "nothing plays the converted file");
+
+    e.execute("file.import_audio", &json!({"paths": [flac]})).unwrap();
+    assert_eq!(files_in(&media), 1, "imported, it stays");
+    drop(_limit);
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A cancelled conversion stops, fails as cancelled and leaves no part file behind.
 #[test]
 fn a_cancelled_conversion_leaves_nothing_behind() {

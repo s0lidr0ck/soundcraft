@@ -408,6 +408,10 @@ fn new_wav(dir: &Path, stem: &str) -> Result<(PathBuf, super::OpenFile)> {
     Err(EngineError::Io(format!("{}: too many files named {stem}", dir.display())))
 }
 
+/// What a cancelled conversion fails with.
+#[cfg(not(target_arch = "wasm32"))]
+const CANCELLED: &str = "import cancelled";
+
 /// A WAV file being written a block at a time at the session rate, in [`LargeImport::dir`].
 #[cfg(not(target_arch = "wasm32"))]
 struct WavSink {
@@ -442,12 +446,15 @@ impl WavSink {
     }
 
     /// [`WavSink::push`] for audio of any length, a bounded chunk at a time, so the resampler
-    /// never copies (or makes) more than a chunk of it.
-    fn push_chunked(&mut self, audio: &[Vec<f32>]) -> std::result::Result<(), String> {
+    /// never copies (or makes) more than a chunk of it. Stops between chunks once `cancel` is set.
+    fn push_chunked(&mut self, audio: &[Vec<f32>], cancel: &std::sync::atomic::AtomicBool) -> std::result::Result<(), String> {
         // (smaller in tests, so a short file spills in several)
         const CHUNK: usize = if cfg!(test) { 1 << 10 } else { 1 << 16 };
         let frames = audio.iter().map(Vec::len).min().unwrap_or(0);
         for at in (0..frames).step_by(CHUNK) {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(CANCELLED.into());
+            }
             let end = (at + CHUNK).min(frames);
             let chunk: Vec<Vec<f32>> = audio.iter().map(|c| c[at..end].to_vec()).collect();
             self.push(&chunk)?;
@@ -508,10 +515,11 @@ fn decode_streaming(
     let mut held: Vec<Vec<f32>> = Vec::new();
     let mut sink: Option<WavSink> = None;
     let (mut width, mut damaged) = (0usize, 0u64);
+    let cancelled = || large.cancel.load(std::sync::atomic::Ordering::Relaxed);
     let run = (|| -> Result<()> {
         while let Some(b) = dec.next_block().map_err(|e| io(e.to_string()))? {
-            if large.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(io("import cancelled".into()));
+            if cancelled() {
+                return Err(io(CANCELLED.into()));
             }
             if width == 0 {
                 if b.channels.is_empty() {
@@ -537,7 +545,7 @@ fn decode_streaming(
                 // Too long to hold: write what is held so far, and the rest after it.
                 let mut s = WavSink::create(large, name, from, rate, width)?;
                 let so_far = std::mem::take(&mut held);
-                let r = s.push_chunked(&so_far);
+                let r = s.push_chunked(&so_far, &large.cancel);
                 drop(so_far);
                 sink = Some(s);
                 r.map_err(io)?;
@@ -564,12 +572,20 @@ fn decode_streaming(
         return Ok((info, Arc::new(SourceAudio::new(buf)), None));
     };
     let out = s.path.clone();
-    let opened = run.and_then(|()| s.finish().map_err(io)).and_then(|()| match soundcraft_mix::open_streamed(&out, rate, 0) {
-        Ok(Some(a)) if soundcraft_mix::source_frames(&a) > 0 => Ok(a),
-        Ok(Some(_)) => Err(io("no audio".into())),
-        Ok(None) => Err(io("the converted file cannot be played from disk".into())),
-        Err(e) => Err(io(e)),
-    });
+    // A cancel is checked up to the end: while the last of the file is written, and through the
+    // scan that draws its waveform, which reads the whole file again.
+    let check = || if cancelled() { Err(io(CANCELLED.into())) } else { Ok(()) };
+    let opened = run
+        .and_then(|()| check())
+        .and_then(|()| s.finish().map_err(io))
+        .and_then(|()| match soundcraft_mix::open_streamed_until(&out, rate, 0, &cancelled) {
+            Ok(Some(a)) if soundcraft_mix::source_frames(&a) > 0 => Ok(a),
+            Ok(Some(_)) => Err(io("no audio".into())),
+            Ok(None) => Err(io("the converted file cannot be played from disk".into())),
+            Err(_) if cancelled() => Err(io(CANCELLED.into())),
+            Err(e) => Err(io(e)),
+        })
+        .and_then(|a| check().map(|()| a));
     match opened {
         Ok(audio) => Ok((info, audio, Some(out))),
         Err(e) => {
@@ -585,19 +601,39 @@ pub fn import_audio_bytes(e: &mut Engine, name: &str, bytes: &[u8], path: Option
     place_import(e, name, &info, audio, path, target, at)
 }
 
+/// A file converted for an import, removed unless [`Placed::keep`] is called: the command that
+/// places it keeps it once all it does has succeeded, so a failure later in the same command
+/// (which puts the session back) leaves no file that nothing plays.
+#[must_use]
+pub(crate) struct Placed(Option<Arc<Converted>>);
+
+impl Placed {
+    pub(crate) fn keep(self) {
+        if let Some(file) = self.0 {
+            file.placed.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 /// Place audio from [`decode_import`] (made for this session's rate) as `import_audio_bytes` does.
 /// Audio converted to a file ([`LargeImport`]) plays from that file, which is the session's own:
 /// its source names it, as a WAV file saving does not have to write again.
-pub(crate) fn place_decoded(e: &mut Engine, name: &str, d: DecodedImport, path: Option<&str>, target: Option<TrackId>, at: Samples) -> Result<Value> {
-    let Some(file) = d.converted else { return place_import(e, name, &d.info, d.audio, path, target, at) };
+pub(crate) fn place_decoded(
+    e: &mut Engine,
+    name: &str,
+    d: DecodedImport,
+    path: Option<&str>,
+    target: Option<TrackId>,
+    at: Samples,
+) -> Result<(Value, Placed)> {
+    let Some(file) = d.converted else { return Ok((place_import(e, name, &d.info, d.audio, path, target, at)?, Placed(None))) };
     // On failure `file` is dropped unplaced and removed: nothing plays it.
     let r = place_import(e, name, &d.info, d.audio, Some(&file.path.to_string_lossy()), target, at)?;
-    file.placed.store(true, std::sync::atomic::Ordering::Release);
     if let Some(src) = r.get("source").and_then(Value::as_u64).and_then(|id| e.session_mut().sources.iter_mut().find(|x| x.id.0 == id)) {
         src.format = FileFormat::Wav;
         src.unsaved = false;
     }
-    Ok(r)
+    Ok((r, Placed(Some(file))))
 }
 
 fn place_import(
@@ -713,5 +749,25 @@ mod rate_tests {
         // a short file that is only over the sample budget is a size refusal, not a rate one
         assert_eq!(at_rate(buf(48_000), 48_000, 10).unwrap_err(), RateError::TooLarge);
         assert!(RateError::Ratio { from: 300, to: 192_000 }.message("big").contains("300 Hz"));
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    /// Cancel reaches a spill of held audio, which can be a long write, between its chunks.
+    #[test]
+    fn a_cancel_stops_a_spill_between_chunks() {
+        let dir = std::env::temp_dir().join(format!("sc-spill-cancel-{}", std::process::id()));
+        let large =
+            LargeImport { dir: dir.join("Audio Files"), bit_depth: craft_audio::BitDepth::Float32, owner_only: false, cancel: Arc::default() };
+        let mut sink = WavSink::create(&large, "held.flac", 48_000, 48_000, 1).unwrap();
+        let held = vec![vec![0.0f32; 10_000]];
+        assert!(sink.push_chunked(&held, &large.cancel).is_ok());
+        large.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(sink.push_chunked(&held, &large.cancel), Err(CANCELLED.to_string()));
+        drop(sink);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
