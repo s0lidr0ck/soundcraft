@@ -178,6 +178,8 @@ pub struct PluginManager {
     /// The last result or warning, shown in the window's live region.
     pub note: String,
     reads: u64,
+    /// The search the live region last gave a count for.
+    announced: String,
 }
 
 impl PluginManager {
@@ -299,6 +301,11 @@ fn run_noted(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, Strin
     r
 }
 
+/// The live region's word on a search: how many match, or none.
+pub(crate) fn match_count(n: usize) -> String {
+    if n == 0 { crate::localization::text("No plugins match.").to_string() } else { crate::localized_format!("{count} match", count = n) }
+}
+
 /// Read the list and the settings when something changed.
 fn refresh(app: &mut SoundApp) {
     if !app.plugin_manager.stale {
@@ -384,6 +391,11 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
     shown.sort_by_cached_key(|r| (sort.key(r), r.name.to_lowercase(), r.id.clone()));
     if descending {
         shown.reverse();
+    }
+    if needle != app.plugin_manager.announced {
+        // The table changes away from the field that has the keyboard: say how many match.
+        app.plugin_manager.note = match_count(shown.len());
+        app.plugin_manager.announced = needle;
     }
     ui.horizontal(|ui| {
         let field = egui::TextEdit::singleline(&mut app.plugin_manager.search)

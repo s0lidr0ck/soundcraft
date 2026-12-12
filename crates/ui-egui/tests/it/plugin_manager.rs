@@ -76,3 +76,22 @@ fn reopening_by_docking_reads_the_list_again() {
     h.run_steps(4);
     assert!(h.state().plugin_manager.lists_read() > before, "marks changed while it was closed are read");
 }
+
+#[test]
+fn a_search_announces_how_many_match() {
+    let mut h = opened(soundcraft_engine::Engine::default());
+    h.event(egui::Event::Text("zzzzqq".into()));
+    h.run_steps(3);
+    assert!(h.state().plugin_manager.note.contains("No plugins match"), "{}", h.state().plugin_manager.note);
+    let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().name;
+    for _ in 0..6 {
+        h.key_press(egui::Key::Backspace);
+    }
+    h.event(egui::Event::Text(name.into()));
+    h.run_steps(3);
+    assert!(
+        h.state().plugin_manager.note.contains("match") && !h.state().plugin_manager.note.contains("No plugins"),
+        "{}",
+        h.state().plugin_manager.note
+    );
+}

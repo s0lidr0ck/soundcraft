@@ -275,7 +275,7 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     if search.changed() {
         // The list changes away from the field that has the keyboard: say how many match.
         let n: usize = sections(&app.plugin_slot, &plugins, &recent, &presets).iter().map(|g| g.items.len()).sum();
-        app.plugin_slot.note = crate::plugin_browser::match_count(n);
+        app.plugin_slot.note = crate::plugin_manager::match_count(n);
     }
     let s = &mut app.plugin_slot;
     ui.horizontal(|ui| {

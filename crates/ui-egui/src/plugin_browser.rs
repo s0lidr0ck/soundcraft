@@ -434,11 +434,6 @@ fn on_destination(app: &SoundApp, plugin: &str) -> Option<(soundcraft_model::Tra
     inserts.iter().position(|i| i.as_ref().is_some_and(|i| i.plugin == plugin)).map(|slot| (track, slot))
 }
 
-/// The live region's word on a search: how many lines match, or none.
-pub(crate) fn match_count(n: usize) -> String {
-    if n == 0 { crate::localization::text("No plugins match.").to_string() } else { crate::localized_format!("{count} match", count = n) }
-}
-
 /// Toggle a mark and read the list again.
 pub(crate) fn mark(app: &mut SoundApp, plugin: &Plugin, command: &str) {
     app.plugin_browser.note.clear();
@@ -595,7 +590,7 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     if search.changed() {
         // The list changes away from the field that has the keyboard: say how many match.
         let n = lines(&app.plugin_browser).len();
-        app.plugin_browser.note = match_count(n);
+        app.plugin_browser.note = crate::plugin_manager::match_count(n);
     }
     let b = &app.plugin_browser;
     let lines = lines(b);

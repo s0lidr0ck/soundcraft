@@ -925,6 +925,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Unix only: on Windows a file that can't be opened is held by another process, which also blocks the rename.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_opened_is_left_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = settings_dir("unopenable");
+        let file = dir.join(crate::plugin_catalog::PREFS_FILE);
+        let good = r#"{"favorites": ["compressor"]}"#;
+        std::fs::write(&file, good).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&file).is_ok() {
+            // Root reads it anyway: nothing to check here.
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        let v = e.execute("plugins.list", &json!({})).unwrap();
+        assert_eq!(v["saved"], false, "{v}");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), good, "the marks are still there, not moved aside");
+        assert!(!dir.join(format!("{}.unreadable", crate::plugin_catalog::PREFS_FILE)).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_toggle_flips_the_mark_this_run_could_not_save() {
         let dir = settings_dir("pending-toggle");

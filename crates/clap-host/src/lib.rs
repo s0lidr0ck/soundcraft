@@ -199,7 +199,7 @@ pub fn rescan_file(path: &Path) -> Result<usize, ClapError> {
     api::rescan_file(path)
 }
 
-/// Sets the folders searched on top of the standard ones (replacing [`add_search_dir`]'s). After a scan, new
+/// Sets the folders searched on top of the standard ones (those [`add_search_dir`] added stay). After a scan, new
 /// folders are scanned and plugins found only in removed ones leave the list.
 pub fn set_search_dirs(dirs: Vec<PathBuf>) {
     api::set_search_dirs(dirs);
