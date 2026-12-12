@@ -160,8 +160,6 @@ pub struct PluginBrowser {
     /// The name typed for a preset being saved or renamed (and the preset being renamed).
     preset_name: String,
     renaming: Option<String>,
-    /// Opened while docked behind another tab: the dock brings it to the front.
-    pub(crate) reveal: bool,
     /// The plugins' kept pictures, read again with the list.
     pub(crate) thumbs: crate::plugin_thumbnails::Thumbs,
     /// `Engine::plugin_changes` when the list was last read.
@@ -190,7 +188,6 @@ impl PluginBrowser {
     /// The window was opened: read the list afresh and put the keyboard in the search field.
     pub fn opened(&mut self) {
         self.stale = true;
-        self.reveal = true;
         self.focus.anywhere();
     }
 

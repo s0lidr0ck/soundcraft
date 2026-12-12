@@ -1,6 +1,8 @@
-//! The slot panel: a narrow window opened from an empty insert slot to fill it. From the top:
+//! The slot panel: a narrow panel, docked as a tab beside Clips, that an empty insert slot brings to the front to fill
+//! it. From the top:
 //!
-//! - the track and slot it fills, and a close button;
+//! - the track and slot it fills (with no slot aimed at, it says so and inserts on the selected track's first free
+//!   slot), and a close button;
 //! - a search over plugin names, makers, categories and preset names, and chips for Favorites, Recent and one effect
 //!   category;
 //! - Group by (Category, Maker or A–Z) and the view (a list, or a grid two tiles across), both kept per user through
@@ -83,14 +85,22 @@ pub struct SlotPanel {
     item_focused: bool,
     /// The last result or warning, read out by the live region.
     pub note: String,
+    /// Aimed at a slot while docked behind another tab: the dock brings it to the front.
+    pub(crate) reveal: bool,
 }
 
 impl SlotPanel {
     /// Open the panel to fill a slot: read the list and the user's grouping and view, and put the keyboard in the
     /// search field.
     pub fn open_for(app: &mut SoundApp, track: TrackId, slot: usize) {
+        Self::open(app, Some((track, slot)));
+    }
+
+    /// Open the panel aimed at `slot`, or at none (an insert then goes on the selected track's first free slot).
+    pub fn open(app: &mut SoundApp, slot: Option<(TrackId, usize)>) {
         let s = &mut app.plugin_slot;
-        s.slot = Some((track, slot));
+        s.slot = slot;
+        s.reveal = true;
         s.selected = None;
         s.selected_preset = None;
         s.note.clear();
@@ -177,10 +187,7 @@ enum Ask {
 /// The panel's contents.
 pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
-    let Some((track, slot)) = app.plugin_slot.slot else {
-        ui.label(egui::RichText::new(crate::localization::text("Open this panel from an empty insert slot.")).color(t.text_dim));
-        return;
-    };
+    let aim = app.plugin_slot.slot;
     refresh(app);
     let mut asks: Vec<Ask> = Vec::new();
     let rect = ui.available_rect_before_wrap();
@@ -192,7 +199,7 @@ pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
     p.hline(rect.x_range(), header.max.y, egui::Stroke::new(1.0, t.border));
     p.rect_filled(footer, 0.0, t.panel_bg2);
     p.hline(rect.x_range(), footer.min.y, egui::Stroke::new(1.0, t.border));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(header.shrink2(vec2(12.0, 4.0))), |ui| title_bar(app, ui, &t, track, slot, &mut asks));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(header.shrink2(vec2(12.0, 4.0))), |ui| title_bar(app, ui, &t, aim, &mut asks));
     ui.scope_builder(egui::UiBuilder::new().max_rect(body.shrink2(vec2(12.0, 10.0))), |ui| contents(app, ui, &t, &mut asks));
     ui.scope_builder(egui::UiBuilder::new().max_rect(footer.shrink2(vec2(12.0, 10.0))), |ui| buttons(app, ui, &t, &mut asks));
     ui.allocate_rect(rect, Sense::hover());
@@ -201,13 +208,24 @@ pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
     }
 }
 
-/// The slot being filled, and the close button.
-fn title_bar(app: &SoundApp, ui: &mut Ui, t: &Tokens, track: TrackId, slot: usize, asks: &mut Vec<Ask>) {
-    let name = app.engine.session().track(track).map(|t| t.name.clone()).unwrap_or_default();
+/// The slot being filled (or where an insert goes with none aimed at), and the close button.
+fn title_bar(app: &SoundApp, ui: &mut Ui, t: &Tokens, aim: Option<(TrackId, usize)>, asks: &mut Vec<Ask>) {
+    let track_name = |id: TrackId| app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
     ui.horizontal_centered(|ui| {
-        ui.label(egui::RichText::new(&name).font(bold(13.0)).color(t.text));
-        let where_ = crate::localized_format!("· Insert {slot}", slot = slot_letter(slot));
-        ui.label(egui::RichText::new(where_).font(regular(13.0)).color(t.text_dim));
+        match aim {
+            Some((track, slot)) => {
+                ui.label(egui::RichText::new(track_name(track)).font(bold(13.0)).color(t.text));
+                let where_ = crate::localized_format!("· Insert {slot}", slot = slot_letter(slot));
+                ui.label(egui::RichText::new(where_).font(regular(13.0)).color(t.text_dim));
+            }
+            None => {
+                let note = match app.engine.target_tracks().first() {
+                    Some(&id) => crate::localized_format!("No slot picked: inserts on {track}'s first free slot", track = track_name(id)),
+                    None => crate::localization::text("No slot picked: select a track, or click an empty insert slot").to_string(),
+                };
+                ui.add(egui::Label::new(egui::RichText::new(note).font(regular(12.5)).color(t.text_dim)).truncate());
+            }
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let close = ui.add(egui::Button::new(egui::RichText::new("×").font(regular(18.0))).frame(false).min_size(vec2(32.0, 32.0)));
             close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localization::text("Close")));
@@ -610,7 +628,15 @@ fn act(app: &mut SoundApp, ask: Ask) {
             app.plugin_slot.selected_preset = preset;
         }
         Ask::Insert(i, preset) => {
-            let (Some(p), Some((track, slot))) = (plugins.get(i), app.plugin_slot.slot) else { return };
+            let Some(p) = plugins.get(i) else { return };
+            let Some((track, slot)) = app.plugin_slot.slot else {
+                // No slot aimed at: the selected track's first free insert, as the browser does with no target.
+                let before = app.plugin_browser.target.take();
+                insert(app, p, preset.as_deref());
+                app.plugin_browser.target = before;
+                app.plugin_slot.note = std::mem::take(&mut app.plugin_browser.note);
+                return;
+            };
             // Filled meanwhile (the quick menu, an agent): `mix.insert` would replace it, so say so instead.
             let filled = app.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)).is_some_and(Option::is_some);
             if filled {
@@ -625,8 +651,8 @@ fn act(app: &mut SoundApp, ask: Ask) {
             app.plugin_browser.target = before;
             app.plugin_slot.note = std::mem::take(&mut app.plugin_browser.note);
             if done {
+                // The slot is filled; the docked panel stays, aimed at none until another empty slot is clicked.
                 app.plugin_slot.slot = None;
-                app.ui.show_plugin_slot = false;
                 // The new insert opens, as a pick from the quick menu does.
                 app.pending_open = Some((track, slot));
             }
@@ -652,8 +678,8 @@ fn act(app: &mut SoundApp, ask: Ask) {
             }
         }
         Ask::FullBrowser => {
+            app.plugin_browser.search = std::mem::take(&mut app.plugin_slot.search);
             if let Some((track, slot)) = app.plugin_slot.slot.take() {
-                app.plugin_browser.search = std::mem::take(&mut app.plugin_slot.search);
                 let filled = app.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)).is_some_and(Option::is_some);
                 if filled {
                     // Filled meanwhile: aimed at it, a pick would replace that insert. Open on the selected track instead.
@@ -664,9 +690,12 @@ fn act(app: &mut SoundApp, ask: Ask) {
                 } else {
                     app.plugin_browser.open_for(Target::Insert(track, slot));
                 }
-                app.ui.show_plugin_browser = true;
+            } else {
+                app.plugin_browser.target = None;
+                app.plugin_browser.opened();
             }
-            app.ui.show_plugin_slot = false;
+            // The floating browser takes over the pick; the docked panel stays where it is.
+            app.ui.show_plugin_browser = true;
         }
         Ask::Close => {
             app.plugin_slot.slot = None;
