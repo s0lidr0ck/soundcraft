@@ -1066,8 +1066,9 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
 /// [`write_file`] for a small document that must never be left half written: the bytes go to a
 /// synced file beside `path`, which then replaces it, so a failed write keeps the old file whole.
 /// A link at `path` is followed, as [`write_file`] follows it; a folder or a read-only file there
-/// is refused. A file it replaces keeps its permissions: on Unix its mode (a new file is created
-/// private), on Windows its access list and attributes. If they can't be kept, the old file stays.
+/// is refused. A file it replaces keeps its permissions: on Unix its group and mode (a new file is
+/// created private), on Windows its access list and attributes. If they can't be kept, the old file
+/// stays.
 pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
     if cfg!(target_arch = "wasm32") {
         return write_file(path, bytes);
@@ -1083,7 +1084,7 @@ pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
         Ok(m) if m.permissions().readonly() => {
             return Err(EngineError::Io(format!("{}: {}", file.display(), std::io::Error::from(std::io::ErrorKind::PermissionDenied))));
         }
-        Ok(m) => Some(m.permissions()),
+        Ok(m) => Some(m),
         Err(_) => None,
     };
     for tmp in temp_names(&file) {
@@ -1115,7 +1116,6 @@ pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
 /// rename would give it the folder's.
 #[cfg(windows)]
 fn swap_in(tmp: &Path, file: &Path, written: std::io::Result<()>, replacing: bool) -> Result<()> {
-    use winsafe::co;
     if !replacing {
         return replace_with(tmp, file, written);
     }
@@ -1124,20 +1124,48 @@ fn swap_in(tmp: &Path, file: &Path, written: std::io::Result<()>, replacing: boo
         let _ = std::fs::remove_file(tmp);
         return Err(failed(&err));
     }
-    let (Some(old), Some(new)) = (file.to_str(), tmp.to_str()) else {
+    // The old file is moved to a free name beside it rather than deleted, so a swap that fails
+    // halfway can put it back.
+    let Some(backup) = temp_names(file).find(|name| name != tmp && std::fs::symlink_metadata(name).is_err()) else {
         let _ = std::fs::remove_file(tmp);
-        return Err(failed(&"the file name is not valid Unicode"));
+        return Err(failed(&"no free name to keep the old file under"));
     };
-    if let Err(err) = winsafe::ReplaceFile(old, new, None, co::REPLACEFILE::default()) {
-        // In that one case the old file was moved aside and the new one is all that holds the
-        // contents under a known name, so it is kept; otherwise the old file is in place.
-        if err != co::ERROR::UNABLE_TO_MOVE_REPLACEMENT_2 {
-            let _ = std::fs::remove_file(tmp);
-        }
+    if let Err(err) = swap_files(file, tmp, &backup) {
+        settle_failed_swap(file, tmp, &backup);
         return Err(failed(&err));
     }
+    let _ = std::fs::remove_file(&backup);
     sync_dir(file.parent().unwrap_or(Path::new("")));
     Ok(())
+}
+
+/// `ReplaceFile` with verbatim paths, so a path longer than `MAX_PATH` that std handles also
+/// works here. The three files share a folder, which is resolved once.
+#[cfg(windows)]
+fn swap_files(file: &Path, tmp: &Path, backup: &Path) -> std::io::Result<()> {
+    let parent = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = std::fs::canonicalize(parent)?;
+    let full = |path: &Path| {
+        path.file_name()
+            .map(|name| dir.join(name))
+            .and_then(|p| p.into_os_string().into_string().ok())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "the file name is not valid Unicode"))
+    };
+    let (old, new, aside) = (full(file)?, full(tmp)?, full(backup)?);
+    winsafe::ReplaceFile(&old, &new, Some(&aside), winsafe::co::REPLACEFILE::default()).map_err(|err| std::io::Error::other(err.to_string()))
+}
+
+/// After a failed `ReplaceFile`, makes sure a preset is still under `file`'s name. If the old file
+/// is there, the new one is dropped. If it was moved aside, it is moved back. If neither is there,
+/// the new file holds the only copy, and it takes the name.
+#[cfg(windows)]
+fn settle_failed_swap(file: &Path, tmp: &Path, backup: &Path) {
+    let present = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    if present(file) || (present(backup) && std::fs::rename(backup, file).is_ok()) {
+        let _ = std::fs::remove_file(tmp);
+    } else {
+        let _ = std::fs::rename(tmp, file);
+    }
 }
 
 #[cfg(not(windows))]
@@ -1145,15 +1173,23 @@ fn swap_in(tmp: &Path, file: &Path, written: std::io::Result<()>, _replacing: bo
     replace_with(tmp, file, written)
 }
 
-/// Gives the file [`write_file_replacing`] writes the permissions of the file it replaces. Only
-/// Unix modes are copied: on Windows the one flag permissions carry, read-only, is refused before.
+/// Gives the file [`write_file_replacing`] writes the group and mode of the file it replaces. If
+/// the group can't be given, the new file grants that group nothing rather than handing the old
+/// group's access to another. Set-id and sticky bits are not carried over. On Windows the one flag
+/// permissions carry, read-only, is refused before, and the swap keeps the rest.
 #[cfg(unix)]
-fn keep_permissions(file: &std::fs::File, replaced: Option<&std::fs::Permissions>) -> std::io::Result<()> {
-    replaced.map_or(Ok(()), |permissions| file.set_permissions(permissions.clone()))
+fn keep_permissions(file: &std::fs::File, replaced: Option<&std::fs::Metadata>) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let Some(old) = replaced else { return Ok(()) };
+    let mut mode = old.mode() & 0o777;
+    if file.metadata()?.gid() != old.gid() && std::os::unix::fs::fchown(file, None, Some(old.gid())).is_err() {
+        mode &= !0o070;
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(mode))
 }
 
 #[cfg(not(unix))]
-fn keep_permissions(_file: &std::fs::File, _replaced: Option<&std::fs::Permissions>) -> std::io::Result<()> {
+fn keep_permissions(_file: &std::fs::File, _replaced: Option<&std::fs::Metadata>) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -1771,6 +1807,64 @@ mod export_replacement_tests {
         assert!(!missing.exists());
         assert!(!std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".soundcraft-")));
         let _ = std::fs::remove_dir_all(dir);
+    }
+    /// A preset saved again at a path longer than `MAX_PATH` is replaced, not refused: std writes
+    /// such paths, so the swap must take them too.
+    #[cfg(windows)]
+    #[test]
+    fn replacing_keeps_working_past_max_path() {
+        let mut dir = scratch("long");
+        let root = dir.clone();
+        while dir.as_os_str().len() < 280 {
+            dir.push("a-folder-name-of-forty-characters-or-so");
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("vox.json");
+        let path = file.to_str().unwrap();
+        write_file_replacing(path, b"old").unwrap();
+        write_file_replacing(path, b"new").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A swap Windows refuses leaves the old file in place and nothing beside it.
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_swap_keeps_the_old_file() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = scratch("refused");
+        let file = dir.join("vox.json");
+        let path = file.to_str().unwrap();
+        write_file_replacing(path, b"old").unwrap();
+        // Held open without delete sharing, the old file can't be moved aside.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(&file).unwrap();
+        assert!(write_file_replacing(path, b"new").is_err());
+        drop(held);
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing was left beside the preset");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whatever state a failed swap stops in, a preset ends up under the file's name: the old one
+    /// moved back from aside, or else the new one when it is the only copy left.
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_swap_never_loses_the_preset() {
+        let dir = scratch("settle");
+        let (file, tmp, backup) = (dir.join("vox.json"), dir.join("vox.json.part"), dir.join("vox.json.bak"));
+        // Old file moved aside, new one not moved in.
+        std::fs::write(&backup, b"old").unwrap();
+        std::fs::write(&tmp, b"new").unwrap();
+        settle_failed_swap(&file, &tmp, &backup);
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert!(!tmp.exists() && !backup.exists());
+        // Old file gone, new one not moved in.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&tmp, b"new").unwrap();
+        settle_failed_swap(&file, &tmp, &backup);
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert!(!tmp.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
