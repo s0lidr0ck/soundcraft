@@ -1066,7 +1066,8 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
 /// [`write_file`] for a small document that must never be left half written: the bytes go to a
 /// synced file beside `path`, which then replaces it, so a failed write keeps the old file whole.
 /// A link at `path` is followed, as [`write_file`] follows it; a folder or a read-only file there
-/// is refused.
+/// is refused. A file it replaces keeps its permissions: on Unix its mode (a new file is created
+/// private), on Windows its access list and attributes. If they can't be kept, the old file stays.
 pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
     if cfg!(target_arch = "wasm32") {
         return write_file(path, bytes);
@@ -1077,27 +1078,83 @@ pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
         Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(named).map_err(|err| EngineError::Io(format!("{path}: {err}")))?,
         _ => named.to_path_buf(),
     };
-    match std::fs::metadata(&file) {
+    let replaced = match std::fs::metadata(&file) {
         Ok(m) if !m.is_file() => return Err(EngineError::Io(format!("{}: not a regular file", file.display()))),
         Ok(m) if m.permissions().readonly() => {
             return Err(EngineError::Io(format!("{}: {}", file.display(), std::io::Error::from(std::io::ErrorKind::PermissionDenied))));
         }
-        _ => {}
-    }
+        Ok(m) => Some(m.permissions()),
+        Err(_) => None,
+    };
     for tmp in temp_names(&file) {
         crate::file_access::check_write(&tmp).map_err(EngineError::Io)?;
         // Only a name nothing holds yet is used; an entry already there, even a link, is never
         // opened or removed. Only the file this save made is cleaned up.
-        let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // The file being replaced may be private: the new one starts private and only takes the
+        // old file's permissions before anything is written to it.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut f = match options.open(&tmp) {
             Ok(f) => f,
             Err(err) if matches!(err.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied) && tmp.exists() => continue,
             Err(err) => return Err(EngineError::Io(format!("{}: {err}", tmp.display()))),
         };
-        let written = std::io::Write::write_all(&mut f, bytes).and_then(|()| f.sync_all());
+        // If the old file's permissions can't be given to the new one, the old file is kept.
+        let kept = keep_permissions(&f, replaced.as_ref());
+        let written = kept.and_then(|()| std::io::Write::write_all(&mut f, bytes)).and_then(|()| f.sync_all());
         drop(f);
-        return replace_with(&tmp, &file, written);
+        return swap_in(&tmp, &file, written, replaced.is_some());
     }
     Err(EngineError::Io(format!("{}: no free name to write the new file through", file.display())))
+}
+
+/// Puts the `written` file `tmp` in place of `file`. On Windows a file being replaced is swapped
+/// with `ReplaceFile`, which gives the new file the old one's access list and attributes; a plain
+/// rename would give it the folder's.
+#[cfg(windows)]
+fn swap_in(tmp: &Path, file: &Path, written: std::io::Result<()>, replacing: bool) -> Result<()> {
+    use winsafe::co;
+    if !replacing {
+        return replace_with(tmp, file, written);
+    }
+    let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", file.display()));
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(tmp);
+        return Err(failed(&err));
+    }
+    let (Some(old), Some(new)) = (file.to_str(), tmp.to_str()) else {
+        let _ = std::fs::remove_file(tmp);
+        return Err(failed(&"the file name is not valid Unicode"));
+    };
+    if let Err(err) = winsafe::ReplaceFile(old, new, None, co::REPLACEFILE::default()) {
+        // In that one case the old file was moved aside and the new one is all that holds the
+        // contents under a known name, so it is kept; otherwise the old file is in place.
+        if err != co::ERROR::UNABLE_TO_MOVE_REPLACEMENT_2 {
+            let _ = std::fs::remove_file(tmp);
+        }
+        return Err(failed(&err));
+    }
+    sync_dir(file.parent().unwrap_or(Path::new("")));
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn swap_in(tmp: &Path, file: &Path, written: std::io::Result<()>, _replacing: bool) -> Result<()> {
+    replace_with(tmp, file, written)
+}
+
+/// Gives the file [`write_file_replacing`] writes the permissions of the file it replaces. Only
+/// Unix modes are copied: on Windows the one flag permissions carry, read-only, is refused before.
+#[cfg(unix)]
+fn keep_permissions(file: &std::fs::File, replaced: Option<&std::fs::Permissions>) -> std::io::Result<()> {
+    replaced.map_or(Ok(()), |permissions| file.set_permissions(permissions.clone()))
+}
+
+#[cfg(not(unix))]
+fn keep_permissions(_file: &std::fs::File, _replaced: Option<&std::fs::Permissions>) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// The names [`write_file_replacing`] tries, in order, for the file it writes beside `file`.

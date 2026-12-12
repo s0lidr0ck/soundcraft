@@ -917,6 +917,60 @@ fn group_attribute_presets_round_trip_and_refuse_bad_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Replacing a preset keeps the old file's permissions: a private preset stays private, and one
+/// shared with its group stays shared, rather than taking the default mode. Unix only; the
+/// Windows test below checks the swap that keeps a preset's access list there.
+#[cfg(unix)]
+#[test]
+fn replacing_a_preset_keeps_its_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = std::env::temp_dir().join(format!("sc-attr-preset-mode-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("vox.json");
+    let path = file.to_string_lossy().into_owned();
+    let mut e = linked_pair(&["volume"]);
+    let save = |e: &mut Engine, attributes: &[&str]| {
+        e.execute("track.group_attributes_save_preset", &json!({"path": path, "name": "vox", "attributes": attributes, "replace": true}))
+    };
+    let mode = || std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    save(&mut e, &["volume"]).unwrap();
+    assert_eq!(mode(), 0o600, "a new preset is created private");
+    for (kept, attributes) in [(0o600, ["pan"]), (0o640, ["mute"])] {
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(kept)).unwrap();
+        save(&mut e, &attributes).unwrap();
+        let loaded = e.execute("track.group_attributes_load_preset", &json!({"path": path})).unwrap();
+        assert_eq!(loaded["attributes"], json!(attributes), "the new preset replaced the old one");
+        assert_eq!(mode(), kept, "the replaced preset kept its permissions");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// On Windows, replacing a preset swaps the files rather than renaming over the old one, so the
+/// preset keeps what it held beyond its bytes: its access list, and attributes such as hidden.
+/// The hidden flag stands in for the access list here, as it is easy to set and read back.
+#[cfg(windows)]
+#[test]
+fn replacing_a_preset_keeps_its_attributes() {
+    use std::os::windows::fs::MetadataExt as _;
+    let dir = std::env::temp_dir().join(format!("sc-attr-preset-attrs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("vox.json");
+    let path = file.to_string_lossy().into_owned();
+    let mut e = linked_pair(&["volume"]);
+    let save = |e: &mut Engine, attributes: &[&str]| {
+        e.execute("track.group_attributes_save_preset", &json!({"path": path, "name": "vox", "attributes": attributes, "replace": true}))
+    };
+    save(&mut e, &["volume"]).unwrap();
+    let hidden = winsafe::co::FILE_ATTRIBUTE::HIDDEN;
+    winsafe::SetFileAttributes(&path, winsafe::GetFileAttributes(&path).unwrap() | hidden).unwrap();
+    save(&mut e, &["pan"]).unwrap();
+    let loaded = e.execute("track.group_attributes_load_preset", &json!({"path": path})).unwrap();
+    assert_eq!(loaded["attributes"], json!(["pan"]), "the new preset replaced the old one");
+    let attributes = std::fs::metadata(&file).unwrap().file_attributes();
+    assert_ne!(attributes & u32::from(hidden), 0, "the replaced preset kept its attributes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `mix.pan` reports where each target ended. A target in the same group as an earlier one keeps
 /// its offset, so it doesn't end at the value asked for.
 #[test]
