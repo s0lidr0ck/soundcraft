@@ -227,7 +227,7 @@ fn segment(ui: &mut Ui, t: &Tokens, label: &str, on: bool, icon: Option<View>) -
     };
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     let (fill, fg) = if on {
-        (t.accent, t.text_on(t.accent))
+        (t.accent, t.on_selection)
     } else if resp.hovered() {
         (t.button_hi, t.text)
     } else {
@@ -293,6 +293,7 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         categories.sort_unstable();
         categories.dedup();
         egui::ComboBox::from_id_salt("soundcraft-plugin-slot-category").selected_text(shown).show_ui(ui, |ui| {
+            ui.visuals_mut().selection.stroke.color = t.on_selection;
             ui.selectable_value(&mut s.category, None, crate::localization::text("All effects"));
             for c in categories {
                 ui.selectable_value(&mut s.category, Some(c.to_string()), crate::localization::text(category_label(c)));
@@ -484,19 +485,14 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, preset: Option<&str>,
         resp.scroll_to_me(None);
     }
     let on = s.selected.as_ref() == Some(&p.id) && s.selected_preset.as_deref() == preset;
-    let (fg, dim) = if on { (t.text_on(t.accent), t.text_on(t.accent)) } else { (t.text, t.text_dim) };
+    let (fg, dim) = if on { (t.on_selection, t.on_selection) } else { (t.text, t.text_dim) };
     if on {
         ui.painter().rect_filled(r, 4.0, t.accent);
     } else if resp.hovered() {
         ui.painter().rect_filled(r, 4.0, t.button_hi);
     }
     if resp.has_focus() {
-        ui.painter().rect_stroke(
-            r.shrink(1.0),
-            4.0,
-            egui::Stroke::new(1.5, if on { t.text_on(t.accent) } else { t.accent }),
-            egui::StrokeKind::Inside,
-        );
+        ui.painter().rect_stroke(r.shrink(1.0), 4.0, egui::Stroke::new(1.5, if on { t.on_selection } else { t.accent }), egui::StrokeKind::Inside);
     }
     let painter = ui.painter().with_clip_rect(r);
     match preset {
@@ -575,7 +571,7 @@ fn buttons(app: &SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     ui.horizontal_centered(|ui| {
         let full = egui::Button::new(crate::localization::text("Full browser")).min_size(vec2(0.0, 32.0));
         let full_w = 110.0;
-        let label = egui::RichText::new(crate::localization::text("Insert")).font(bold(13.0)).color(t.text_on(t.accent));
+        let label = egui::RichText::new(crate::localization::text("Insert")).font(bold(13.0)).color(t.on_selection);
         let insert =
             ui.add_enabled(picked.is_some(), egui::Button::new(label).fill(t.accent).min_size(vec2(ui.available_width() - full_w - 6.0, 32.0)));
         if insert.clicked()

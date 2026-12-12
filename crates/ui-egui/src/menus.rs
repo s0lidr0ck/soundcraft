@@ -772,7 +772,11 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             shown
         }
         "window.plugin_browser" => {
-            let shown = toggle(&mut app.ui.show_plugin_browser);
+            // A tab behind another (docked beside Clips) comes to the front rather than closing.
+            let behind = app.ui.show_plugin_browser
+                && p.get("value").and_then(Value::as_bool) != Some(false)
+                && !crate::docking::in_front(app, crate::docking::Panel::PluginBrowser);
+            let shown = if behind { json!({"value": true}) } else { toggle(&mut app.ui.show_plugin_browser) };
             if app.ui.show_plugin_browser {
                 // Opened from the menu, not a slot: a pick goes to the selected track, not a slot it was opened for.
                 app.plugin_browser.target = None;

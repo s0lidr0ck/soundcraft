@@ -158,6 +158,24 @@ fn full_browser_does_not_aim_at_a_slot_filled_meanwhile() {
     assert!(h.state().plugin_browser.note.contains("no longer empty"), "{}", h.state().plugin_browser.note);
 }
 
+#[test]
+fn full_browser_brings_the_docked_browser_from_behind_clips() {
+    use craft_behavior::dock::PanelState;
+    use soundcraft_ui_egui::docking::Panel;
+    let mut h = harness(app(true));
+    h.state_mut().run("window.plugin_browser", json!({})).unwrap();
+    h.run_steps(3);
+    h.state_mut().run("ui.dock", json!({"operation": "activate", "panel": "clips"})).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.docking.layout().panel_state(&Panel::PluginBrowser), PanelState::Open);
+    h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Button, "Full browser").click();
+    h.run_steps(4);
+    assert_eq!(h.state().ui.docking.layout().panel_state(&Panel::PluginBrowser), PanelState::Front);
+    assert!(matches!(h.state().plugin_browser.target, Some(soundcraft_ui_egui::plugin_browser::Target::Insert(_, 0))));
+}
+
 /// A user preset folder holding `name` for each of `plugins`, and an app that reads it.
 fn with_presets(tag: &str, plugins: &[&str], name: &str) -> (soundcraft_ui_egui::SoundApp, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("sc-slot-{tag}-{}", std::process::id()));

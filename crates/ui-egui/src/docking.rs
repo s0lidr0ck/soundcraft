@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use craft_behavior::DockSide;
 use craft_behavior::dock::{
-    Action, Column, DockEdge, DockError, DockPlacement, Floating, Group, Layout, Location, Node, Permissions, SplitSize, Target,
+    Action, Column, DockEdge, DockError, DockPlacement, Floating, Group, Layout, Location, Node, PanelState, Permissions, SplitSize, Target,
 };
 use craft_behavior::flow::Axis;
 use craft_ui::contract::{Bind, BodyCx, PlainData, SizeLimits, Tracked};
@@ -86,7 +86,6 @@ fn dock(side: DockEdge, panel: Panel, width: f32) -> Node<Panel> {
 const MEMORY_RECT: Rect = Rect::from_min_max(pos2(160.0, 120.0), pos2(640.0, 400.0));
 const HISTORY_RECT: Rect = Rect::from_min_max(pos2(680.0, 120.0), pos2(940.0, 420.0));
 const PLUGINS_RECT: Rect = Rect::from_min_max(pos2(220.0, 100.0), pos2(1140.0, 700.0));
-const BROWSER_RECT: Rect = Rect::from_min_max(pos2(240.0, 110.0), pos2(1240.0, 760.0));
 const SLOT_RECT: Rect = Rect::from_min_max(pos2(320.0, 110.0), pos2(740.0, 800.0));
 
 /// The floating windows both windows start with. Fixed ids: the default is rebuilt every frame
@@ -101,7 +100,6 @@ fn default_float(panel: Panel) -> Option<Rect> {
         Panel::Memory => Some(MEMORY_RECT),
         Panel::History => Some(HISTORY_RECT),
         Panel::Plugins => Some(PLUGINS_RECT),
-        Panel::PluginBrowser => Some(BROWSER_RECT),
         Panel::PluginSlot => Some(SLOT_RECT),
         _ => None,
     }
@@ -111,7 +109,8 @@ fn default_float(panel: Panel) -> Option<Rect> {
 fn default_dock(panel: Panel) -> Option<(DockEdge, f32)> {
     match panel {
         Panel::Tracks => Some((DockEdge::Start, TRACKS_WIDTH)),
-        Panel::Clips => Some((DockEdge::End, CLIPS_WIDTH)),
+        // The Plugin Browser opens as a tab beside Clips, in the end dock.
+        Panel::Clips | Panel::PluginBrowser => Some((DockEdge::End, CLIPS_WIDTH)),
         _ => None,
     }
 }
@@ -462,6 +461,10 @@ fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool) -> Result<
     set_visible(workspace, Panel::History, app.ui.show_undo_history)?;
     set_visible(workspace, Panel::Plugins, app.ui.show_plugins)?;
     set_visible(workspace, Panel::PluginBrowser, app.ui.show_plugin_browser)?;
+    // Opened while it was a tab behind another: brought to the front.
+    if app.plugin_browser.reveal && workspace.layout().panel_state(&Panel::PluginBrowser) == PanelState::Open {
+        checked(workspace, |next| next.apply(Action::activate(Panel::PluginBrowser), false, permissions).map(drop))?;
+    }
     set_visible(workspace, Panel::PluginSlot, app.ui.show_plugin_slot)?;
     if edit {
         set_visible(workspace, Panel::Clips, app.ui.show_clip_list)?;
@@ -485,6 +488,10 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
     }
     app.ui.show_plugins = layout.contains(&Panel::Plugins);
     app.ui.show_plugin_browser = layout.contains(&Panel::PluginBrowser);
+    // Brought to the front once; a tab picked over it afterwards stays picked.
+    if layout.contains(&Panel::PluginBrowser) {
+        app.plugin_browser.reveal = false;
+    }
     app.ui.show_plugin_slot = layout.contains(&Panel::PluginSlot);
     if edit {
         app.ui.show_clip_list = layout.contains(&Panel::Clips);
@@ -518,6 +525,12 @@ fn operation(fields: &serde_json::Map<String, Value>) -> Result<DockOperation, S
         return Err("zone must be tab, center, left, right, top, bottom, above or below".into());
     }
     serde_json::from_value(Value::Object(fields.clone())).map_err(|error| error.to_string())
+}
+
+/// Whether `panel` is in the front window's layout and showing, not a tab behind another.
+pub(crate) fn in_front(app: &crate::SoundApp, panel: Panel) -> bool {
+    let workspace = if app.ui.window == crate::MainWindow::Edit { &app.ui.docking } else { &app.ui.mix_docking };
+    workspace.layout().panel_state(&panel) == PanelState::Front
 }
 
 /// `ui.dock` and `ui.dock.reset`, applied to the front window's workspace.

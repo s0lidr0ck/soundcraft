@@ -157,6 +157,8 @@ pub struct PluginBrowser {
     /// The name typed for a preset being saved or renamed (and the preset being renamed).
     preset_name: String,
     renaming: Option<String>,
+    /// Opened while docked behind another tab: the dock brings it to the front.
+    pub(crate) reveal: bool,
 }
 
 /// A slot the browser inserts into.
@@ -181,6 +183,7 @@ impl PluginBrowser {
     /// The window was opened: read the list afresh and put the keyboard in the search field.
     pub fn opened(&mut self) {
         self.stale = true;
+        self.reveal = true;
         self.focus.anywhere();
     }
 
@@ -536,7 +539,7 @@ fn sidebar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens) {
             };
             let on = side == current;
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-            let fg = if on { t.text_on(t.accent) } else { t.text };
+            let fg = if on { t.on_selection } else { t.text };
             if on {
                 ui.painter().rect_filled(r, 0.0, t.accent);
             } else if resp.hovered() {
@@ -546,7 +549,7 @@ fn sidebar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens) {
                 ui.painter().rect_stroke(
                     r.shrink(1.0),
                     2.0,
-                    egui::Stroke::new(1.5, if on { t.text_on(t.accent) } else { t.accent }),
+                    egui::Stroke::new(1.5, if on { t.on_selection } else { t.accent }),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -557,7 +560,7 @@ fn sidebar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens) {
                 egui::Align2::RIGHT_CENTER,
                 n.to_string(),
                 regular(11.0),
-                if on { t.text_on(t.accent) } else { t.text_dim },
+                if on { t.on_selection } else { t.text_dim },
             );
             let spoken = crate::localized_format!("{label}, {count} plugins", label = label, count = n);
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, &spoken));
@@ -610,9 +613,11 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
 
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
     let name_x = head.min.x + STAR;
-    let maker_x = (head.max.x - FORMAT - MAKER).max(name_x + 120.0);
+    // Docked narrow, the Maker column gives its room to the names; the details pane still says the maker.
+    let with_maker = head.max.x - FORMAT - MAKER >= name_x + 160.0;
+    let maker_x = if with_maker { head.max.x - FORMAT - MAKER } else { head.max.x - FORMAT };
     let format_x = head.max.x - FORMAT;
-    for (x, label) in [(name_x, "Name"), (maker_x, "Maker"), (format_x, "Format")] {
+    for (x, label) in [(name_x, "Name"), (maker_x, "Maker"), (format_x, "Format")].into_iter().filter(|(_, l)| with_maker || *l != "Maker") {
         ui.painter().text(
             pos2(x, head.center().y),
             egui::Align2::LEFT_CENTER,
@@ -674,7 +679,7 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                     resp.scroll_to_me(None);
                 }
                 let on = Some(i) == selected_at;
-                let (fg, dim) = if on { (t.text_on(t.accent), t.text_on(t.accent)) } else { (t.text, t.text_dim) };
+                let (fg, dim) = if on { (t.on_selection, t.on_selection) } else { (t.text, t.text_dim) };
                 if on {
                     ui.painter().rect_filled(r, 0.0, t.accent);
                 } else if resp.hovered() {
@@ -685,7 +690,7 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                     ui.painter().rect_stroke(
                         r.shrink(1.0),
                         2.0,
-                        egui::Stroke::new(1.5, if on { t.text_on(t.accent) } else { t.accent }),
+                        egui::Stroke::new(1.5, if on { t.on_selection } else { t.accent }),
                         egui::StrokeKind::Inside,
                     );
                 }
@@ -703,13 +708,15 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                     let sub = crate::localized_format!("· preset: {preset}", preset = preset);
                     name_clip.text(pos2(name_rect.max.x + 8.0, r.center().y), egui::Align2::LEFT_CENTER, sub, regular(11.5), dim);
                 }
-                ui.painter().with_clip_rect(Rect::from_min_max(pos2(maker_x, r.min.y), pos2(format_x - 6.0, r.max.y))).text(
-                    pos2(maker_x, r.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    &p.vendor,
-                    regular(12.0),
-                    fg,
-                );
+                if with_maker {
+                    ui.painter().with_clip_rect(Rect::from_min_max(pos2(maker_x, r.min.y), pos2(format_x - 6.0, r.max.y))).text(
+                        pos2(maker_x, r.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &p.vendor,
+                        regular(12.0),
+                        fg,
+                    );
+                }
                 painter.text(
                     pos2(format_x, r.center().y),
                     egui::Align2::LEFT_CENTER,
@@ -780,7 +787,7 @@ fn details(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
             Some(d) => crate::localized_format!("Insert on {track}", track = d),
             None => crate::localization::text("Insert").to_string(),
         };
-        let insert = egui::Button::new(egui::RichText::new(label).font(bold(12.0)).color(t.text_on(t.accent)))
+        let insert = egui::Button::new(egui::RichText::new(label).font(bold(12.0)).color(t.on_selection))
             .fill(t.accent)
             .min_size(vec2(ui.available_width() - 40.0, 28.0));
         let resp = ui.add_enabled(destination.is_some(), insert);
@@ -839,6 +846,8 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
     let own = app.plugin_browser.presets.get(&p.id).cloned().unwrap_or_default();
     egui::ScrollArea::vertical().id_salt("soundcraft-plugin-browser-presets").auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
+        // A picked preset's text on the accent, as on every selected item here.
+        ui.visuals_mut().selection.stroke.color = t.on_selection;
         let mut line = |ui: &mut Ui, name: &str, own: bool| {
             let on = selected.as_deref() == Some(name);
             let shown = preset_label(name);
@@ -1002,7 +1011,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Text on a category colour and the selected line's text on the accent stay readable in both themes.
+    /// Text on a category colour stays readable in both themes.
     #[test]
     fn colours_stay_readable_in_both_themes() {
         for dark in [true, false] {
@@ -1016,12 +1025,45 @@ mod tests {
                     crate::theme::contrast_ratio(text, fill)
                 );
             }
-            let on = t.text_on(t.accent);
-            assert!(
-                crate::theme::contrast_ratio(on, t.accent) >= 4.5,
-                "dark {dark}: selected text {:.2}",
-                crate::theme::contrast_ratio(on, t.accent)
-            );
         }
+    }
+
+    /// In Light, the selected result's name is painted in the on-selection colour, the light text the accent needs.
+    #[test]
+    fn the_selected_line_is_painted_in_the_on_selection_colour_in_light() {
+        use egui::epaint::Shape;
+        let _palette = crate::theme::lock_test_palette();
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("ui.theme", serde_json::json!({"mode": "light"})).unwrap();
+        app.run("window.plugin_browser", serde_json::json!({})).unwrap();
+        // With no track to aim at, the browser opens on its instruments.
+        let plugin = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
+        app.plugin_browser.selected = Some(plugin.id.to_string());
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(egui::vec2(1600.0, 1000.0))
+            .build_ui_state(
+                |ui, app: &mut crate::SoundApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
+        h.run_steps(6);
+        assert!(crate::theme::is_light());
+        let painted: Vec<egui::Color32> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(text) if text.galley.job.text == plugin.name => text.galley.job.sections.first().map(|f| f.format.color),
+                _ => None,
+            })
+            .collect();
+        let want = Tokens::LIGHT.on_selection;
+        h.state_mut().run("ui.theme", serde_json::json!({"mode": "dark"})).unwrap();
+        h.run_steps(2);
+        assert!(painted.contains(&want), "the selected line's name is drawn in {want:?}; painted {painted:?}");
     }
 }

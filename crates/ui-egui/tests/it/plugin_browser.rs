@@ -228,3 +228,28 @@ fn reopening_by_docking_reads_marks_changed_while_closed() {
     let label = h.get_by_label_contains(&format!("{name}, ")).accesskit_node().label().unwrap_or_default();
     assert!(label.ends_with("favorite"), "the reopened window shows the new mark: {label}");
 }
+
+#[test]
+fn it_opens_as_a_tab_beside_clips_and_the_window_menu_brings_it_back_to_the_front() {
+    use craft_behavior::dock::PanelState;
+    use soundcraft_ui_egui::docking::Panel;
+    let mut h = opened(true);
+    let state = |h: &Harness<'_, SoundApp>, p: Panel| h.state().ui.docking.layout().panel_state(&p);
+    assert!(!h.state().ui.docking.layout().floating.iter().any(|w| w.contains(&Panel::PluginBrowser)), "docked, not floating");
+    assert_eq!(state(&h, Panel::PluginBrowser), PanelState::Front);
+    assert_eq!(state(&h, Panel::Clips), PanelState::Open, "Clips is the tab behind it, in the same group");
+    assert_eq!(focused(&h), Some(plugin_browser::search_id()));
+    h.state_mut().run("ui.dock", json!({"operation": "activate", "panel": "clips"})).unwrap();
+    h.run_steps(3);
+    assert_eq!(state(&h, Panel::PluginBrowser), PanelState::Open);
+    // The menu brings the tab behind Clips to the front, rather than closing it.
+    h.state_mut().run("window.plugin_browser", json!({})).unwrap();
+    h.run_steps(4);
+    assert!(h.state().ui.show_plugin_browser);
+    assert_eq!(state(&h, Panel::PluginBrowser), PanelState::Front);
+    assert_eq!(focused(&h), Some(plugin_browser::search_id()), "with the keyboard in its search");
+    // Once in front, the menu closes it as before; and a tab picked over it stays picked.
+    h.state_mut().run("window.plugin_browser", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(!h.state().ui.show_plugin_browser);
+}
