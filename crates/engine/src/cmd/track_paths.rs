@@ -174,11 +174,11 @@ fn folders_holding(s: &Session, users: &HashSet<TrackId>) -> HashSet<TrackId> {
 
 /// Whether track `t` shows once it is unhidden and every folder holding it is open:
 /// `Session::track_shown` follows at most 64 folder links, so a deeper or cyclic chain, as a
-/// hostile file can hold, never shows.
-fn within_reach(s: &Session, t: &Track) -> bool {
+/// hostile file can hold, never shows. `index` maps ids to tracks, so each link is one lookup.
+fn within_reach(index: &HashMap<TrackId, &Track>, t: &Track) -> bool {
     let mut folder = t.folder;
     for _ in 0..64 {
-        let Some(parent) = folder.and_then(|id| s.track(id)) else { return true };
+        let Some(parent) = folder.and_then(|id| index.get(&id)) else { return true };
         folder = parent.folder;
     }
     false
@@ -221,8 +221,11 @@ fn show(e: &mut Engine, p: &Value, only: bool) -> Result<Value> {
     let s = e.session();
     let users: HashSet<TrackId> = tracks.iter().copied().collect();
     // Show only must not hide the other tracks unless every track using the path is then shown.
-    if only && s.tracks.iter().any(|t| users.contains(&t.id) && !within_reach(s, t)) {
-        return Err(bad(id, "a track using this path is nested in too many folders to be shown, so no track was hidden"));
+    if only {
+        let index: HashMap<TrackId, &Track> = s.tracks.iter().map(|t| (t.id, t)).collect();
+        if s.tracks.iter().any(|t| users.contains(&t.id) && !within_reach(&index, t)) {
+            return Err(bad(id, "a track using this path is nested in too many folders to be shown, so no track was hidden"));
+        }
     }
     let folders = folders_holding(s, &users);
     let target = |t: &Track| show_target(t, &users, &folders, only);
