@@ -19,6 +19,8 @@ pub struct MidiEditorState {
     pub clip: Option<ClipId>,
     /// Rubber-band selection start (screen position).
     pub band: Option<egui::Pos2>,
+    /// The note whose stem a velocity-lane drag holds, fixed for the whole drag.
+    pub vel_grab: Option<usize>,
 }
 
 impl MidiEditorState {
@@ -29,6 +31,7 @@ impl MidiEditorState {
             self.selected.clear();
             self.drag = None;
             self.band = None;
+            self.vel_grab = None;
         }
         self.clip = Some(id);
     }
@@ -315,6 +318,15 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
         op = Some(("event.quantize", json!({"grid": grid_ticks, "strength": 100})));
     }
     if let Some((id, mut p)) = op {
+        // With notes selected, the velocity buttons change only those notes; otherwise the whole clip.
+        if id == "event.change_velocity" && !app.midi.selected.is_empty() {
+            let moved = app.run("midi.notes_velocity", json!({"clip": cid.0, "indices": app.midi.selected, "add": p["add"]}));
+            if let Some(after) = moved.ok().and_then(|v| serde_json::from_value::<Vec<usize>>(v["indices"].clone()).ok()) {
+                app.midi.selected = after;
+                app.midi.selected.sort_unstable();
+            }
+            return;
+        }
         p["clips"] = json!([cid.0]);
         let _ = app.run(id, p);
     }
@@ -611,14 +623,57 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
         ui.painter().line_segment([pos2(x + 1.0, vel.max.y - 2.0), pos2(x + 1.0, vel.max.y - 2.0 - h)], Stroke::new(3.0, col));
         ui.painter().circle_filled(pos2(x + 1.0, vel.max.y - 2.0 - h), 2.5, col);
     }
-    if (vresp.clicked() || vresp.dragged())
-        && let Some(p) = vresp.interact_pointer_pos()
-        && let Some((i, n)) = sequence.notes.iter().enumerate().min_by_key(|(_, n)| ((g.x_of(n.start) - p.x).abs() * 10.0) as i64)
-        && (g.x_of(n.start) - p.x).abs() < 8.0
-    {
-        let v = (((vel.max.y - 2.0 - p.y) / (vel.height() - 4.0)) * 127.0).round().clamp(1.0, 127.0) as i64;
-        let _ = app.engine.execute_merged("midi.note_edit", &json!({"clip": cid.0, "index": i, "velocity": v}), &format!("vel:{}", cid.0));
+    if !(vresp.clicked() || vresp.dragged()) {
+        app.midi.vel_grab = None;
+        return;
     }
+    let Some(p) = vresp.interact_pointer_pos() else { return };
+    // Pick the stem once, where the press began, and keep it for the whole drag.
+    if app.midi.vel_grab.is_none() {
+        let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
+        app.midi.vel_grab = velocity_stem_at(&sequence.notes, &app.midi.selected, |t| g.x_of(t), origin.x);
+    }
+    let Some(grab) = app.midi.vel_grab else { return };
+    let Some(current) = sequence.notes.get(grab).map(|n| i64::from(n.velocity)) else {
+        app.midi.vel_grab = None;
+        return;
+    };
+    let v = (((vel.max.y - 2.0 - p.y) / (vel.height() - 4.0)) * 127.0).round().clamp(1.0, 127.0) as i64;
+    let targets = velocity_targets(grab, &app.midi.selected);
+    if v != current
+        && let Ok(r) = app.engine.execute_merged(
+            "midi.notes_velocity",
+            &json!({"clip": cid.0, "indices": targets, "add": v - current}),
+            &format!("vel:{}", cid.0),
+        )
+        && let Ok(after) = serde_json::from_value::<Vec<usize>>(r["indices"].clone())
+        && after.len() == targets.len()
+    {
+        // A velocity change can re-sort notes that differ only in velocity: follow them.
+        app.midi.vel_grab = after.first().copied();
+        if targets.len() > 1 {
+            app.midi.selected = after;
+            app.midi.selected.sort_unstable();
+        }
+    }
+}
+
+/// The note whose velocity stem is at `x`: within 8 points, the nearest, and a selected note over
+/// an unselected one at the same distance (a chord's stems sit on top of each other).
+fn velocity_stem_at(notes: &[soundcraft_midi::Note], selected: &[usize], x_of: impl Fn(i64) -> f32, x: f32) -> Option<usize> {
+    notes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (i, (x_of(n.start) - x).abs()))
+        .filter(|&(_, d)| d < 8.0)
+        .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| selected.contains(&b.0).cmp(&selected.contains(&a.0))))
+        .map(|(i, _)| i)
+}
+
+/// The notes a velocity drag on `grab`'s stem changes: the whole selection when `grab` is in it,
+/// else `grab` alone. `grab` comes first.
+fn velocity_targets(grab: usize, selected: &[usize]) -> Vec<usize> {
+    if selected.contains(&grab) { std::iter::once(grab).chain(selected.iter().copied().filter(|&i| i != grab)).collect() } else { vec![grab] }
 }
 
 #[cfg(test)]
@@ -685,6 +740,24 @@ mod tests {
         // The note trimmed from 300 now sorts first; the selected note at 100 moved up a place.
         let notes = [note(50), note(100), note(200)];
         assert_eq!(reselected(&notes, &[note(200)], 0), [0, 2]);
+    }
+
+    #[test]
+    fn a_velocity_drag_changes_the_selected_notes() {
+        let note = |pitch, start| soundcraft_midi::Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start, length: 10 };
+        // A C-major chord at 0 and single notes after it; one point per tick.
+        let notes = [note(60, 0), note(64, 0), note(67, 0), note(60, 100), note(62, 200)];
+        let x_of = |t: i64| t as f32;
+        // Selecting the chord's middle note and grabbing the shared stem holds that note, not the first or last.
+        assert_eq!(velocity_stem_at(&notes, &[1], x_of, 2.0), Some(1));
+        assert_eq!(velocity_stem_at(&notes, &[], x_of, 98.0), Some(3), "with nothing selected the nearest stem wins");
+        assert_eq!(velocity_stem_at(&notes, &[], x_of, 150.0), None, "no stem within reach");
+        // Grabbing a selected note's stem changes every selected note, and only those.
+        let mut t = velocity_targets(3, &[0, 3]);
+        assert_eq!(t[0], 3, "the grabbed note leads");
+        t.sort_unstable();
+        assert_eq!(t, [0, 3]);
+        assert_eq!(velocity_targets(4, &[0, 3]), [4], "an unselected stem changes only itself");
     }
 
     #[test]

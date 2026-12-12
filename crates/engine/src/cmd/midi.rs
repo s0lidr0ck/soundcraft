@@ -23,6 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("midi.note_edit", "Edit Note", [], None, "{clip, index, pitch?, start_ticks?, length_ticks?, velocity?}", always, note_edit),
         cmd!("midi.note_delete", "Delete Notes", [], None, "{clip, indices: [n]}", always, note_delete),
         cmd!("midi.notes_move", "Move Notes", [], None, "{clip, indices: [n], ticks?: 0, semitones?: 0}", always, notes_move),
+        cmd!("midi.notes_velocity", "Change Note Velocity", [], None, "{clip, indices: [n], set?: 1-127 | add?: n}", always, notes_velocity),
     ]
 }
 
@@ -151,6 +152,39 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"moved": idx.len(), "indices": indices}))
 }
 
+/// Set or shift the velocity of the notes at `indices` only. Each result is clamped to 1–127.
+/// Returns where each edited note sits after the re-sort, in the order `indices` named them.
+fn notes_velocity(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = clip_id(p, "midi.notes_velocity")?;
+    let mut idx = indices(p);
+    let set = p.get("set").and_then(Value::as_i64);
+    let add = p.get("add").and_then(Value::as_i64);
+    if set.is_none() && add.is_none() {
+        return Err(bad("midi.notes_velocity", "`set` or `add` required"));
+    }
+    let seq = seq_mut(e, id, "midi.notes_velocity")?;
+    let mut seen = vec![false; seq.notes.len()];
+    idx.retain(|&i| i < seen.len() && !std::mem::replace(&mut seen[i], true));
+    let mut edited = Vec::with_capacity(idx.len());
+    for &i in &idx {
+        if let Some(n) = seq.notes.get_mut(i) {
+            let v = set.unwrap_or_else(|| i64::from(n.velocity).saturating_add(add.unwrap_or(0)));
+            n.velocity = v.clamp(1, 127) as u8;
+            edited.push(*n);
+        }
+    }
+    seq.sort();
+    let mut taken = vec![false; seq.notes.len()];
+    let mut after = Vec::with_capacity(edited.len());
+    for m in &edited {
+        if let Some(j) = seq.notes.iter().enumerate().position(|(j, n)| !taken[j] && n == m) {
+            taken[j] = true;
+            after.push(j);
+        }
+    }
+    Ok(json!({"changed": edited.len(), "indices": after}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,6 +206,27 @@ mod tests {
         e.execute("midi.note_delete", &json!({"clip": clip, "indices": [0]})).unwrap();
         assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().map(Vec::len), Some(1));
         assert!(e.execute("midi.note_edit", &json!({"clip": clip, "index": 99})).is_err());
+    }
+
+    #[test]
+    fn notes_velocity_changes_only_the_named_notes() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        for s in [0, 480, 960, 1440] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": s, "velocity": 100})).unwrap();
+        }
+        let vels = |e: &mut Engine| -> Vec<i64> {
+            let n = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
+            n["notes"].as_array().unwrap().iter().map(|x| x["velocity"].as_i64().unwrap()).collect()
+        };
+        e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [0, 2], "add": 20})).unwrap();
+        let v = vels(&mut e);
+        assert!(v[0] > v[1] && v[2] > v[3], "the named notes rose: {v:?}");
+        assert_eq!((v[1], v[3]), (100, 100), "the others, including the last note, kept theirs: {v:?}");
+        e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [1], "set": 300})).unwrap();
+        assert!(vels(&mut e)[1] <= 127, "set is clamped");
+        assert!(e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [1]})).is_err());
     }
 
     #[test]
