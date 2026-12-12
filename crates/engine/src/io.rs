@@ -1067,8 +1067,8 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
 /// synced file beside `path`, which then replaces it, so a failed write keeps the old file whole.
 /// A link at `path` is followed, as [`write_file`] follows it; a folder or a read-only file there
 /// is refused. A file it replaces keeps its permissions: on Unix its group and mode (a new file is
-/// created private), on Windows its access list and attributes. If they can't be kept, the old file
-/// stays.
+/// created private), and on Linux its access control list and security label; on Windows its
+/// access list and attributes. If they can't be kept, the old file stays.
 pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
     if cfg!(target_arch = "wasm32") {
         return write_file(path, bytes);
@@ -1103,7 +1103,7 @@ pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
             Err(err) => return Err(EngineError::Io(format!("{}: {err}", tmp.display()))),
         };
         // If the old file's permissions can't be given to the new one, the old file is kept.
-        let kept = keep_permissions(&f, replaced.as_ref());
+        let kept = keep_permissions(&f, &file, replaced.as_ref());
         let written = kept.and_then(|()| std::io::Write::write_all(&mut f, bytes)).and_then(|()| f.sync_all());
         drop(f);
         return swap_in(&tmp, &file, written, replaced.is_some());
@@ -1173,23 +1173,62 @@ fn swap_in(tmp: &Path, file: &Path, written: std::io::Result<()>, _replacing: bo
     replace_with(tmp, file, written)
 }
 
-/// Gives the file [`write_file_replacing`] writes the group and mode of the file it replaces. If
-/// the group can't be given, the new file grants that group nothing rather than handing the old
-/// group's access to another. Set-id and sticky bits are not carried over. On Windows the one flag
-/// permissions carry, read-only, is refused before, and the swap keeps the rest.
+/// Gives the file [`write_file_replacing`] writes the group and mode of the file `old` it
+/// replaces, and on Linux its access control list and security label. If the group can't be
+/// given, the new file grants that group nothing rather than handing the old group's access to
+/// another. Set-id and sticky bits are not carried over. On Windows the one flag permissions
+/// carry, read-only, is refused before, and the swap keeps the rest.
 #[cfg(unix)]
-fn keep_permissions(file: &std::fs::File, replaced: Option<&std::fs::Metadata>) -> std::io::Result<()> {
+fn keep_permissions(file: &std::fs::File, old: &Path, replaced: Option<&std::fs::Metadata>) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-    let Some(old) = replaced else { return Ok(()) };
-    let mut mode = old.mode() & 0o777;
-    if file.metadata()?.gid() != old.gid() && std::os::unix::fs::fchown(file, None, Some(old.gid())).is_err() {
+    let Some(held) = replaced else { return Ok(()) };
+    let mut mode = held.mode() & 0o777;
+    let same_group = file.metadata()?.gid() == held.gid() || std::os::unix::fs::fchown(file, None, Some(held.gid())).is_ok();
+    if !same_group {
         mode &= !0o070;
     }
-    file.set_permissions(std::fs::Permissions::from_mode(mode))
+    file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    keep_access_rules(file, old, same_group)
 }
 
 #[cfg(not(unix))]
-fn keep_permissions(_file: &std::fs::File, _replaced: Option<&std::fs::Metadata>) -> std::io::Result<()> {
+fn keep_permissions(_file: &std::fs::File, _old: &Path, _replaced: Option<&std::fs::Metadata>) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Linux keeps access rules finer than the mode in extended attributes: an access control list
+/// (POSIX or NFSv4) and a security label. Each one the old file has is given to the new file
+/// unless it already has the same. If it can't be, the save fails and the old file stays.
+#[cfg(target_os = "linux")]
+fn keep_access_rules(file: &std::fs::File, old: &Path, same_group: bool) -> std::io::Result<()> {
+    use rustix::io::Errno;
+    const RULES: [&str; 3] = ["system.posix_acl_access", "system.nfs4_acl", "security.selinux"];
+    // An extended attribute holds at most 64 KiB on Linux.
+    let (mut held, mut ours) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+    for name in RULES {
+        let len = match rustix::fs::getxattr(old, name, &mut held[..]) {
+            Ok(len) => len,
+            Err(err) if err == Errno::NODATA || err == Errno::NOTSUP => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let rule = &held[..len];
+        if matches!(rustix::fs::fgetxattr(file, name, &mut ours[..]), Ok(n) if &ours[..n] == rule) {
+            continue;
+        }
+        // The list's group entry is for the file's group: on another group it would grant
+        // that group the old one's access.
+        if !same_group && name == "system.posix_acl_access" {
+            return Err(std::io::Error::other("the file's group can't be kept, and its access list depends on it"));
+        }
+        rustix::fs::fsetxattr(file, name, rule, rustix::fs::XattrFlags::empty())?;
+    }
+    Ok(())
+}
+
+/// Other Unix systems keep access control lists where no safe interface reaches them, so they
+/// are not copied there.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn keep_access_rules(_file: &std::fs::File, _old: &Path, _same_group: bool) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -1825,6 +1864,64 @@ mod export_replacement_tests {
         write_file_replacing(path, b"new").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Replacing a preset keeps its access list. The test preset is made private (inheritance
+    /// removed, its owner and the system only), read back with `icacls`, saved again, and read
+    /// back again.
+    #[cfg(windows)]
+    #[test]
+    fn replacing_keeps_the_access_list() {
+        let dir = scratch("dacl");
+        let file = dir.join("vox.json");
+        let path = file.to_str().unwrap();
+        write_file_replacing(path, b"old").unwrap();
+        let access_list = || {
+            let out = std::process::Command::new("icacls").arg(&file).output().unwrap();
+            assert!(out.status.success(), "icacls could not read the access list");
+            String::from_utf8_lossy(&out.stdout).replace(path, "")
+        };
+        let inherited = access_list();
+        let private =
+            std::process::Command::new("icacls").arg(&file).args(["/inheritance:r", "/grant:r", "*S-1-3-4:F", "*S-1-5-18:F"]).output().unwrap();
+        assert!(private.status.success(), "icacls could not set the access list");
+        let set = access_list();
+        assert_ne!(set, inherited, "the test preset's access list changed");
+        write_file_replacing(path, b"new").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(access_list(), set, "the replaced preset kept its access list");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On Linux a preset's access control list survives a save. The test adds an entry for the
+    /// preset's own owner, which grants nothing new. Skipped, with the reason printed, where
+    /// `setfacl` or ACL support is missing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replacing_keeps_an_access_control_list() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = scratch("acl");
+        let file = dir.join("vox.json");
+        let path = file.to_str().unwrap();
+        write_file_replacing(path, b"old").unwrap();
+        let access_list = |file: &Path| {
+            let mut buf = vec![0u8; 64 * 1024];
+            rustix::fs::getxattr(file, "system.posix_acl_access", &mut buf[..]).map(|n| buf[..n].to_vec())
+        };
+        let entry = format!("u:{}:r", std::fs::metadata(&file).unwrap().uid());
+        match std::process::Command::new("setfacl").args(["-m", &entry]).arg(&file).output() {
+            Ok(out) if out.status.success() => {}
+            other => {
+                eprintln!("skipped: setfacl is missing or this filesystem has no ACLs ({other:?})");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        }
+        let set = access_list(&file).unwrap();
+        write_file_replacing(path, b"new").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(access_list(&file).unwrap(), set, "the replaced preset kept its access list");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A swap Windows refuses leaves the old file in place and nothing beside it.
