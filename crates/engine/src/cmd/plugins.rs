@@ -17,9 +17,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "List Plugin Catalog",
             [],
             None,
-            "{search?, format?: builtin|clap|vst3|au, kind?: effect|instrument, category?, vendor?, favorites?: bool, hidden?: bool, all?: bool, scan?: bool} → {plugins: [{id, name, vendor, format, kind, category, version, path?, status: new|scanned|disabled, favorite, hidden}], total, failures: [{format, path, reason}], saved: bool} — favorites first; hidden plugins only with hidden: true, every plugin (hidden and switched-off formats too) with all: true; total counts every plugin known; scan: true scans switched-on hosts that haven't yet",
+            "{search?, format?: builtin|clap|vst3|au, kind?: effect|instrument, category?, vendor?, favorites?: bool, hidden?: bool, recent?: bool, all?: bool, scan?: bool} → {plugins: [{id, name, vendor, format, kind, category, version, path?, status: new|scanned|disabled, favorite, hidden}], total, failures: [{format, path, reason}], saved: bool} — favorites first (recent: true lists the plugins mix.insert / mix.instrument put in lately, newest first, at most 20); hidden plugins only with hidden: true, every plugin (hidden and switched-off formats too) with all: true; total counts every plugin known; scan: true scans switched-on hosts that haven't yet",
             always,
-            list
+            |e, p| warned(e, p, list)
         ),
         cmd!(
             query "plugins.set_favorite",
@@ -28,7 +28,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{plugin, value?: bool} — toggles without value; kept per user, not in the session; never scans or loads a plugin → {plugin, favorite, saved, checked: false when no scan has listed it yet}",
             always,
-            |e, p| set_mark(e, p, Mark::Favorite)
+            |e, p| warned(e, p, |e, p| set_mark(e, p, Mark::Favorite))
         ),
         cmd!(
             query "plugins.set_hidden",
@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{plugin, value?: bool} — toggles without value; kept per user, not in the session; never scans or loads a plugin → {plugin, hidden, saved, checked: false when no scan has listed it yet}",
             always,
-            |e, p| set_mark(e, p, Mark::Hidden)
+            |e, p| warned(e, p, |e, p| set_mark(e, p, Mark::Hidden))
         ),
         cmd!(
             query "plugins.settings",
@@ -46,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{} → {formats: [{format, on, standard: [path], folders: [path]}], saved} — the formats scanned and the folders searched; never scans",
             always,
-            settings
+            |e, p| warned(e, p, settings)
         ),
         cmd!(
             query "plugins.set_format",
@@ -55,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{format: clap|vst3|au, on?: bool} — toggles without on; a format switched off is not scanned and its plugins are not offered; kept per user → {format, on, saved}",
             always,
-            set_format
+            |e, p| warned(e, p, set_format)
         ),
         cmd!(
             query "plugins.add_folder",
@@ -64,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{format: clap|vst3, path} — a folder to scan on top of the standard ones; scanned now if the format has scanned before; kept per user → {format, folders: [path], saved}",
             always,
-            |e, p| folder(e, p, true)
+            |e, p| warned(e, p, |e, p| folder(e, p, true))
         ),
         cmd!(
             query "plugins.remove_folder",
@@ -73,7 +73,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{format: clap|vst3, path} — stop scanning an added folder; its plugins leave the list → {format, folders: [path], saved}",
             always,
-            |e, p| folder(e, p, false)
+            |e, p| warned(e, p, |e, p| folder(e, p, false))
         ),
         cmd!(
             query "plugins.set_view",
@@ -82,7 +82,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{setting: slot_group|slot_view, value} — how the slot panel lists plugins: slot_group category (default), maker or az; slot_view list (default) or grid; kept per user → {setting, value, saved}",
             always,
-            set_view
+            |e, p| warned(e, p, set_view)
         ),
         cmd!(
             query "plugins.scan",
@@ -91,7 +91,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{mode?: new|all, plugin?, file?} — new (default) reads only plugin files that are new or changed, all reads every file again, plugin reads that plugin's file again, file reads again a file a scan couldn't load (a path from plugins.list failures); switched-off formats are skipped; loads plugin binaries, so it can take a while → {scanned: count, failures: count}",
             always,
-            scan
+            |e, p| warned(e, p, scan)
         ),
         cmd!(
             query "plugins.mark_seen",
@@ -100,12 +100,28 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{plugins?: [id]} — clears the new mark (every listed plugin without plugins); kept per user → {count, saved}",
             always,
-            mark_seen
+            |e, p| warned(e, p, mark_seen)
         ),
     ]
 }
 
 const FORMATS: [Format; 3] = [Format::Clap, Format::Vst3, Format::Au];
+
+/// Runs a plugin command and returns, in `warnings`, what it reported to the user meanwhile (a settings file that
+/// couldn't be read or saved), so an automation client that never sees the message queue learns it too.
+fn warned(e: &mut Engine, p: &Value, f: impl FnOnce(&mut Engine, &Value) -> Result<Value>) -> Result<Value> {
+    let before = e.messages_total();
+    let mut v = f(e, p)?;
+    let new = usize::try_from(e.messages_total().saturating_sub(before)).unwrap_or(usize::MAX);
+    let warnings = e.messages_since(before).to_vec();
+    if !warnings.is_empty() {
+        v["warnings"] = json!(warnings);
+        if new > warnings.len() {
+            v["warnings_dropped"] = json!(new - warnings.len());
+        }
+    }
+    Ok(v)
+}
 
 /// The settings marks in force, after taking the file's (and noting why it couldn't be read).
 fn marks_now(e: &mut Engine) -> plugin_catalog::SavedMarks {
@@ -314,12 +330,15 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(k) => Some(Kind::parse(k).ok_or_else(|| bad(ID, format!("unknown kind `{k}` (effect or instrument)")))?),
         None => None,
     };
-    let lower = |key| str_param(p, key).map(str::to_lowercase).filter(|s| !s.is_empty());
-    let (search, category, vendor) = (lower("search"), lower("category"), lower("vendor"));
-    let favorites_only = p.get("favorites").and_then(Value::as_bool).unwrap_or(false);
-    let hidden_only = p.get("hidden").and_then(Value::as_bool).unwrap_or(false);
-    let every = p.get("all").and_then(Value::as_bool).unwrap_or(false);
-    let scan = p.get("scan").and_then(Value::as_bool).unwrap_or(false);
+    let lower = |key| named(key).map(|s| s.map(str::to_lowercase).filter(|s| !s.is_empty()));
+    let (search, category, vendor) = (lower("search")?, lower("category")?, lower("vendor")?);
+    // Left out (or null), a switch is off; given, it must be true or false.
+    let flag = |key: &str| match p.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(v) => v.as_bool().ok_or_else(|| bad(ID, format!("`{key}` must be true or false"))),
+    };
+    let (favorites_only, hidden_only, every, scan) = (flag("favorites")?, flag("hidden")?, flag("all")?, flag("scan")?);
+    let recent_only = flag("recent")?;
     let marks = &marks_now(e);
     let saved = e.plugin_marks.saved();
     let entries = plugin_catalog::entries_with(scan, |f| marks.format_on(f));
@@ -334,8 +353,15 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
         .filter(|x| search.as_deref().is_none_or(|s| [x.name.as_str(), x.vendor.as_str(), x.category].iter().any(|f| f.to_lowercase().contains(s))))
         .map(|x| (marks.is_favorite(&x.id), x))
         .collect();
-    // Favorites first, then by name; the id breaks ties so the order never changes between calls.
-    found.sort_by(|(fa, a), (fb, b)| fb.cmp(fa).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.id.cmp(&b.id)));
+    if recent_only {
+        // The recently inserted ones only, newest first.
+        let at = |id: &str| marks.recent().iter().position(|r| r == id);
+        found.retain(|(_, x)| at(&x.id).is_some());
+        found.sort_by_key(|(_, x)| at(&x.id));
+    } else {
+        // Favorites first, then by name; the id breaks ties so the order never changes between calls.
+        found.sort_by(|(fa, a), (fb, b)| fb.cmp(fa).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.id.cmp(&b.id)));
+    }
     let plugins: Vec<Value> = found
         .into_iter()
         .map(|(favorite, x)| {
@@ -841,9 +867,129 @@ mod tests {
             assert!(e.execute("plugins.list", &p).is_err(), "{p}");
         }
         assert!(e.execute("plugins.list", &json!({"format": "builtin", "kind": "effect"})).is_ok());
-        for left_out in [json!({}), json!({"format": null, "kind": null})] {
+        for p in [json!({"favorites": "true"}), json!({"search": 42}), json!({"vendor": false}), json!({"recent": 1}), json!({"all": "yes"})] {
+            assert!(e.execute("plugins.list", &p).is_err(), "{p}");
+        }
+        for left_out in [json!({}), json!({"format": null, "kind": null, "search": null, "favorites": null})] {
             assert!(e.execute("plugins.list", &left_out).is_ok(), "left out, they don't filter: {left_out}");
         }
+    }
+
+    #[test]
+    fn format_switches_and_added_folders_are_kept_per_user() {
+        let dir = settings_dir("formats-folders");
+        let extra = settings_dir("formats-extra");
+        let mut a = Engine::default();
+        a.set_settings_dir(&dir);
+        assert_eq!(a.execute("plugins.set_format", &json!({"format": "vst3", "on": false})).unwrap()["on"], false);
+        let path = extra.display().to_string();
+        let r = a.execute("plugins.add_folder", &json!({"format": "clap", "path": path})).unwrap();
+        assert_eq!(r["folders"], json!([path]), "{r}");
+        let mut b = Engine::default();
+        b.set_settings_dir(&dir);
+        let formats = b.execute("plugins.settings", &json!({})).unwrap()["formats"].clone();
+        let of = |f: &str| formats.as_array().unwrap().iter().find(|x| x["format"] == f).cloned().unwrap();
+        assert_eq!(of("vst3")["on"], false, "switched off in another run: {formats}");
+        assert_eq!(of("clap")["on"], true);
+        assert_eq!(of("clap")["folders"], json!([path]));
+        b.execute("plugins.remove_folder", &json!({"format": "clap", "path": path})).unwrap();
+        assert_eq!(b.execute("plugins.settings", &json!({})).unwrap()["formats"][0]["folders"], json!([]));
+        // A folder must exist, and built-in plugins can't be switched off.
+        assert!(b.execute("plugins.add_folder", &json!({"format": "clap", "path": extra.join("missing").display().to_string()})).is_err());
+        assert!(b.execute("plugins.set_format", &json!({"format": "builtin", "on": false})).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&extra);
+    }
+
+    #[test]
+    fn scanning_a_file_takes_only_one_a_scan_could_not_load() {
+        let elsewhere = settings_dir("not-a-failure");
+        let file = elsewhere.join("Some.clap");
+        std::fs::write(&file, b"not a plugin").unwrap();
+        let mut e = Engine::default();
+        let r = e.execute("plugins.scan", &json!({"file": file.display().to_string()}));
+        assert!(r.is_err_and(|err| err.to_string().contains("plugins.list failures")), "only a listed failure is read again");
+        let _ = std::fs::remove_dir_all(&elsewhere);
+    }
+
+    #[test]
+    fn marking_plugins_seen_is_kept_per_user() {
+        let dir = settings_dir("seen");
+        let mut a = Engine::default();
+        a.set_settings_dir(&dir);
+        let r = a.execute("plugins.mark_seen", &json!({"plugins": ["clap:com.example.gone"]})).unwrap();
+        assert_eq!((r["count"].clone(), r["saved"].clone()), (json!(1), json!(true)), "{r}");
+        assert!(a.execute("plugins.mark_seen", &json!({"plugins": "clap:com.example.gone"})).is_err(), "a list of ids, not one");
+        let text = std::fs::read_to_string(dir.join(crate::plugin_catalog::PREFS_FILE)).unwrap();
+        assert!(text.contains("clap:com.example.gone"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_toggle_flips_the_mark_this_run_could_not_save() {
+        let dir = settings_dir("pending-toggle");
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        let held = held_lock(&dir);
+        let r = e.execute("plugins.set_favorite", &json!({"plugin": "compressor", "value": true})).unwrap();
+        assert_eq!((r["favorite"].clone(), r["saved"].clone()), (json!(true), json!(false)), "{r}");
+        drop(held);
+        // The file never got the mark: a toggle clears the run's favorite rather than setting the file's.
+        let r = e.execute("plugins.set_favorite", &json!({"plugin": "compressor"})).unwrap();
+        assert_eq!(r["favorite"], false, "{r}");
+        assert!(list(&mut e, json!({"favorites": true})).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_toggle_outside_the_roots_does_not_reveal_the_saved_mark() {
+        use crate::file_access::{AutomationRoots, confine};
+        let dir = settings_dir("restricted-toggle");
+        let agent = settings_dir("restricted-agent");
+        std::fs::write(dir.join(crate::plugin_catalog::PREFS_FILE), r#"{"favorites": ["compressor"]}"#).unwrap();
+        let roots = AutomationRoots::new(&[agent.as_path()], &[agent.as_path()]).unwrap().unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        // Read once unconfined, so the engine holds the file's marks.
+        assert_eq!(list(&mut e, json!({"favorites": true})), vec!["compressor".to_string()]);
+        let r = confine(Some(&roots), || e.execute("plugins.set_favorite", &json!({"plugin": "compressor"})).unwrap());
+        assert_eq!(r["favorite"], true, "toggled from what this call may see, not from the saved favorite: {r}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&agent);
+    }
+
+    #[test]
+    fn a_settings_file_problem_comes_back_in_the_result() {
+        let dir = settings_dir("warned");
+        std::fs::write(dir.join(crate::plugin_catalog::PREFS_FILE), "{broken").unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        let v = e.execute("plugins.list", &json!({})).unwrap();
+        let warnings = v["warnings"].as_array().cloned().unwrap_or_default();
+        assert!(warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("plugin favorites"))), "{v}");
+        let clean = e.execute("plugins.list", &json!({})).unwrap();
+        assert!(clean.get("warnings").is_none(), "no warning once the file was moved aside: {clean}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inserted_plugins_are_listed_as_recent_newest_first_and_kept_per_user() {
+        use soundcraft_model::{ChannelFormat, Session, TrackKind};
+        let dir = settings_dir("recent");
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Tone"));
+        s.edit.selected_tracks = vec![t];
+        let mut e = Engine::new(s);
+        e.set_settings_dir(&dir);
+        assert!(list(&mut e, json!({"recent": true})).is_empty());
+        for plugin in ["compressor", "chorus", "compressor"] {
+            e.execute("mix.insert", &json!({"plugin": plugin})).unwrap();
+        }
+        assert_eq!(list(&mut e, json!({"recent": true})), vec!["compressor".to_string(), "chorus".to_string()], "newest first, once each");
+        let mut later = Engine::default();
+        later.set_settings_dir(&dir);
+        assert_eq!(list(&mut later, json!({"recent": true})), vec!["compressor".to_string(), "chorus".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

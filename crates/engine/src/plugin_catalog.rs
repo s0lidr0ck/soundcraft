@@ -174,7 +174,12 @@ pub struct SavedMarks {
     folders: BTreeSet<String>,
     /// How the plugin windows show their lists, as `<setting>=<value>` (see [`VIEW_SETTINGS`]).
     views: BTreeSet<String>,
+    /// The plugins inserted lately, newest first, at most [`RECENT_CAP`].
+    recent: Vec<String>,
 }
+
+/// How many recently inserted plugins are kept.
+pub const RECENT_CAP: usize = 20;
 
 /// The view settings the plugin windows keep, each with its values; the first is the default.
 pub const VIEW_SETTINGS: [(&str, &[&str]); 2] = [("slot_group", &["category", "maker", "az"]), ("slot_view", &["list", "grid"])];
@@ -201,6 +206,17 @@ impl SavedMarks {
     pub fn folders(&self, format: Format) -> Vec<PathBuf> {
         let prefix = format!("{}:", format.id());
         self.folders.iter().filter_map(|f| f.strip_prefix(&prefix)).map(PathBuf::from).collect()
+    }
+
+    /// The plugins inserted lately, newest first.
+    pub fn recent(&self) -> &[String] {
+        &self.recent
+    }
+
+    fn note_recent(&mut self, id: &str) {
+        self.recent.retain(|r| r != id);
+        self.recent.insert(0, id.to_string());
+        self.recent.truncate(RECENT_CAP);
     }
 
     /// A view setting's value: the one chosen, else its default.
@@ -271,6 +287,8 @@ pub struct PluginMarks {
     /// Changes this run couldn't save (no folder, a folder the roots leave out, a failed write),
     /// laid over the file's marks for the rest of the run.
     unsaved: Vec<(Mark, String, bool)>,
+    /// The recent list as this run has it, when the last insert couldn't be saved to the file.
+    unsaved_recent: Option<Vec<String>>,
 }
 
 impl PluginMarks {
@@ -340,6 +358,9 @@ impl PluginMarks {
         for change in &self.unsaved {
             marks.apply(change);
         }
+        if let Some(recent) = &self.unsaved_recent {
+            marks.recent.clone_from(recent);
+        }
         marks
     }
 
@@ -350,7 +371,37 @@ impl PluginMarks {
 
     /// Are the marks in force all in the file?
     pub fn saved(&self) -> bool {
-        self.dir.is_some() && self.readable && self.unsaved.is_empty()
+        self.dir.is_some() && self.readable && self.unsaved.is_empty() && self.unsaved_recent.is_none()
+    }
+
+    /// Puts a plugin first in the recent list and saves it, holding the lock file; when the file can't be written
+    /// the list still holds for this run, and the reason comes back.
+    pub fn note_recent(&mut self, id: &str) -> Result<(), String> {
+        let saved = (|| {
+            let Some(dir) = self.dir.clone() else { return Err("no settings folder".to_string()) };
+            let _lock = SaveLock::take(&dir)?;
+            if let Some(note) = self.read(true, true) {
+                return Err(note);
+            }
+            if !self.readable {
+                return Err(format!("{} is outside the folders this session may use", dir.display()));
+            }
+            let mut next = self.disk.clone();
+            next.note_recent(id);
+            self.write(&dir, next).map_err(|r| match r {
+                Refusal::NotSaved(why) => why,
+                Refusal::Refused => String::new(),
+            })
+        })();
+        match &saved {
+            Ok(()) => self.unsaved_recent = None,
+            Err(_) => {
+                let mut now = self.current();
+                now.note_recent(id);
+                self.unsaved_recent = Some(now.recent);
+            }
+        }
+        saved
     }
 
     /// Sets one mark (`None` toggles it), then, holding the lock file, writes the file as it is
@@ -360,6 +411,8 @@ impl PluginMarks {
     /// written the change still holds for this run, and the reason comes back.
     pub fn set(&mut self, mark: Mark, id: &str, value: Option<bool>, may_mark: bool) -> SetOutcome {
         let pending = self.unsaved.iter().position(|(m, i, _)| *m == mark && i == id).map(|at| self.unsaved.remove(at));
+        // A toggle of a mark this run couldn't save flips that mark, not the file's.
+        let value = value.or_else(|| pending.as_ref().map(|(_, _, v)| !*v));
         let (value, saved) = match self.write_through(mark, id, value, may_mark) {
             Ok(v) => (v, Ok(())),
             Err(Refusal::Refused) => {
@@ -484,7 +537,11 @@ fn hash(bytes: &[u8]) -> u64 {
 fn unusable(path: &Path) -> bool {
     match crate::io::file_stamp(path) {
         Ok(Some((len, _))) if len > MAX_PREFS_BYTES => true,
-        Ok(Some(_)) => read_capped(path).map_or(true, |b| serde_json::from_slice::<SavedMarks>(&b).is_err()),
+        // Only a file that grew too large or isn't the marks' JSON: one that can't be read now is left where it is.
+        Ok(Some(_)) => match read_capped(path) {
+            Ok(b) => serde_json::from_slice::<SavedMarks>(&b).is_err(),
+            Err(e) => e == too_large(),
+        },
         _ => false,
     }
 }
