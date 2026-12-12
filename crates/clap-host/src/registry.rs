@@ -17,7 +17,10 @@ const MAX_CHOICES: f64 = 128.0;
 #[derive(Default)]
 struct Registry {
     scanned: Option<Vec<ClapDescriptor>>,
+    /// Folders added with `add_search_dir`.
     extra_dirs: Vec<PathBuf>,
+    /// The folders the user added (`set_search_dirs`), kept apart so setting them never drops the others.
+    user_dirs: Vec<PathBuf>,
     /// One leaked `PluginInfo` per plugin type that was actually instantiated (bounded by the
     /// number of distinct installed plugins).
     infos: HashMap<String, &'static PluginInfo>,
@@ -90,7 +93,7 @@ fn modified(path: &Path) -> Option<SystemTime> {
 /// modified time hasn't changed is not read again (nor is one that failed before and hasn't changed).
 fn scan_into(r: &mut Registry, keep_known: bool) {
     let mut dirs = paths::default_search_paths();
-    dirs.extend(r.extra_dirs.iter().cloned());
+    dirs.extend(added(r));
     let (mut files, mut failures) = (HashMap::new(), HashMap::new());
     for path in paths::find_bundles(&dirs) {
         let stamp = modified(&path);
@@ -164,10 +167,10 @@ pub fn rescan_file(path: &Path) -> Result<usize, ClapError> {
 /// and plugins only in removed ones leave the list.
 pub fn set_search_dirs(dirs: Vec<PathBuf>) {
     let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
-    if r.extra_dirs == dirs {
+    if r.user_dirs == dirs {
         return;
     }
-    r.extra_dirs = dirs;
+    r.user_dirs = dirs;
     if r.scanned.is_some() {
         scan_into(&mut r, true);
     }
@@ -176,7 +179,18 @@ pub fn set_search_dirs(dirs: Vec<PathBuf>) {
 /// The standard folders, then the added ones.
 pub fn search_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
     let r = registry().lock().unwrap_or_else(PoisonError::into_inner);
-    (paths::default_search_paths(), r.extra_dirs.clone())
+    (paths::default_search_paths(), added(&r))
+}
+
+/// The added folders: `add_search_dir`'s, then the user's, each once.
+fn added(r: &Registry) -> Vec<PathBuf> {
+    let mut dirs = r.extra_dirs.clone();
+    for d in &r.user_dirs {
+        if !dirs.contains(d) {
+            dirs.push(d.clone());
+        }
+    }
+    dirs
 }
 
 /// The files the scans couldn't load, with the reason, by path.

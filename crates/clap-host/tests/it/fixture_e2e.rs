@@ -287,3 +287,17 @@ fn editors_refuse_to_open_off_the_main_thread() {
     ed.close();
     p.close_editor();
 }
+
+#[test]
+fn setting_the_user_folders_keeps_folders_added_otherwise() {
+    let dir = fixture_dir();
+    soundcraft_clap_host::scan();
+    let user = std::env::temp_dir().join(format!("sc-clap-user-dirs-{}", std::process::id()));
+    std::fs::create_dir_all(&user).unwrap();
+    // The user's folders change (the engine sets them on every read of its marks), with a scan already done.
+    soundcraft_clap_host::set_search_dirs(vec![user.clone()]);
+    soundcraft_clap_host::set_search_dirs(Vec::new());
+    assert!(soundcraft_clap_host::search_dirs().1.iter().any(|d| d == dir), "the added folder is still searched");
+    assert!(soundcraft_clap_host::cached().unwrap_or_default().iter().any(|d| d.id == GAIN), "and its plugins still listed");
+    let _ = std::fs::remove_dir_all(&user);
+}
