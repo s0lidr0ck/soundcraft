@@ -187,16 +187,21 @@ fn capture_window(hwnd: HWND) -> Result<(u32, u32, Vec<u8>), String> {
     };
     use windows_sys::Win32::Storage::Xps::PrintWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
-    // Larger than any screen: a bad size can't ask for a huge buffer.
-    const MAX_SIDE: i32 = 16384;
+    // Checked before the bitmap and the pixel buffer are made: an editor larger than this (64 MiB of pixels at
+    // most) is refused rather than allocated. A 4K screen is about half of it.
+    const MAX_SIDE: i32 = 8192;
+    const MAX_PIXELS: i64 = 16 * 1024 * 1024;
     let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     // SAFETY: a live window of this thread and a RECT to write into.
     if unsafe { GetClientRect(hwnd, &mut r) } == 0 {
         return Err("the plugin's window size can't be read".into());
     }
     let (w, h) = (r.right - r.left, r.bottom - r.top);
-    if w <= 0 || h <= 0 || w > MAX_SIDE || h > MAX_SIDE {
+    if w <= 0 || h <= 0 {
         return Err("the plugin's window has no picture to capture".into());
+    }
+    if w > MAX_SIDE || h > MAX_SIDE || i64::from(w) * i64::from(h) > MAX_PIXELS {
+        return Err(format!("the plugin's window ({w}x{h}) is too large to capture"));
     }
     // SAFETY: the window's own device context, released below.
     let screen = unsafe { GetDC(hwnd) };
@@ -410,7 +415,7 @@ mod tests {
                         0,
                         0,
                         160,
-                        100,
+                        40,
                         window.parent(),
                         std::ptr::null_mut(),
                         GetModuleHandleW(std::ptr::null()),
@@ -420,8 +425,8 @@ mod tests {
                 assert!(!child.is_null(), "child window");
                 // The compositor shows a new window's first paint a moment later (a real editor has
                 // been open for a while when it is captured): try for up to two seconds.
-                let red = |px: &[u8], w: u32, h: u32| {
-                    let i = ((h / 2) as usize * w as usize + (w / 2) as usize) * 4;
+                let red = |px: &[u8], w: u32, _h: u32| {
+                    let i = (20 * w as usize + (w / 2) as usize) * 4;
                     px[i] > 150 && px[i + 1] < 90
                 };
                 let mut shot = window.capture().expect("capture");
@@ -440,10 +445,57 @@ mod tests {
                     let i = (y as usize * w as usize + x as usize) * 4;
                     [px[i], px[i + 1], px[i + 2], px[i + 3]]
                 };
-                for (x, y) in [(w / 2, h / 2), (2, 2), (w - 3, h - 3)] {
+                // The plugin's child fills the top 40 rows only: red there, not below, so an image upside down fails.
+                for (x, y) in [(w / 2, 20), (2, 2), (w - 3, 37)] {
                     let [r, g, b, a] = at(x, y);
                     assert!(r > 150 && g < 90 && b < 90 && a == 255, "pixel at {x},{y} is {r},{g},{b},{a}");
                 }
+                for (x, y) in [(w / 2, h - 3), (2, h - 3)] {
+                    let [r, g, b, a] = at(x, y);
+                    assert!(!(r > 150 && g < 90 && b < 90) && a == 255, "below the child, pixel at {x},{y} is {r},{g},{b},{a}");
+                }
+                window.close();
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
+    }
+
+    /// An editor window larger than the capture limit is refused before its pixels are allocated.
+    #[test]
+    fn a_window_too_large_to_capture_is_refused() {
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let window = HostWindow::new("capture limit test", 200.0, 100.0).expect("host window");
+                // A child window keeps the size it is given (a top-level one is kept to the screen), as a plugin's
+                // editor inside the host window does.
+                let class = wide("STATIC");
+                // SAFETY: a system class, as a child of our live host window.
+                let big = unsafe {
+                    CreateWindowExW(
+                        0,
+                        class.as_ptr(),
+                        std::ptr::null(),
+                        windows_sys::Win32::UI::WindowsAndMessaging::WS_CHILD,
+                        0,
+                        0,
+                        9000,
+                        2000,
+                        window.parent(),
+                        std::ptr::null_mut(),
+                        GetModuleHandleW(std::ptr::null()),
+                        std::ptr::null(),
+                    )
+                };
+                assert!(!big.is_null(), "child window");
+                let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                // SAFETY: our live child window and a RECT to write into.
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(big, &mut r) };
+                let (w, h) = (r.right - r.left, r.bottom - r.top);
+                assert!(i64::from(w) * i64::from(h) > 16 * 1024 * 1024, "the window is larger than the limit: {w}x{h}");
+                let err = capture_window(big).expect_err("refused");
+                assert!(err.contains("too large"), "{err}");
                 window.close();
             })
             .expect("spawn")

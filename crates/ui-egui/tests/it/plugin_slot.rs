@@ -281,6 +281,30 @@ fn a_kept_thumbnail_is_drawn_on_the_grid_tile_until_it_is_cleared() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A stored thumbnail is read as hostile input: one larger than any thumbnail (swapped in on disk) isn't decoded or
+/// drawn; the tile stays the coloured one.
+#[test]
+fn a_stored_picture_larger_than_a_thumbnail_is_not_drawn() {
+    let dir = std::env::temp_dir().join(format!("sc-slot-big-thumbnail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (plugin, name) = unique_effect();
+    let at = soundcraft_engine::plugin_thumbnails::path(&dir, &plugin);
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    image::RgbaImage::from_pixel(2400, 1500, image::Rgba([200, 60, 30, 255])).save(&at).unwrap();
+    let mut a = app(true);
+    a.engine.set_settings_dir(&dir);
+    a.run("plugins.set_view", json!({"setting": "slot_view", "value": "grid"})).unwrap();
+    let mut h = harness(a);
+    h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
+    h.run_steps(4);
+    h.event(Event::Text(name.clone()));
+    h.run_steps(4);
+    assert!(h.query_by_label_contains(&format!("{name}, ")).is_some(), "{name}'s tile is shown");
+    assert_eq!(pictures(&h), 0, "the oversized picture isn't drawn");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Capturing needs a plugin window open: with no audio engine (so no editor), the command says why instead of keeping
 /// an empty picture.
 #[test]

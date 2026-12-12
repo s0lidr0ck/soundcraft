@@ -558,7 +558,8 @@ fn tile(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, width: f32) {
     }
     let on = s.selected.as_ref() == Some(&p.id) && s.selected_preset.is_none();
     let block = Rect::from_min_size(r.min, vec2(width, 72.0));
-    let picture = p.thumbnail.as_deref().and_then(|path| cx.thumbs.get(ui.ctx(), path));
+    // Read only for a tile on screen: tiles scrolled out of view load nothing.
+    let picture = p.thumbnail.as_deref().filter(|_| ui.is_rect_visible(block)).and_then(|path| cx.thumbs.get(ui.ctx(), path));
     let painter = ui.painter();
     let fill = tint(t, &p.category);
     // The plugin's own window when a thumbnail was captured, else the category's colour.

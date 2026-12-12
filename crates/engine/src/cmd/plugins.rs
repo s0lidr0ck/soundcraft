@@ -430,15 +430,42 @@ fn thumbnail(e: &mut Engine, p: &Value, set: bool) -> Result<Value> {
         }
         return Ok(json!({"plugin": plugin, "cleared": cleared}));
     }
-    // Only a plugin the catalog knows gets a picture; never scans or loads one.
-    if plugin_catalog::known(&plugin) == Known::Unknown {
+    let file = str_param(p, "file").filter(|s| !s.is_empty()).ok_or_else(|| bad(id, "`file` required"))?;
+    known_plugin(id, &plugin)?;
+    let picture = crate::plugin_thumbnails::import(std::path::Path::new(file)).map_err(|why| bad(id, why))?;
+    let stored = keep_thumbnail(e, &dir, &plugin, &picture).map_err(|why| bad(id, why))?;
+    Ok(json!({"plugin": plugin, "thumbnail": stored.display().to_string()}))
+}
+
+/// Only a plugin the catalog knows gets a picture; never scans or loads one.
+fn known_plugin(id: &str, plugin: &str) -> Result<()> {
+    if plugin_catalog::known(plugin) == Known::Unknown {
         return Err(bad(id, format!("unknown plugin `{plugin}` (plugins.list)")));
     }
-    let file = str_param(p, "file").filter(|s| !s.is_empty()).ok_or_else(|| bad(id, "`file` required"))?;
-    let picture = crate::plugin_thumbnails::import(std::path::Path::new(file)).map_err(|why| bad(id, why))?;
-    let stored = crate::plugin_thumbnails::store(&dir, &plugin, &picture).map_err(|why| bad(id, why))?;
+    Ok(())
+}
+
+fn keep_thumbnail(
+    e: &mut Engine,
+    dir: &std::path::Path,
+    plugin: &str,
+    picture: &image::RgbaImage,
+) -> std::result::Result<std::path::PathBuf, String> {
+    let stored = crate::plugin_thumbnails::store(dir, plugin, picture)?;
     e.plugin_marks.touch();
-    Ok(json!({"plugin": plugin, "thumbnail": stored.display().to_string()}))
+    Ok(stored)
+}
+
+impl Engine {
+    /// Keeps a picture already in memory (a capture of the plugin's window) as `plugin`'s thumbnail, as
+    /// `plugins.set_thumbnail` does with a file: scaled to fit, written once, under the same write checks. The window's
+    /// `ui.plugin_thumbnail` uses it, so a capture is never written anywhere but here.
+    pub fn set_plugin_thumbnail(&mut self, plugin: &str, picture: &image::RgbaImage) -> std::result::Result<std::path::PathBuf, String> {
+        const ID: &str = "plugins.set_thumbnail";
+        known_plugin(ID, plugin).map_err(|e| e.to_string())?;
+        let dir = self.plugin_marks.dir().map(std::path::Path::to_path_buf).ok_or("there is no settings folder to keep thumbnails in")?;
+        keep_thumbnail(self, &dir, plugin, picture)
+    }
 }
 
 /// Sets or toggles one mark and saves the marks when there is a settings folder. Marking needs a

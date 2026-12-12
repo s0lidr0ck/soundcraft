@@ -39,18 +39,17 @@ pub(crate) fn command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         // A window that hasn't drawn yet reads as one colour: saying so beats keeping an empty tile.
         return Err(format!("{ID}: the plugin's window shows no picture yet; try again once it has drawn"));
     }
-    let dir = app.engine.settings_dir().map(Path::to_path_buf).ok_or(format!("{ID}: there is no settings folder to keep thumbnails in"))?;
-    // Handed to the engine's command as a file, which it reads, scales and keeps; removed after.
-    let folder = soundcraft_engine::plugin_thumbnails::folder(&dir);
-    std::fs::create_dir_all(&folder).map_err(|e| format!("{ID}: {}: {e}", folder.display()))?;
-    let grab = folder.join(format!(".capture-{}.png", std::process::id()));
-    picture.save_with_format(&grab, image::ImageFormat::Png).map_err(|e| format!("{ID}: {}: {e}", grab.display()))?;
-    let stored = app.run("plugins.set_thumbnail", json!({"plugin": plugin, "file": grab.display().to_string()}));
-    let _ = std::fs::remove_file(&grab);
-    let v = stored?;
+    let v = keep_capture(app, &plugin, &picture)?;
     app.ui.status =
         crate::localized_format!("Thumbnail kept for {plugin}", plugin = crate::mix_window::plugin_info(&plugin).map_or(plugin.as_str(), |i| i.name));
     Ok(v)
+}
+
+/// Keeps a captured picture as `plugin`'s thumbnail. The engine scales it and does the only write, under the same
+/// write checks as `plugins.set_thumbnail`: nothing is staged on disk first.
+fn keep_capture(app: &mut SoundApp, plugin: &str, picture: &image::RgbaImage) -> Result<Value, String> {
+    let stored = app.engine.set_plugin_thumbnail(plugin, picture).map_err(|e| format!("ui.plugin_thumbnail: {e}"))?;
+    Ok(json!({"plugin": plugin, "thumbnail": stored.display().to_string()}))
 }
 
 /// One colour from edge to edge: nothing drawn.
@@ -84,7 +83,8 @@ impl Thumbs {
         self.textures
             .entry(path.to_path_buf())
             .or_insert_with(|| {
-                let picture = image::open(path).ok()?.to_rgba8();
+                // Read under the thumbnail size limits: a larger picture on disk is refused, not decoded.
+                let picture = soundcraft_engine::plugin_thumbnails::read_stored(path).ok()?;
                 let size = [picture.width() as usize, picture.height() as usize];
                 let color = egui::ColorImage::from_rgba_unmultiplied(size, picture.as_raw());
                 Some(ctx.load_texture(format!("plugin-thumbnail:{}", path.display()), color, egui::TextureOptions::LINEAR))
@@ -109,4 +109,55 @@ pub(crate) fn paint(painter: &egui::Painter, rect: egui::Rect, tex: &egui::Textu
         egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - keep) / 2.0), egui::pos2(1.0, (1.0 + keep) / 2.0))
     };
     painter.add(egui::epaint::RectShape::filled(rect, rounding, egui::Color32::WHITE).with_texture(tex.id(), uv));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Services;
+
+    fn app_with_settings(dir: &Path) -> SoundApp {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.engine.set_settings_dir(dir);
+        app
+    }
+
+    fn effect() -> String {
+        soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).map(|p| p.id.to_string()).unwrap()
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("sc-ui-thumb-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// An agent whose write roots leave out the settings folder is refused, and nothing is written there first.
+    #[test]
+    fn a_capture_refused_by_the_write_roots_writes_nothing() {
+        let (settings, agent) = (scratch("settings"), scratch("agent"));
+        let roots = soundcraft_engine::file_access::AutomationRoots::new(&[agent.as_path()], &[agent.as_path()]).unwrap().unwrap();
+        let mut app = app_with_settings(&settings);
+        let picture = image::RgbaImage::from_fn(64, 40, |x, y| image::Rgba([x as u8 * 4, y as u8 * 6, 90, 255]));
+        let r = soundcraft_engine::file_access::confine(Some(&roots), || keep_capture(&mut app, &effect(), &picture));
+        assert!(r.is_err(), "refused: {r:?}");
+        let folder = soundcraft_engine::plugin_thumbnails::folder(&settings);
+        assert!(!folder.exists(), "nothing written in {}", folder.display());
+        let _ = std::fs::remove_dir_all(&settings);
+        let _ = std::fs::remove_dir_all(&agent);
+    }
+
+    /// A capture wider than any picture file the engine reads is still kept, scaled down to the thumbnail size.
+    #[test]
+    fn a_very_wide_capture_is_kept_scaled_down() {
+        let settings = scratch("wide");
+        let mut app = app_with_settings(&settings);
+        let picture = image::RgbaImage::from_fn(9000, 1000, |x, _| image::Rgba([(x % 251) as u8, 40, 200, 255]));
+        let v = keep_capture(&mut app, &effect(), &picture).expect("kept");
+        let kept = image::open(v["thumbnail"].as_str().unwrap()).unwrap();
+        let (w, h) = (kept.width(), kept.height());
+        assert!(w <= soundcraft_engine::plugin_thumbnails::MAX_WIDTH && h <= soundcraft_engine::plugin_thumbnails::MAX_HEIGHT && w > h, "{w}x{h}");
+        let _ = std::fs::remove_dir_all(&settings);
+    }
 }
