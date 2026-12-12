@@ -1,29 +1,33 @@
-//! The Plugin Manager: looking after the plugins installed, not using them in a session. Formats are switched on and
-//! off, folders added to the scan, scans run (new files only, everything, or one plugin's file), and every plugin is
-//! listed in a sortable table with its status and a Hide tick, with the files the scans couldn't load underneath.
+//! The Plugin Manager: looking after the plugins installed, not using them in a session. A toolbar switches formats
+//! on and off, adds folders to the scan and runs scans (new files only, or everything); filter chips narrow the
+//! table to new, failed or hidden plugins; and the table lists every plugin and every file a scan couldn't load,
+//! sortable, with its status, a Hide tick and a scan of its own row.
 //!
 //! Everything here goes through `plugins.*` commands (`plugins.list`, `plugins.settings`, `plugins.set_format`,
 //! `plugins.add_folder`, `plugins.remove_folder`, `plugins.scan`, `plugins.set_hidden`, `plugins.mark_seen`), so the
-//! CLI and an agent can do the same. The list is read when the window opens, when the search changes and after a
-//! change, never every frame.
+//! CLI and an agent can do the same. The list is read when the window opens and after a change, never every frame.
 
 use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
-use egui::{Ui, vec2};
+use egui::{Sense, Ui, vec2};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-/// One plugin as `plugins.list` gave it.
+/// One table row: a plugin as `plugins.list` gave it, or a file a scan couldn't load.
 #[derive(Debug, Clone, PartialEq)]
 struct Row {
+    /// The plugin's id, or the failed file's path.
     id: String,
     name: String,
     vendor: String,
     format: String,
     category: String,
     version: String,
-    /// `new`, `scanned` or `disabled`.
+    /// `new`, `scanned`, `disabled` or `failed`.
     status: String,
+    /// Why the file couldn't be loaded.
+    reason: String,
     hidden: bool,
     /// The plugin's file, for a one-plugin scan; none for built-in plugins and Audio Units.
     path: Option<String>,
@@ -45,23 +49,49 @@ impl Row {
             category,
             version: s("version"),
             status: s("status"),
+            reason: String::new(),
             hidden: v["hidden"] == true,
             path: v["path"].as_str().map(str::to_string),
             haystack,
         })
+    }
+
+    /// A file a scan couldn't load, named by its file name.
+    fn failed(f: &Value) -> Self {
+        let s = |k: &str| f[k].as_str().unwrap_or_default().to_string();
+        let path = s("path");
+        let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+        let reason = s("reason");
+        let haystack = format!("{name}\n{path}\n{reason}").to_lowercase();
+        Self {
+            id: path.clone(),
+            name,
+            vendor: String::new(),
+            format: s("format"),
+            category: String::new(),
+            version: String::new(),
+            status: "failed".into(),
+            reason,
+            hidden: false,
+            path: Some(path),
+            haystack,
+        }
+    }
+
+    fn is_failed(&self) -> bool {
+        self.status == "failed"
     }
 }
 
 /// A table column, for sorting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Column {
+    #[default]
     Format,
     Maker,
     Name,
     Category,
     Version,
-    /// New plugins first, by default.
-    #[default]
     Status,
 }
 
@@ -81,14 +111,38 @@ impl Column {
 
     fn key(self, r: &Row) -> String {
         match self {
-            Self::Format => format_label(&r.format).to_string(),
+            // Installed formats before the built-in plugins.
+            Self::Format => match r.format.as_str() {
+                "clap" => "0",
+                "vst3" => "1",
+                "au" => "2",
+                _ => "3",
+            }
+            .to_string(),
             Self::Maker => r.vendor.to_lowercase(),
             Self::Name => r.name.to_lowercase(),
             Self::Category => category_label(&r.category).to_string(),
             Self::Version => r.version.clone(),
-            Self::Status => r.status.clone(),
+            // New first, then failed, scanned and switched off.
+            Self::Status => match r.status.as_str() {
+                "new" => "0",
+                "failed" => "1",
+                "scanned" => "2",
+                _ => "3",
+            }
+            .to_string(),
         }
     }
+}
+
+/// The filter chips over the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Show {
+    #[default]
+    All,
+    New,
+    Failed,
+    Hidden,
 }
 
 /// One format's switch and folders, as `plugins.settings` gave them.
@@ -96,7 +150,6 @@ impl Column {
 struct FormatSettings {
     format: String,
     on: bool,
-    standard: Vec<String>,
     folders: Vec<String>,
 }
 
@@ -105,23 +158,21 @@ struct FormatSettings {
 pub struct PluginManager {
     /// The search over the table.
     pub search: String,
+    pub show: Show,
     pub sort: Column,
     pub descending: bool,
+    /// Plugins, then the files scans couldn't load.
     rows: Arc<Vec<Row>>,
-    /// Every plugin known, hidden and switched-off ones too.
-    total: usize,
     formats: Arc<Vec<FormatSettings>>,
-    failures: Arc<Vec<(String, String, String)>>,
     /// Plugins that were new when the window opened: they keep the marker while it stays open, though they are
     /// marked seen.
-    new_here: std::collections::BTreeSet<String>,
+    new_here: BTreeSet<String>,
     stale: bool,
     /// Mark the new plugins seen after the next read.
     opening: bool,
     saved: bool,
-    /// The folder typed to add, and its format.
+    /// A folder typed in, where the app has no folder picker.
     folder: String,
-    folder_format: String,
     /// The last result or warning, shown in the window's live region.
     pub note: String,
     reads: u64,
@@ -150,7 +201,7 @@ pub fn search_id() -> egui::Id {
     egui::Id::unique("soundcraft-plugin-manager-search")
 }
 
-fn format_label(format: &str) -> &'static str {
+pub(crate) fn format_label(format: &str) -> &'static str {
     match format {
         "builtin" => "Built-in",
         "clap" => "CLAP",
@@ -160,7 +211,7 @@ fn format_label(format: &str) -> &'static str {
     }
 }
 
-fn category_label(category: &str) -> &'static str {
+pub(crate) fn category_label(category: &str) -> &'static str {
     match category {
         "eq" => "EQ",
         "dynamics" => "Dynamics",
@@ -171,16 +222,49 @@ fn category_label(category: &str) -> &'static str {
         "harmonic" => "Harmonic",
         "dither" => "Dither",
         "instrument" => "Instrument",
+        "" => "",
         _ => "Other",
     }
 }
 
-fn status_label(status: &str) -> &'static str {
-    match status {
-        "new" => "New",
-        "disabled" => "Format off",
-        _ => "Scanned",
+/// A toggle chip: filled with the accent when on. Says whether it was clicked.
+pub(crate) fn chip(ui: &mut Ui, t: &Tokens, label: &str, on: bool) -> bool {
+    let text = if on { t.text_dark } else { t.text };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), regular(11.5), text);
+    let (r, resp) = ui.allocate_exact_size(galley.size() + vec2(18.0, 10.0), Sense::click());
+    let fill = if on {
+        t.accent
+    } else if resp.hovered() {
+        t.button_hi
+    } else {
+        t.panel_bg2
+    };
+    let edge = if on { t.accent } else { t.border };
+    ui.painter().rect(r, r.height() / 2.0, fill, egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(r.expand(2.0), r.height() / 2.0 + 2.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Outside);
     }
+    ui.painter().galley(r.center() - galley.size() / 2.0, galley, text);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, label));
+    resp.clicked()
+}
+
+/// A labelled group in the toolbar: a small heading over its controls, on a raised panel.
+fn group<R>(ui: &mut Ui, t: &Tokens, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::Frame::NONE
+        .fill(t.panel_bg2)
+        .stroke(egui::Stroke::new(1.0, t.border))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+                ui.label(egui::RichText::new(crate::localization::text(title).to_uppercase()).font(bold(10.5)).color(t.text_dim));
+                ui.horizontal(add).inner
+            })
+            .inner
+        })
+        .inner
 }
 
 /// Run a command and put any warning the engine queued meanwhile in the status line and the window.
@@ -207,22 +291,10 @@ fn refresh(app: &mut SoundApp) {
     app.plugin_manager.reads += 1;
     if let Ok(v) = run_noted(app, "plugins.list", json!({"all": true})) {
         let m = &mut app.plugin_manager;
-        m.rows = Arc::new(v["plugins"].as_array().map(|a| a.iter().filter_map(Row::from_value).collect()).unwrap_or_default());
-        m.total = v["total"].as_u64().unwrap_or_default() as usize;
+        let mut rows: Vec<Row> = v["plugins"].as_array().map(|a| a.iter().filter_map(Row::from_value).collect()).unwrap_or_default();
+        rows.extend(v["failures"].as_array().into_iter().flatten().map(Row::failed));
+        m.rows = Arc::new(rows);
         m.saved = v["saved"] == true;
-        m.failures = Arc::new(
-            v["failures"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .map(|f| {
-                            let s = |k: &str| f[k].as_str().unwrap_or_default().to_string();
-                            (s("format"), s("path"), s("reason"))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-        );
     }
     if let Ok(v) = run_noted(app, "plugins.settings", json!({})) {
         let strings = |v: &Value| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
@@ -234,7 +306,6 @@ fn refresh(app: &mut SoundApp) {
                         .map(|f| FormatSettings {
                             format: f["format"].as_str().unwrap_or_default().to_string(),
                             on: f["on"] == true,
-                            standard: strings(&f["standard"]),
                             folders: strings(&f["folders"]),
                         })
                         .collect()
@@ -253,13 +324,14 @@ fn refresh(app: &mut SoundApp) {
 
 /// The window's contents.
 pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
-    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| body(app, ui));
+    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| body(app, ui));
 }
 
 /// What the window asked for this frame, done once it is drawn.
 enum Ask {
     Format(String, bool),
     AddFolder(String, String),
+    PickFolder(String),
     RemoveFolder(String, String),
     Scan(Value),
     Hide(String, bool),
@@ -270,86 +342,27 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
     refresh(app);
     let t = Tokens::current();
     let mut asks: Vec<Ask> = Vec::new();
-    let dim = |text: &str| egui::RichText::new(crate::localization::text(text)).color(t.text_dim).font(regular(11.0));
-    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-    let formats = Arc::clone(&app.plugin_manager.formats);
+    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+    toolbar(app, ui, &t, &mut asks);
 
-    // Formats and scanning.
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(crate::localization::text("Formats")).font(bold(12.0)).color(t.text));
-        for f in formats.iter().filter(|f| f.format != "au" || cfg!(target_os = "macos")) {
-            let mut on = f.on;
-            if crate::widgets::checkbox(ui, &mut on, crate::localization::text(format_label(&f.format))).changed() {
-                asks.push(Ask::Format(f.format.clone(), on));
-            }
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if SCAN_AVAILABLE {
-                if ui
-                    .button(crate::localization::text("Rescan All"))
-                    .on_hover_text(crate::localization::text("Read every plugin file again"))
-                    .clicked()
-                {
-                    asks.push(Ask::Scan(json!({"mode": "all"})));
-                }
-                if ui
-                    .button(crate::localization::text("Scan for New Plugins"))
-                    .on_hover_text(crate::localization::text("Read only plugin files that are new or changed"))
-                    .clicked()
-                {
-                    asks.push(Ask::Scan(json!({"mode": "new"})));
-                }
-            }
-        });
-    });
-    if !SCAN_AVAILABLE {
-        ui.label(dim(SCAN_UNAVAILABLE));
-    }
-
-    // Folders: the standard ones, then those the user added, per format.
-    egui::CollapsingHeader::new(crate::localization::text("Folders")).id_salt("soundcraft-plugin-manager-folders").default_open(false).show(
-        ui,
-        |ui| {
-            for f in formats.iter().filter(|f| matches!(f.format.as_str(), "clap" | "vst3")) {
-                ui.label(egui::RichText::new(crate::localization::text(format_label(&f.format))).font(bold(11.5)).color(t.text));
-                for path in &f.standard {
-                    ui.label(egui::RichText::new(crate::localized_format!("{path} (standard)", path = path)).color(t.text_dim).font(regular(11.0)));
-                }
-                for path in &f.folders {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(path).color(t.text).font(regular(11.0)));
-                        let remove = crate::localized_format!("Remove {path}", path = path);
-                        if ui.small_button(crate::localization::text("Remove")).on_hover_text(&remove).clicked() {
-                            asks.push(Ask::RemoveFolder(f.format.clone(), path.clone()));
-                        }
-                    });
-                }
-            }
-            ui.horizontal(|ui| {
-                let m = &mut app.plugin_manager;
-                if m.folder_format.is_empty() {
-                    m.folder_format = "vst3".into();
-                }
-                egui::ComboBox::from_id_salt("soundcraft-plugin-manager-folder-format")
-                    .selected_text(crate::localization::text(format_label(&m.folder_format)))
-                    .show_ui(ui, |ui| {
-                        for f in ["clap", "vst3"] {
-                            ui.selectable_value(&mut m.folder_format, f.to_string(), crate::localization::text(format_label(f)));
-                        }
-                    });
-                let field = egui::TextEdit::singleline(&mut m.folder).hint_text(crate::localization::text("Folder to scan")).desired_width(260.0);
-                crate::widgets::named_text_field(ui.add(field), crate::localization::text("Folder to scan"));
-                if ui.add_enabled(!m.folder.trim().is_empty(), egui::Button::new(crate::localization::text("Add Folder"))).clicked() {
-                    asks.push(Ask::AddFolder(m.folder_format.clone(), m.folder.trim().to_string()));
-                }
-            });
-        },
-    );
-
-    // Search and count.
+    // Search, the filter chips and the count.
     let rows = Arc::clone(&app.plugin_manager.rows);
+    let new_here = app.plugin_manager.new_here.clone();
+    let is_new = |r: &Row| new_here.contains(&r.id) && r.status != "disabled";
+    let count = |f: &dyn Fn(&Row) -> bool| rows.iter().filter(|r| f(r)).count();
+    let (new_n, failed_n, hidden_n) = (count(&is_new), count(&Row::is_failed), count(&|r: &Row| r.hidden));
     let needle = app.plugin_manager.search.trim().to_lowercase();
-    let mut shown: Vec<&Row> = rows.iter().filter(|r| needle.is_empty() || r.haystack.contains(&needle)).collect();
+    let show = app.plugin_manager.show;
+    let mut shown: Vec<&Row> = rows
+        .iter()
+        .filter(|r| match show {
+            Show::All => true,
+            Show::New => is_new(r),
+            Show::Failed => r.is_failed(),
+            Show::Hidden => r.hidden,
+        })
+        .filter(|r| needle.is_empty() || r.haystack.contains(&needle))
+        .collect();
     let (sort, descending) = (app.plugin_manager.sort, app.plugin_manager.descending);
     shown.sort_by_cached_key(|r| (sort.key(r), r.name.to_lowercase(), r.id.clone()));
     if descending {
@@ -359,59 +372,139 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
         let field = egui::TextEdit::singleline(&mut app.plugin_manager.search)
             .id(search_id())
             .hint_text(crate::localization::text("Search name, maker or category"))
-            .desired_width((ui.available_width() - 150.0).max(120.0));
-        crate::widgets::named_text_field(ui.add(field), crate::localization::text("Search plugins"));
-        let count = crate::localized_format!("{shown} of {total} plugins", shown = shown.len(), total = app.plugin_manager.total);
-        ui.label(egui::RichText::new(count).color(t.text_dim).font(regular(11.0)));
+            .desired_width((ui.available_width() - 420.0).max(140.0));
+        crate::widgets::named_text_field(ui.add(field), crate::localization::text("Search installed plugins"));
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let chips = [
+            (Show::All, crate::localization::text("All").to_string()),
+            (Show::New, crate::localized_format!("New {count}", count = new_n)),
+            (Show::Failed, crate::localized_format!("Failed {count}", count = failed_n)),
+            (Show::Hidden, crate::localized_format!("Hidden {count}", count = hidden_n)),
+        ];
+        for (which, label) in chips {
+            if chip(ui, &t, &label, show == which) {
+                app.plugin_manager.show = which;
+            }
+        }
+        let count = crate::localized_format!("{shown} of {total} plugins", shown = shown.len(), total = rows.len());
+        ui.label(egui::RichText::new(count).color(t.text_dim).font(regular(11.5)));
     });
 
     // The live region: results and warnings are read out when they change.
     let note = ui.label(egui::RichText::new(app.plugin_manager.note.as_str()).color(t.text_dim).font(regular(11.0)));
     ui.ctx().accesskit_node_builder(note.id, |node| node.set_live(egui::accesskit::Live::Polite));
     if !app.plugin_manager.saved {
-        ui.label(dim("Plugin settings are kept for this run only."));
+        ui.label(egui::RichText::new(crate::localization::text("Plugin settings are kept for this run only.")).color(t.text_dim).font(regular(11.0)));
     }
 
-    let failures = Arc::clone(&app.plugin_manager.failures);
-    // The header row and the failures line stay in the window under the table's scrolled rows.
-    let footer = if failures.is_empty() { 34.0 } else { 64.0 };
-    let new_here = app.plugin_manager.new_here.clone();
-    let height = (ui.available_height() - footer).max(80.0);
+    let height = ui.available_height() - 30.0;
     table(ui, &t, &TableView { shown: &shown, new_here: &new_here, sort, descending }, height, &mut asks);
-    failures_list(ui, &t, &failures);
 
     for ask in asks {
         act(app, ask);
     }
 }
 
-/// The sortable table: a header of sort buttons, then one row per plugin, only the rows in view built.
+/// Formats, extra folders and scanning, each in its own group.
+fn toolbar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
+    let formats = Arc::clone(&app.plugin_manager.formats);
+    ui.horizontal_top(|ui| {
+        group(ui, t, "Formats", |ui| {
+            for f in formats.iter().filter(|f| f.format != "au" || cfg!(target_os = "macos")) {
+                // Filled when on, outlined when off; the switch's state is also given to screen readers.
+                if chip(ui, t, crate::localization::text(format_label(&f.format)), f.on) {
+                    asks.push(Ask::Format(f.format.clone(), !f.on));
+                }
+            }
+        });
+        let scan_width = 230.0;
+        ui.allocate_ui(vec2((ui.available_width() - scan_width).max(220.0), 70.0), |ui| {
+            group(ui, t, "Extra folders", |ui| {
+                ui.set_width(ui.available_width());
+                let extra: Vec<(&str, &String)> = formats.iter().flat_map(|f| f.folders.iter().map(move |p| (f.format.as_str(), p))).collect();
+                if extra.is_empty() {
+                    ui.label(egui::RichText::new(crate::localization::text("Only the standard folders")).color(t.text_dim).font(regular(11.5)));
+                }
+                for (format, path) in extra {
+                    let label = format!("{} · {path}  ×", crate::localization::text(format_label(format)));
+                    let resp = ui.add(egui::Button::new(egui::RichText::new(label).font(regular(11.0)).color(t.text)).small());
+                    let name = crate::localized_format!("Remove {path}", path = path);
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+                    if resp.on_hover_text(&name).clicked() {
+                        asks.push(Ask::RemoveFolder(format.to_string(), path.clone()));
+                    }
+                }
+                ui.menu_button(crate::localization::text("Add folder…"), |ui| {
+                    if app.services.pick_folder.is_some() {
+                        for f in ["clap", "vst3"] {
+                            let label = crate::localized_format!("{format} folder…", format = crate::localization::text(format_label(f)));
+                            if ui.button(label).clicked() {
+                                asks.push(Ask::PickFolder(f.to_string()));
+                                ui.close();
+                            }
+                        }
+                    } else {
+                        let m = &mut app.plugin_manager;
+                        let field =
+                            egui::TextEdit::singleline(&mut m.folder).hint_text(crate::localization::text("Folder to scan")).desired_width(260.0);
+                        crate::widgets::named_text_field(ui.add(field), crate::localization::text("Folder to scan"));
+                        ui.horizontal(|ui| {
+                            for f in ["clap", "vst3"] {
+                                let label = crate::localized_format!("Add for {format}", format = crate::localization::text(format_label(f)));
+                                if ui.add_enabled(!m.folder.trim().is_empty(), egui::Button::new(label)).clicked() {
+                                    asks.push(Ask::AddFolder(f.to_string(), m.folder.trim().to_string()));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+        });
+        group(ui, t, "Scan", |ui| {
+            if !SCAN_AVAILABLE {
+                ui.label(egui::RichText::new(crate::localization::text(SCAN_UNAVAILABLE)).color(t.text_dim).font(regular(11.0)));
+                return;
+            }
+            let primary =
+                egui::Button::new(egui::RichText::new(crate::localization::text("Scan for new")).font(bold(12.0)).color(t.text_dark)).fill(t.accent);
+            if ui.add(primary).on_hover_text(crate::localization::text("Read only plugin files that are new or changed")).clicked() {
+                asks.push(Ask::Scan(json!({"mode": "new"})));
+            }
+            if ui.button(crate::localization::text("Rescan all")).on_hover_text(crate::localization::text("Read every plugin file again")).clicked() {
+                asks.push(Ask::Scan(json!({"mode": "all"})));
+            }
+        });
+    });
+}
+
 struct TableView<'a> {
     shown: &'a [&'a Row],
-    new_here: &'a std::collections::BTreeSet<String>,
+    new_here: &'a BTreeSet<String>,
     sort: Column,
     descending: bool,
 }
 
+/// The sortable table: a header of sort buttons, then one row per plugin or failed file, only the rows in view
+/// built.
 fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut Vec<Ask>) {
     let TableView { shown, new_here, sort, descending } = *view;
-    let widths = [64.0, 110.0, 0.0, 84.0, 64.0, 84.0, 40.0, 64.0];
     let builder = egui_extras::TableBuilder::new(ui)
         .id_salt("soundcraft-plugin-manager-table")
         .striped(true)
         .auto_shrink([false, false])
-        .max_scroll_height(height)
+        .max_scroll_height(height.max(80.0))
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-        .columns(egui_extras::Column::exact(widths[0]), 1)
-        .column(egui_extras::Column::initial(widths[1]).resizable(true).clip(true))
-        .column(egui_extras::Column::remainder().at_least(140.0).clip(true))
-        .columns(egui_extras::Column::exact(widths[3]), 1)
-        .columns(egui_extras::Column::exact(widths[4]), 1)
-        .columns(egui_extras::Column::exact(widths[5]), 1)
-        .columns(egui_extras::Column::exact(widths[6]), 1)
-        .columns(egui_extras::Column::exact(widths[7]), 1);
+        .column(egui_extras::Column::exact(70.0))
+        .column(egui_extras::Column::initial(130.0).resizable(true).clip(true))
+        .column(egui_extras::Column::remainder().at_least(150.0).clip(true))
+        .column(egui_extras::Column::exact(90.0))
+        .column(egui_extras::Column::exact(70.0))
+        .column(egui_extras::Column::initial(170.0).resizable(true).clip(true))
+        .column(egui_extras::Column::exact(40.0))
+        .column(egui_extras::Column::exact(70.0));
     builder
-        .header(24.0, |mut header| {
+        .header(26.0, |mut header| {
             for c in Column::ALL {
                 header.col(|ui| {
                     let arrow = match (c == sort, descending) {
@@ -419,8 +512,8 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                         (true, true) => " ▼",
                         _ => "",
                     };
-                    let label = format!("{}{arrow}", crate::localization::text(c.label()));
-                    let resp = ui.add(egui::Button::new(egui::RichText::new(label).font(bold(11.5)).color(t.text)).frame(false));
+                    let label = format!("{}{arrow}", crate::localization::text(c.label()).to_uppercase());
+                    let resp = ui.add(egui::Button::new(egui::RichText::new(label).font(bold(10.5)).color(t.text_dim)).frame(false));
                     let spoken = if c == sort {
                         let order = if descending { "sorted descending" } else { "sorted ascending" };
                         crate::localized_format!(
@@ -438,25 +531,26 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                 });
             }
             header.col(|ui| {
-                ui.label(egui::RichText::new(crate::localization::text("Hide")).font(bold(11.5)).color(t.text));
+                ui.label(egui::RichText::new(crate::localization::text("Hide").to_uppercase()).font(bold(10.5)).color(t.text_dim));
             });
             header.col(|_| {});
         })
         .body(|body| {
-            body.rows(22.0, shown.len(), |mut row| {
+            body.rows(30.0, shown.len(), |mut row| {
                 let r = shown[row.index()];
-                let text = |s: &str| egui::RichText::new(s).font(regular(11.5)).color(t.text);
+                let new = new_here.contains(&r.id) && r.status != "disabled";
+                let text = |s: &str| egui::RichText::new(s).font(regular(12.0)).color(t.text);
                 row.col(|ui| {
-                    ui.label(text(crate::localization::text(format_label(&r.format))));
+                    ui.label(egui::RichText::new(crate::localization::text(format_label(&r.format))).font(bold(10.5)).color(t.text));
                 });
                 row.col(|ui| {
                     ui.label(text(&r.vendor));
                 });
                 row.col(|ui| {
-                    ui.label(egui::RichText::new(&r.name).font(bold(11.5)).color(t.text));
-                    if new_here.contains(&r.id) {
+                    ui.label(egui::RichText::new(&r.name).font(bold(12.0)).color(t.text)).on_hover_text(r.path.as_deref().unwrap_or_default());
+                    if new {
                         let badge = ui.label(
-                            egui::RichText::new(crate::localization::text("NEW")).font(bold(9.5)).color(t.text_dark).background_color(t.accent),
+                            egui::RichText::new(crate::localization::text("NEW")).font(bold(9.5)).color(t.text_dark).background_color(t.meter_green),
                         );
                         badge.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, crate::localization::text("new")));
                     }
@@ -468,11 +562,18 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                     ui.label(text(&r.version));
                 });
                 row.col(|ui| {
-                    let status = if new_here.contains(&r.id) && r.status != "disabled" { "new" } else { r.status.as_str() };
-                    let colour = if status == "disabled" { t.text_dim } else { t.text };
-                    ui.label(egui::RichText::new(crate::localization::text(status_label(status))).font(regular(11.5)).color(colour));
+                    let (label, colour) = match r.status.as_str() {
+                        "failed" => (crate::localized_format!("Failed: {reason}", reason = r.reason), t.rec),
+                        "disabled" => (crate::localization::text("Format off").to_string(), t.text_dim),
+                        _ if new => (crate::localization::text("New").to_string(), t.text),
+                        _ => (crate::localization::text("Scanned").to_string(), t.text),
+                    };
+                    ui.label(egui::RichText::new(&label).font(regular(12.0)).color(colour)).on_hover_text(&label);
                 });
                 row.col(|ui| {
+                    if r.is_failed() {
+                        return;
+                    }
                     let mut hidden = r.hidden;
                     let name = crate::localized_format!("Hide {plugin}", plugin = r.name);
                     let resp = ui.checkbox(&mut hidden, "");
@@ -482,41 +583,30 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                     }
                 });
                 row.col(|ui| {
-                    if SCAN_AVAILABLE && r.path.is_some() {
-                        let name = crate::localized_format!("Rescan {plugin}", plugin = r.name);
-                        let resp = ui.small_button(crate::localization::text("Rescan"));
-                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
-                        if resp.clicked() {
-                            asks.push(Ask::Scan(json!({"plugin": r.id})));
-                        }
+                    if !SCAN_AVAILABLE || r.path.is_none() || r.status == "disabled" {
+                        return;
+                    }
+                    let (label, params) = if r.is_failed() {
+                        ("Retry", json!({"file": r.id}))
+                    } else if new {
+                        ("Scan", json!({"plugin": r.id}))
+                    } else {
+                        ("Rescan", json!({"plugin": r.id}))
+                    };
+                    let name = crate::localized_format!("{action} {plugin}", action = crate::localization::text(label), plugin = r.name);
+                    let resp = ui.small_button(crate::localization::text(label));
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+                    if resp.clicked() {
+                        asks.push(Ask::Scan(params));
                     }
                 });
             });
         });
 }
 
-/// The files the scans couldn't load, with each one's path and reason.
-fn failures_list(ui: &mut Ui, t: &Tokens, failures: &[(String, String, String)]) {
-    if failures.is_empty() {
-        return;
-    }
-    let title = crate::localized_format!("Plugin files the scans couldn't load: {count}", count = failures.len());
-    egui::CollapsingHeader::new(title).id_salt("soundcraft-plugin-manager-failures").show(ui, |ui| {
-        egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
-            for (format, path, reason) in failures {
-                ui.label(
-                    egui::RichText::new(format!("{} · {path}: {reason}", crate::localization::text(format_label(format))))
-                        .color(t.text)
-                        .font(regular(11.0)),
-                );
-            }
-        });
-    });
-}
-
 fn act(app: &mut SoundApp, ask: Ask) {
     let m = &mut app.plugin_manager;
-    if !matches!(ask, Ask::Sort(_)) {
+    if !matches!(ask, Ask::Sort(_) | Ask::PickFolder(_)) {
         m.note.clear();
     }
     let result = match ask {
@@ -525,6 +615,16 @@ fn act(app: &mut SoundApp, ask: Ask) {
                 m.descending = !m.descending;
             } else {
                 (m.sort, m.descending) = (c, false);
+            }
+            return;
+        }
+        Ask::PickFolder(format) => {
+            let start = dirs_start(app);
+            let picked = app.services.pick_folder.as_ref().and_then(|pick| pick(&start));
+            match picked.map(|p| crate::dialogs::unicode(&p).map(str::to_string)) {
+                Some(Ok(path)) => return act(app, Ask::AddFolder(format, path)),
+                Some(Err(e)) => app.plugin_manager.note = e.to_string(),
+                None => {}
             }
             return;
         }
@@ -542,9 +642,12 @@ fn act(app: &mut SoundApp, ask: Ask) {
         }),
         Ask::RemoveFolder(format, path) => run_noted(app, "plugins.remove_folder", json!({"format": format, "path": path}))
             .map(|_| crate::localized_format!("{path} removed", path = path)),
-        Ask::Scan(params) => run_noted(app, "plugins.scan", params).map(|v| {
-            let (n, failed) = (v["scanned"].as_u64().unwrap_or_default(), v["failures"].as_u64().unwrap_or_default());
-            crate::localized_format!("Scan finished: {count} plugins, {failed} files couldn't be loaded", count = n, failed = failed)
+        Ask::Scan(params) => run_noted(app, "plugins.scan", params).map(|v| match v["reason"].as_str() {
+            Some(why) => crate::localized_format!("Couldn't load the file: {reason}", reason = why),
+            None => {
+                let (n, failed) = (v["scanned"].as_u64().unwrap_or_default(), v["failures"].as_u64().unwrap_or_default());
+                crate::localized_format!("Scan finished: {count} plugins, {failed} files couldn't be loaded", count = n, failed = failed)
+            }
         }),
         Ask::Hide(plugin, hidden) => run_noted(app, "plugins.set_hidden", json!({"plugin": plugin, "value": hidden})).map(|v| {
             let name = app.plugin_manager.rows.iter().find(|r| r.id == plugin).map_or(plugin.clone(), |r| r.name.clone());
@@ -561,4 +664,9 @@ fn act(app: &mut SoundApp, ask: Ask) {
         m.note = if m.note.is_empty() || m.note == done { done } else { format!("{done}. {}", m.note) };
     }
     app.plugin_manager.stale = true;
+}
+
+/// Where the folder picker starts: the last folder added, else the user's home.
+fn dirs_start(app: &SoundApp) -> std::path::PathBuf {
+    app.plugin_manager.formats.iter().flat_map(|f| f.folders.iter()).last().map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from)
 }
