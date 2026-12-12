@@ -20,6 +20,7 @@ pub mod inspect;
 pub mod io;
 pub mod no_input;
 pub mod plugin_catalog;
+pub mod plugin_thumbnails;
 pub mod score;
 
 use serde_json::{Value, json};

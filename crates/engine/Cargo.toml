@@ -28,6 +28,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 log.workspace = true
 craft-docpath.workspace = true
+# Plugin thumbnails: read, scale and write the PNGs kept in the settings folder.
+image.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winsafe = { version = "0.0.29", features = ["kernel"] }
