@@ -19,8 +19,18 @@ pub struct MidiEditorState {
     pub clip: Option<ClipId>,
     /// Rubber-band selection start (screen position).
     pub band: Option<egui::Pos2>,
-    /// The note whose stem a velocity-lane drag holds, fixed for the whole drag.
-    pub vel_grab: Option<usize>,
+    /// The velocity-lane drag in progress.
+    pub vel_drag: Option<VelocityDrag>,
+}
+
+/// A velocity-lane drag: the notes it changes and their velocities when it began. Every frame
+/// sets each note to its starting velocity plus the drag's total change, so a note held at 1 or
+/// 127 on the way gets its own velocity back when the pointer returns.
+#[derive(Debug, Clone)]
+pub struct VelocityDrag {
+    /// Note indices; the grabbed note first.
+    pub targets: Vec<usize>,
+    pub start: Vec<u8>,
 }
 
 impl MidiEditorState {
@@ -31,7 +41,7 @@ impl MidiEditorState {
             self.selected.clear();
             self.drag = None;
             self.band = None;
-            self.vel_grab = None;
+            self.vel_drag = None;
         }
         self.clip = Some(id);
     }
@@ -320,10 +330,8 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
     if let Some((id, mut p)) = op {
         // With notes selected, the velocity buttons change only those notes; otherwise the whole clip.
         if id == "event.change_velocity" && !app.midi.selected.is_empty() {
-            let moved = app.run("midi.notes_velocity", json!({"clip": cid.0, "indices": app.midi.selected, "add": p["add"]}));
-            if let Some(after) = moved.ok().and_then(|v| serde_json::from_value::<Vec<usize>>(v["indices"].clone()).ok()) {
-                app.midi.selected = after;
-                app.midi.selected.sort_unstable();
+            if let Ok(reply) = app.run("midi.notes_velocity", json!({"clip": cid.0, "indices": app.midi.selected, "add": p["add"]})) {
+                app.midi.follow_moves(&reply);
             }
             return;
         }
@@ -624,38 +632,64 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
         ui.painter().circle_filled(pos2(x + 1.0, vel.max.y - 2.0 - h), 2.5, col);
     }
     if !(vresp.clicked() || vresp.dragged()) {
-        app.midi.vel_grab = None;
+        app.midi.vel_drag = None;
         return;
     }
     let Some(p) = vresp.interact_pointer_pos() else { return };
-    // Pick the stem once, where the press began, and keep it for the whole drag.
-    if app.midi.vel_grab.is_none() {
+    // Pick the stem once, where the press began, and keep it and the starting velocities for the
+    // whole drag.
+    if app.midi.vel_drag.is_none() {
         let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
-        app.midi.vel_grab = velocity_stem_at(&sequence.notes, &app.midi.selected, |t| g.x_of(t), origin.x);
+        app.midi.vel_drag = velocity_stem_at(&sequence.notes, &app.midi.selected, |t| g.x_of(t), origin.x).map(|grab| {
+            let targets = velocity_targets(grab, &app.midi.selected);
+            let start = targets.iter().map(|&i| sequence.notes.get(i).map_or(1, |n| n.velocity)).collect();
+            VelocityDrag { targets, start }
+        });
     }
-    let Some(grab) = app.midi.vel_grab else { return };
-    let Some(current) = sequence.notes.get(grab).map(|n| i64::from(n.velocity)) else {
-        app.midi.vel_grab = None;
-        return;
-    };
     let v = (((vel.max.y - 2.0 - p.y) / (vel.height() - 4.0)) * 127.0).round().clamp(1.0, 127.0) as i64;
-    let targets = velocity_targets(grab, &app.midi.selected);
-    if v != current
-        && let Ok(r) = app.engine.execute_merged(
-            "midi.notes_velocity",
-            &json!({"clip": cid.0, "indices": targets, "add": v - current}),
-            &format!("vel:{}", cid.0),
-        )
-        && let Ok(after) = serde_json::from_value::<Vec<usize>>(r["indices"].clone())
-        && after.len() == targets.len()
-    {
-        // A velocity change can re-sort notes that differ only in velocity: follow them.
-        app.midi.vel_grab = after.first().copied();
-        if targets.len() > 1 {
-            app.midi.selected = after;
-            app.midi.selected.sort_unstable();
+    let Some(drag) = &app.midi.vel_drag else { return };
+    let Some(&from) = drag.start.first() else { return };
+    let values = drag_values(&drag.start, v - i64::from(from));
+    let current: Option<Vec<i64>> = drag.targets.iter().map(|&i| sequence.notes.get(i).map(|n| i64::from(n.velocity))).collect();
+    let params = json!({"clip": cid.0, "indices": drag.targets, "values": values});
+    match current {
+        None => app.midi.vel_drag = None,
+        Some(current) if current != values => {
+            if let Ok(reply) = app.engine.execute_merged("midi.notes_velocity", &params, &format!("vel:{}", cid.0)) {
+                app.midi.follow_moves(&reply);
+            }
+        }
+        Some(_) => {}
+    }
+}
+
+impl MidiEditorState {
+    /// Follows the notes a `midi.notes_velocity` reply says changed places (a velocity edit
+    /// re-sorts notes that differ only in velocity), so the selection and the drag keep their notes.
+    fn follow_moves(&mut self, reply: &serde_json::Value) {
+        let Ok(mut moved) = serde_json::from_value::<Vec<[usize; 2]>>(reply["moved"].clone()) else { return };
+        if moved.is_empty() {
+            return;
+        }
+        moved.sort_unstable();
+        let to = |i: &mut usize| {
+            if let Ok(k) = moved.binary_search_by_key(i, |m| m[0])
+                && let Some(m) = moved.get(k)
+            {
+                *i = m[1];
+            }
+        };
+        self.selected.iter_mut().for_each(to);
+        self.selected.sort_unstable();
+        if let Some(d) = &mut self.vel_drag {
+            d.targets.iter_mut().for_each(to);
         }
     }
+}
+
+/// Each note's velocity after a drag by `delta` from where it started, kept in 1–127.
+fn drag_values(start: &[u8], delta: i64) -> Vec<i64> {
+    start.iter().map(|&v| (i64::from(v) + delta).clamp(1, 127)).collect()
 }
 
 /// The note whose velocity stem is at `x`: within 8 points, the nearest, and a selected note over
@@ -758,6 +792,35 @@ mod tests {
         t.sort_unstable();
         assert_eq!(t, [0, 3]);
         assert_eq!(velocity_targets(4, &[0, 3]), [4], "an unselected stem changes only itself");
+    }
+
+    #[test]
+    fn a_group_velocity_drag_returns_to_where_it_began() {
+        let start = [80u8, 120];
+        let up = drag_values(&start, 20);
+        assert!(up[0] > 80 && up[1] <= 127, "the drag raises both and holds the louder at the top: {up:?}");
+        assert_eq!(drag_values(&start, 0), [80, 120], "back at the start, each note has its own velocity again");
+        assert!(drag_values(&start, -200).iter().all(|&v| v >= 1));
+    }
+
+    #[test]
+    fn the_selection_follows_a_note_a_velocity_edit_re_sorts() {
+        use soundcraft_model::{ChannelFormat, TrackKind};
+        let mut e = soundcraft_engine::Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].clone();
+        // Two notes identical except for velocity; the quieter is selected and raised past the other.
+        for v in [80, 100] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "velocity": v})).unwrap();
+        }
+        let mut st = MidiEditorState { selected: vec![0], ..Default::default() };
+        st.vel_drag = Some(VelocityDrag { targets: vec![0], start: vec![80] });
+        let reply = e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [0], "values": [110]})).unwrap();
+        st.follow_moves(&reply);
+        let notes = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
+        let vel = |i: usize| notes["notes"][i]["velocity"].as_i64();
+        assert_eq!(st.selected.iter().map(|&i| vel(i)).collect::<Vec<_>>(), [Some(110)], "the selection is still the edited note");
+        assert_eq!(st.vel_drag.as_ref().map(|d| vel(d.targets[0])), Some(Some(110)), "and so is the drag");
     }
 
     #[test]
