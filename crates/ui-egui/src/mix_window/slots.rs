@@ -1,5 +1,5 @@
 use super::modifiers::OPEN_EXTRA_WINDOW;
-use super::plugin_menu::{instrument_menu, plugin_info, plugin_menu};
+use super::plugin_menu::{instrument_menu, plugin_info, plugin_menu, plugin_menu_with_search};
 use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
 
 /// An instrument track's INSTRUMENT row: a click on a set instrument opens its plugin window as an
@@ -183,7 +183,8 @@ fn dot_list(app: &mut SoundApp, ui: &mut Ui, id: soundcraft_model::TrackId, slot
     let dot = dot.clone().on_hover_text(crate::localization::text("Click to replace the plugin"));
     let popup = egui::Popup::menu(&dot).open_memory(open.then_some(egui::SetOpenCommand::Toggle));
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-    if popup.show(|ui| plugin_menu(app, ui, id, slot, true)).is_some() {
+    // Its own search, so text typed here never shows up in the slot's right-click menu.
+    if popup.show(|ui| plugin_menu_with_search(app, ui, id, slot, true, "dot-plugin-search")).is_some() {
         app.ui.plugin_window_focus.menu_slot = Some(((id, slot), dot.id));
     }
 }

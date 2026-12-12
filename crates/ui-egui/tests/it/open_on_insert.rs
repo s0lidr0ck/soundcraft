@@ -198,3 +198,45 @@ fn right_and_command_clicks_on_the_dot_act_as_on_the_slot() {
     assert!(h.query_by_label("no insert").is_none(), "and opens no list");
     assert!(h.state().ui.plugin_windows.is_empty(), "nor the plugin's window");
 }
+
+/// #1979 review: the dot is reached as a keyboard user reaches it, by Tab from its slot, and
+/// Space on it opens the plugin list.
+#[test]
+fn tab_from_the_slot_reaches_the_dot_and_space_opens_its_list() {
+    let (category, first, _) = two_effects();
+    let (engine, _, _) = filled_with_a_tweak(first);
+    let mut h = harness(engine, MainWindow::Mix);
+    h.get_by_label("Insert A for Vox").focus();
+    h.run_steps(2);
+    h.key_press(Key::Tab);
+    h.run_steps(2);
+    assert!(h.get_by_label("Replace Insert A for Vox").is_focused(), "Tab moves from the slot to its dot");
+    h.key_press(Key::Space);
+    h.run_steps(3);
+    assert!(h.query_by_label(&category).is_some(), "Space opened the plugin list");
+    assert!(h.state().ui.plugin_windows.is_empty(), "and not the plugin's window");
+}
+
+/// #1979 review: text typed in the dot's list stays there. Right-clicking the dot straight after
+/// opens the slot's menu with an empty search, so Bypass and "no insert" are shown.
+#[test]
+fn a_search_typed_in_the_dot_list_does_not_carry_into_the_slot_menu() {
+    use egui::{Event, Modifiers, PointerButton};
+    let (_, first, _) = two_effects();
+    let (engine, _, _) = filled_with_a_tweak(first);
+    let mut h = harness(engine, MainWindow::Mix);
+    let at = h.get_by_label("Replace Insert A for Vox").rect().center();
+    h.get_by_label("Replace Insert A for Vox").click();
+    h.run_steps(3);
+    h.event(Event::Text(first.name[..3].to_lowercase()));
+    h.run_steps(2);
+    assert!(h.query_by_label("no insert").is_none(), "typing in the dot's list shows matches only");
+
+    h.hover_at(at);
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+    }
+    h.run_steps(3);
+    assert!(h.query_by_label("Bypass").is_some(), "the slot's menu opens with an empty search");
+    assert!(h.query_by_label("no insert").is_some());
+}
