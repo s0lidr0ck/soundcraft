@@ -1200,7 +1200,8 @@ pub(crate) fn open_aaf(path: &str, media_dir: &str) -> Result<(std::fs::File, Pa
     crate::file_access::check_read(path).map_err(EngineError::Io)?;
     crate::file_access::check_read(media_dir).map_err(EngineError::Io)?;
     let path = std::fs::canonicalize(path).map_err(|e| EngineError::Io(e.to_string()))?;
-    crate::file_access::check_read(&path).map_err(EngineError::Io)?;
+    // Its real path: on a mapped drive that names the share, which the roots allow from here.
+    crate::file_access::check_read_canonical(&path).map_err(EngineError::Io)?;
     if !path.is_file() || !Path::new(media_dir).is_dir() {
         return Err(EngineError::Io("choose an AAF file and its media folder".into()));
     }
@@ -1291,7 +1292,13 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
         if !path.is_file() {
             return Err(MediaError::Missing(path.display().to_string()));
         }
-        crate::file_access::check_read(&path).map_err(MediaError::Invalid)?;
+        // A relinked file's path is the media folder's real path (a share, on a mapped drive)
+        // and its name; a locator's own path is text from the AAF file.
+        match self.media_dir {
+            Some(_) => crate::file_access::check_read_canonical(&path),
+            None => crate::file_access::check_read(&path),
+        }
+        .map_err(MediaError::Invalid)?;
         let file = std::fs::File::open(&path).map_err(|e| MediaError::Invalid(format!("{}: {e}", path.display())))?;
         let info = wav_info(std::io::BufReader::new(file)).map_err(|e| MediaError::Invalid(format!("{}: {e}", path.display())))?;
         Ok(MediaInfo { path: path.display().to_string(), relinked_from, channels: info.channels, frames: info.frames, sample_rate: info.sample_rate })
