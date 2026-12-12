@@ -204,13 +204,6 @@ impl SoundApp {
                 ctx.request_repaint();
             }
         }
-        self.sync_look();
-        let light = theme::wants_light(ctx, self.ui.theme);
-        let want = (light, theme::look_generation());
-        if self.theme_applied != Some(want) || theme::is_light() != light {
-            theme::apply(ctx, light);
-            self.theme_applied = Some(want);
-        }
         // A logic-only tick while hidden gets no fresh events: `ctx.input` still says what the last
         // completed pass saw. Do not let that stale pointer/keyboard state keep writing automation
         // or hold a transient fader gesture (loss of visibility cancels a Touch drag by design).
@@ -229,6 +222,14 @@ impl SoundApp {
         self.last_frame = Some(self.uptime);
         crate::control::expire_gestures(self, ctx);
         crate::control::drain(self, ctx);
+        // After the drain, so a `ui.theme` or `ui.theme.color` request it accepted paints this frame.
+        self.sync_look();
+        let light = theme::wants_light(ctx, self.ui.theme);
+        let want = (light, theme::look_generation());
+        if self.theme_applied != Some(want) || theme::is_light() != light {
+            theme::apply(ctx, light);
+            self.theme_applied = Some(want);
+        }
         self.note_recent_session();
         self.apply_editor_edits();
         // A multi-pass frame runs this logic once per pass; bounce slices and background-import

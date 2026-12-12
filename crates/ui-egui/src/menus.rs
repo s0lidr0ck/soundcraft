@@ -80,6 +80,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.set", "Set UI State", "", None),
     ("ui.language", "Language", "", None),
     ("ui.theme", "Appearance", "", None),
+    ("ui.interface_scale", "Interface Scale", "", None),
     ("ui.theme.colors", "Custom Colors", "", None),
     ("ui.theme.color", "Set Custom Color", "", None),
     ("ui.theme.reset", "Reset Custom Colors", "", None),

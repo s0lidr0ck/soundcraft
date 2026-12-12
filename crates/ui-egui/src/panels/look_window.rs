@@ -25,15 +25,20 @@ pub struct LookWindowState {
 /// `window.ui_customization {value, section}`: opens, closes or toggles the window, and with `section` (an id of
 /// `look::SECTIONS`) shows that section.
 pub(crate) fn command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
-    let section = match p.get("section").and_then(serde_json::Value::as_str) {
+    let section = match crate::look::optional_str(p, "section")? {
         None => None,
         Some(id) => Some(SECTIONS.iter().position(|s| s.id == id).ok_or_else(|| {
             let ids: Vec<&str> = SECTIONS.iter().map(|s| s.id).collect();
             format!("unknown section `{id}` ({})", ids.join(", "))
         })?),
     };
+    let value = match p.get("value") {
+        None => None,
+        Some(serde_json::Value::Bool(b)) => Some(*b),
+        Some(other) => return Err(format!("`value` must be true or false, not {other}")),
+    };
     let open = &mut app.extra.show_ui_customization;
-    *open = p.get("value").and_then(serde_json::Value::as_bool).unwrap_or(section.is_some() || !*open);
+    *open = value.unwrap_or(section.is_some() || !*open);
     if let Some(i) = section {
         app.extra.look.section = i;
         app.extra.look.error = None;
@@ -82,6 +87,7 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         if ui.button(text("Import…")).clicked()
+            && commit_drafts(app, ui.ctx())
             && let Some(pick) = &app.services.pick_open
             && let Some(path) = pick("ui.theme.import", &["json"])
         {
@@ -89,6 +95,7 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
             report(app, ui.ctx(), result, "Look imported");
         }
         if ui.button(text("Export…")).clicked()
+            && commit_drafts(app, ui.ctx())
             && let Some(pick) = &app.services.pick_save
             && let Some(path) = pick("ui.theme.export", std::path::Path::new("SoundCraft look.json"))
         {
@@ -96,12 +103,12 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
             report(app, ui.ctx(), result, "Look exported");
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button(text("Reset all")).clicked() {
+            if ui.button(text("Reset all")).clicked() && commit_drafts(app, ui.ctx()) {
                 let result = app.run("ui.theme.reset", json!({}));
                 reset_general_settings(app);
                 report(app, ui.ctx(), result, "Every section reset");
             }
-            if ui.button(text("Reset section")).clicked() {
+            if ui.button(text("Reset section")).clicked() && commit_drafts(app, ui.ctx()) {
                 let result = app.run("ui.theme.reset", json!({"section": section.id}));
                 if section.id == "general" {
                     reset_general_settings(app);
@@ -114,9 +121,26 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
     ui.add_space(2.0);
 }
 
+/// Apply every colour typed but not yet entered, before a footer action reads or replaces the look: the footer is
+/// drawn before the fields, so a field that loses focus to a footer click would otherwise apply after the action.
+/// False when one is refused; the action then does not run, and the refusal shows.
+fn commit_drafts(app: &mut SoundApp, ctx: &egui::Context) -> bool {
+    let mode = crate::look::showing();
+    let drafts = std::mem::take(&mut app.extra.look.drafts);
+    let mut ok = true;
+    for (path, draft) in drafts {
+        let Some(token) = ColorToken::from_path(path) else { continue };
+        let current = token_color(&Tokens::current(), token).map(hex);
+        if current.as_deref() != Some(draft.trim()) {
+            ok &= set(app, ctx, mode, token, Some(draft));
+        }
+    }
+    ok
+}
+
 /// General's settings back to their defaults, as the window's Reset did before it had sections.
 fn reset_general_settings(app: &mut SoundApp) {
-    app.extra.ui_scale = 1.0;
+    let _ = app.run("ui.interface_scale", json!({"scale": 1.0}));
     let _ = app.run("ui.reduce_visual_effects", json!({"mode": "never"}));
     let _ = app.run("ui.theme", json!({"mode": crate::theme::ThemeMode::default().id()}));
 }
@@ -154,7 +178,6 @@ fn section_body(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
     egui::Grid::new(("look_colors", section.id)).num_columns(4).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
         for &(token, label) in section.colors {
             color_row(app, ui, &t, mode, token, label);
-            ui.end_row();
         }
     });
     if let Some(e) = &app.extra.look.error {
@@ -204,15 +227,34 @@ fn color_row(app: &mut SoundApp, ui: &mut egui::Ui, t: &Tokens, mode: Mode, toke
             }
         }
     });
+    ui.end_row();
+    // A pair the look makes hard to read is said in words under the colour; the colour is still applied. The
+    // words use SoundCraft's own text and panel colours, so the look being warned about cannot hide them.
+    let warnings = crate::theme::look_warnings(mode);
+    let own = crate::theme::builtin_tokens(mode);
+    for (other, w) in crate::look::warnings_for(token, &warnings) {
+        ui.label("");
+        let (ratio, minimum) = (format!("{:.1}", w.ratio), format!("{:.1}", w.minimum));
+        let words = crate::localized_format!("Low contrast with {}: {} to 1, needs {} to 1", text(crate::look::label_of(other)), ratio, minimum);
+        egui::Frame::new().fill(own.panel_bg).stroke(egui::Stroke::new(1.0, own.border)).inner_margin(vec2(6.0, 2.0)).show(ui, |ui| {
+            ui.label(RichText::new(words).font(regular(11.0)).color(own.text));
+        });
+        ui.end_row();
+    }
 }
 
-fn set(app: &mut SoundApp, ctx: &egui::Context, mode: Mode, token: ColorToken, color: Option<String>) {
+/// Set or clear one colour through `ui.theme.color`; false when it is refused (the refusal is announced and shown).
+fn set(app: &mut SoundApp, ctx: &egui::Context, mode: Mode, token: ColorToken, color: Option<String>) -> bool {
     let mode = if mode == Mode::Light { "light" } else { "dark" };
     match app.run("ui.theme.color", json!({"token": token.path(), "mode": mode, "color": color})) {
-        Ok(_) => app.extra.look.error = None,
+        Ok(_) => {
+            app.extra.look.error = None;
+            true
+        }
         Err(e) => {
             announce(ctx, e.clone(), Politeness::Assertive);
             app.extra.look.error = Some(e);
+            false
         }
     }
 }
@@ -221,12 +263,13 @@ fn set(app: &mut SoundApp, ctx: &egui::Context, mode: Mode, token: ColorToken, c
 /// auto-update configuration. Each control carries its own visible label, which is also its accessible name.
 fn general_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
     let language = app.ui.language;
-    ui.add(
-        egui::Slider::new(&mut app.extra.ui_scale, 0.75..=1.5)
-            .step_by(0.05)
-            .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
-            .text(text("Interface scale")),
+    let mut scale = app.extra.ui_scale;
+    let slider = ui.add(
+        egui::Slider::new(&mut scale, 0.75..=1.5).step_by(0.05).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)).text(text("Interface scale")),
     );
+    if slider.changed() {
+        let _ = app.run("ui.interface_scale", json!({"scale": scale}));
+    }
     let mut chosen_effects = None;
     egui::ComboBox::from_label(text("Reduce visual effects")).selected_text(text(app.ui.reduce_visual_effects.label())).show_ui(ui, |ui| {
         for mode in crate::preferences::ReduceVisualEffects::ALL {

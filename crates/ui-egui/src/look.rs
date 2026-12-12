@@ -9,7 +9,7 @@
 use crate::SoundApp;
 use crate::theme::to_rgba;
 use craft_theme::edit::{Edit, PinSlot};
-use craft_theme::{Appearance, ColorToken, Contrast, Mode, Size, TextSize, ThemeDef, format};
+use craft_theme::{Appearance, ColorToken, Contrast, ContrastCheck, Mode, Size, TextSize, ThemeDef, format};
 use egui::Color32;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -136,8 +136,43 @@ fn pinned(theme: &ThemeDef, mode: Mode, token: ColorToken, color: Color32) -> Re
 }
 
 fn resolved(theme: &ThemeDef, mode: Mode) -> craft_theme::ColorTokens {
+    resolve(theme, mode).tokens.color
+}
+
+fn resolve(theme: &ThemeDef, mode: Mode) -> craft_theme::Resolved {
     let appearance = Appearance { mode, contrast: Contrast::Standard, size: Size::Compact, text_size: TextSize::Small, reduced_motion: false };
-    craft_theme::resolve(theme, appearance, None).tokens.color
+    craft_theme::resolve(theme, appearance, None)
+}
+
+/// The contrast pairs SoundCraft's own theme already fails in each mode: a custom look is not blamed for them.
+static BUILTIN_WARNINGS: std::sync::LazyLock<[Vec<(ColorToken, ColorToken)>; 2]> = std::sync::LazyLock::new(|| {
+    let builtin = crate::theme::builtin_theme();
+    let pairs = |mode| resolve(&builtin, mode).warnings.iter().map(|w| (w.fg, w.bg)).collect();
+    [pairs(Mode::Dark), pairs(Mode::Light)]
+});
+
+/// `warnings` from resolving a custom look in `mode`, without the pairs SoundCraft's own theme fails too.
+pub(crate) fn new_warnings(mode: Mode, warnings: Vec<ContrastCheck>) -> Vec<ContrastCheck> {
+    let builtin = &BUILTIN_WARNINGS[usize::from(mode == Mode::Light)];
+    warnings.into_iter().filter(|w| !w.passes() && !builtin.contains(&(w.fg, w.bg))).collect()
+}
+
+/// The warnings that involve `token`, each with the token on the other side of the pair.
+pub(crate) fn warnings_for(token: ColorToken, warnings: &[ContrastCheck]) -> impl Iterator<Item = (ColorToken, &ContrastCheck)> {
+    warnings.iter().filter_map(move |w| {
+        if w.fg == token {
+            Some((w.bg, w))
+        } else if w.bg == token {
+            Some((w.fg, w))
+        } else {
+            None
+        }
+    })
+}
+
+/// The English label the window gives `token`, or its path for a token no section edits.
+pub(crate) fn label_of(token: ColorToken) -> &'static str {
+    SECTIONS.iter().flat_map(|s| s.colors.iter()).find(|(t, _)| *t == token).map_or(token.path(), |(_, label)| label)
 }
 
 fn to_color32(c: craft_theme::Rgba) -> Color32 {
@@ -165,8 +200,18 @@ fn look_of(theme: &ThemeDef) -> CustomLook {
     look
 }
 
+/// An optional string parameter. Present with another JSON type (a number, `null`) is refused: treating it as
+/// omitted would widen what the command touches.
+pub(crate) fn optional_str<'a>(p: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match p.get(key) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(other) => Err(format!("`{key}` must be a string, not {other}")),
+    }
+}
+
 fn mode_param(p: &Value) -> Result<Option<Mode>, String> {
-    match p.get("mode").and_then(Value::as_str) {
+    match optional_str(p, "mode")? {
         None => Ok(None),
         Some("dark") => Ok(Some(Mode::Dark)),
         Some("light") => Ok(Some(Mode::Light)),
@@ -207,6 +252,7 @@ pub fn command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, 
         "ui.theme.reset" => reset(app, p),
         "ui.theme.export" => export(app, p),
         "ui.theme.import" => import(app, p),
+        "ui.interface_scale" => interface_scale(app, p),
         _ => return None,
     })
 }
@@ -254,12 +300,24 @@ fn set_color(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         app.ui.custom_look.set(mode, token, color);
     }
     let look = &app.ui.custom_look;
-    Ok(json!({"token": token.path(), "mode": mode_id(mode), "color": hex(effective(look, mode, token)), "custom": look.color(mode, token).is_some()}))
+    // Not refused: a pair below its minimum is the user's call. Said, so an agent can tell the user too.
+    let theme = theme_with(crate::theme::builtin_theme(), look);
+    let warnings = new_warnings(mode, resolve(&theme, mode).warnings);
+    let warnings: Vec<Value> = warnings_for(token, &warnings)
+        .map(|(other, w)| json!({"with": other.path(), "ratio": (w.ratio * 100.0).round() / 100.0, "minimum": w.minimum}))
+        .collect();
+    Ok(json!({
+        "token": token.path(),
+        "mode": mode_id(mode),
+        "color": hex(effective(look, mode, token)),
+        "custom": look.color(mode, token).is_some(),
+        "warnings": warnings,
+    }))
 }
 
 fn reset(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     let modes = mode_param(p)?.map_or_else(|| vec![Mode::Dark, Mode::Light], |m| vec![m]);
-    let tokens: Vec<ColorToken> = match p.get("section").and_then(Value::as_str) {
+    let tokens: Vec<ColorToken> = match optional_str(p, "section")? {
         None => editable().collect(),
         Some(id) => {
             let section = SECTIONS.iter().find(|s| s.id == id).ok_or_else(|| {
@@ -275,6 +333,15 @@ fn reset(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         }
     }
     Ok(json!({"reset": tokens.len() * modes.len()}))
+}
+
+/// `ui.interface_scale {scale}`: the interface scale, 0.75 to 1.5 (1 is 100 %); without `scale` it reads.
+fn interface_scale(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    if let Some(v) = p.get("scale") {
+        let scale = v.as_f64().filter(|s| s.is_finite()).ok_or_else(|| format!("`scale` must be a number such as 1.25, not {v}"))?;
+        app.extra.ui_scale = (scale as f32).clamp(0.75, 1.5);
+    }
+    Ok(json!({"scale": app.extra.ui_scale}))
 }
 
 fn path_param(p: &Value, id: &str) -> Result<std::path::PathBuf, String> {
@@ -430,5 +497,78 @@ mod tests {
         assert!(app.run("ui.theme.import", json!({"path": path})).is_err());
         assert_eq!(app.ui.custom_look, ours, "a file that is not a theme leaves the look alone");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_colour_set_through_the_control_channel_paints_the_frame_that_accepts_it() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = app().with_control(rx);
+        let frame = |app: &mut SoundApp| {
+            app.before_input(&ctx);
+            let mut painted = None;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.logic(ui.ctx());
+                // What the app's own painting reads once `logic` has run, as `ui` would.
+                painted = Some((Tokens::current().panel_bg, ui.ctx().global_style().visuals.panel_fill));
+            });
+            output.textures_delta.clear();
+            painted
+        };
+        frame(&mut app);
+        let params = json!({"id": "ui.theme.color", "params": {"token": "surface.panel", "color": "#123456", "mode": "dark"}});
+        let (request, reply) = crate::control::ControlRequest::new("engine.execute", params);
+        tx.send(request).unwrap();
+        let ours = Color32::from_rgb(0x12, 0x34, 0x56);
+        assert_eq!(frame(&mut app), Some((ours, ours)), "the frame whose drain accepted the colour paints with it");
+        assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn an_unreadable_pair_is_applied_and_said() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let mut app = app();
+        let first = app.run("ui.theme.color", json!({"token": "surface.panel", "color": "#202020", "mode": "dark"})).unwrap();
+        assert_eq!(first["warnings"], json!([]), "a dark panel under SoundCraft's light text reads well");
+        let second = app.run("ui.theme.color", json!({"token": "text.normal", "color": "#202020", "mode": "dark"})).unwrap();
+        assert_eq!(second["custom"], true, "a hard-to-read pair is the user's call, not refused");
+        let warnings = second["warnings"].as_array().unwrap();
+        let text = warnings.iter().find(|w| w["with"] == "surface.panel").expect("the pair with the panel is reported");
+        assert!(text["ratio"].as_f64().unwrap() < text["minimum"].as_f64().unwrap());
+        // The window reads the same warnings from the look in force.
+        app.sync_look();
+        let in_force = crate::theme::look_warnings(Mode::Dark);
+        assert!(warnings_for(ColorToken::TextNormal, &in_force).any(|(other, _)| other == ColorToken::SurfacePanel));
+        assert!(crate::theme::look_warnings(Mode::Light).is_empty(), "the light look is untouched");
+    }
+
+    #[test]
+    fn a_scope_of_the_wrong_type_is_refused_not_widened() {
+        let mut app = app();
+        app.run("ui.theme.color", json!({"token": "surface.panel", "color": "#405060", "mode": "dark"})).unwrap();
+        let before = app.ui.custom_look.clone();
+        for params in
+            [json!({"section": 7, "mode": 7}), json!({"section": 7}), json!({"mode": 7}), json!({"section": null}), json!({"mode": ["dark"]})]
+        {
+            assert!(app.run("ui.theme.reset", params.clone()).is_err(), "{params}");
+        }
+        assert_eq!(app.ui.custom_look, before, "nothing was reset");
+        assert!(app.run("window.ui_customization", json!({"section": 7})).is_err());
+        assert!(app.run("window.ui_customization", json!({"value": "yes"})).is_err());
+    }
+
+    #[test]
+    fn interface_scale_is_a_command() {
+        let mut app = app();
+        let before = app.extra.ui_scale;
+        app.run("ui.interface_scale", json!({"scale": 1.25})).unwrap();
+        assert!(app.extra.ui_scale > before, "an agent can scale the interface as the slider does");
+        app.run("ui.interface_scale", json!({"scale": 40.0})).unwrap();
+        assert!(app.extra.ui_scale <= 1.5, "kept inside the slider's range");
+        assert!(app.run("ui.interface_scale", json!({"scale": "big"})).is_err());
     }
 }

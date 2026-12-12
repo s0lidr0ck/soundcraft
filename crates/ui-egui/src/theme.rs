@@ -461,13 +461,18 @@ struct Active {
     /// theme by pointer, so a new look is a new `Arc` and craft-ui resolves again.
     theme: Arc<ThemeDef>,
     resolved: [Tokens; 2],
+    /// Per mode, the contrast pairs the custom look makes fail (those SoundCraft's own theme already reports left
+    /// out), for the window to show next to the colours.
+    warnings: [Vec<craft_theme::ContrastCheck>; 2],
 }
 
 impl Active {
     fn of(look: crate::look::CustomLook) -> Self {
         let theme = Arc::new(crate::look::theme_with(builtin_theme(), &look));
-        let resolved = [resolve_tokens(&theme, Mode::Dark), resolve_tokens(&theme, Mode::Light)];
-        Active { look, theme, resolved }
+        let (dark, dark_warnings) = resolve_palette(&theme, Mode::Dark);
+        let (light, light_warnings) = resolve_palette(&theme, Mode::Light);
+        let warnings = [crate::look::new_warnings(Mode::Dark, dark_warnings), crate::look::new_warnings(Mode::Light, light_warnings)];
+        Active { look, theme, resolved: [dark, light], warnings }
     }
 }
 
@@ -488,6 +493,21 @@ pub(crate) fn set_custom_look(look: &crate::look::CustomLook) {
     let next = Arc::new(Active::of(look.clone()));
     *ACTIVE.write().unwrap_or_else(PoisonError::into_inner) = next;
     LOOK_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// SoundCraft's own palette for `mode`, without the custom look: for what must stay readable whatever the look,
+/// such as the warning that a custom pair is hard to read.
+pub(crate) fn builtin_tokens(mode: Mode) -> Tokens {
+    static BUILTIN: LazyLock<[Tokens; 2]> = LazyLock::new(|| {
+        let theme = builtin_theme();
+        [resolve_palette(&theme, Mode::Dark).0, resolve_palette(&theme, Mode::Light).0]
+    });
+    BUILTIN[usize::from(mode == Mode::Light)]
+}
+
+/// The contrast pairs the look in force makes fail in `mode`; see [`Active::warnings`].
+pub(crate) fn look_warnings(mode: Mode) -> Vec<craft_theme::ContrastCheck> {
+    active().warnings[usize::from(mode == Mode::Light)].clone()
 }
 
 /// Changes on every new custom look; see [`LOOK_GENERATION`].
@@ -540,17 +560,19 @@ pub(crate) fn builtin_theme() -> ThemeDef {
     }
 }
 
-/// `theme` resolved for `mode`: the table's values with each [`SEMANTIC`] field taken from the resolved tokens.
-pub(crate) fn resolve_tokens(theme: &ThemeDef, mode: Mode) -> Tokens {
+/// `theme` resolved for `mode`: the table's values with each [`SEMANTIC`] field taken from the resolved tokens, and
+/// the contrast pairs the resolver reports below their minimum.
+fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::ContrastCheck>) {
     // Only colours are read, so size and text size do not matter.
     let appearance = Appearance { mode, contrast: Contrast::Standard, size: Size::Compact, text_size: TextSize::Small, reduced_motion: false };
-    let colors: ColorTokens = craft_theme::resolve(theme, appearance, None).tokens.color;
+    let resolved = craft_theme::resolve(theme, appearance, None);
+    let colors: ColorTokens = resolved.tokens.color;
     let mut t = if mode == Mode::Light { Tokens::LIGHT } else { Tokens::DARK };
     for (token, field) in SEMANTIC {
         let [r, g, b, a] = colors.get(token).0;
         *field(&mut t) = Color32::from_rgba_unmultiplied(r, g, b, a);
     }
-    t
+    (t, resolved.warnings)
 }
 
 /// Whether the Light palette is the active one.
@@ -678,8 +700,8 @@ mod tests {
         // craft-theme left the look unchanged. `Tokens::DARK` / `Tokens::LIGHT` hold today's values; every pinned field
         // must come back from resolution exactly as pinned, in both modes.
         let theme = builtin_theme();
-        assert_eq!(resolve_tokens(&theme, Mode::Dark), Tokens::DARK);
-        assert_eq!(resolve_tokens(&theme, Mode::Light), Tokens::LIGHT);
+        assert_eq!(resolve_palette(&theme, Mode::Dark).0, Tokens::DARK);
+        assert_eq!(resolve_palette(&theme, Mode::Light).0, Tokens::LIGHT);
     }
 
     #[test]
@@ -713,7 +735,7 @@ mod tests {
         let mut theme = builtin_theme();
         theme.pins = ModePins { light: pins(Mode::Light), dark: pins(Mode::Dark) };
         for mode in [Mode::Dark, Mode::Light] {
-            let resolved = resolve_tokens(&theme, mode);
+            let resolved = resolve_palette(&theme, mode).0;
             for (i, (token, field)) in expected.iter().enumerate() {
                 let [r, g, b, _] = marker(i, mode).0;
                 assert_eq!(field(&resolved), Color32::from_rgb(r, g, b), "{token:?} in {mode:?} must come from craft-theme");
