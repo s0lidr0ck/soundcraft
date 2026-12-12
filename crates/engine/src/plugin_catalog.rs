@@ -387,6 +387,12 @@ impl PluginMarks {
                 return Err(format!("{} is outside the folders this session may use", dir.display()));
             }
             let mut next = self.disk.clone();
+            // Inserts this run couldn't save come first, as they did when made, then the file's.
+            if let Some(unsaved) = &self.unsaved_recent {
+                let mut recent = unsaved.clone();
+                recent.extend(next.recent.iter().filter(|r| !unsaved.contains(r)).cloned());
+                next.recent = recent;
+            }
             next.note_recent(id);
             self.write(&dir, next).map_err(|r| match r {
                 Refusal::NotSaved(why) => why,
@@ -457,7 +463,14 @@ impl PluginMarks {
     /// Sets one mark on many ids at once, in one save (marking every listed plugin seen). When the file can't be
     /// written the change still holds for this run, and the reason comes back.
     pub fn set_each(&mut self, mark: Mark, ids: &[String], value: bool) -> Result<(), String> {
-        self.unsaved.retain(|(m, i, _)| !(*m == mark && ids.contains(i)));
+        let changes: Vec<(String, bool)> = ids.iter().map(|id| (id.clone(), value)).collect();
+        self.set_changes(mark, &changes)
+    }
+
+    /// Sets each listed mark to its own value, all in one save (a view setting: the chosen value on, the others
+    /// off). When the file can't be written the changes still hold for this run, and the reason comes back.
+    pub fn set_changes(&mut self, mark: Mark, changes: &[(String, bool)]) -> Result<(), String> {
+        self.unsaved.retain(|(m, i, _)| !(*m == mark && changes.iter().any(|(id, _)| id == i)));
         let saved = (|| {
             let Some(dir) = self.dir.clone() else { return Err("no settings folder".to_string()) };
             let _lock = SaveLock::take(&dir)?;
@@ -468,8 +481,8 @@ impl PluginMarks {
                 return Err(format!("{} is outside the folders this session may use", dir.display()));
             }
             let mut next = self.disk.clone();
-            for id in ids {
-                next.apply(&(mark, id.clone(), value));
+            for (id, value) in changes {
+                next.apply(&(mark, id.clone(), *value));
             }
             self.write(&dir, next).map_err(|r| match r {
                 Refusal::NotSaved(why) => why,
@@ -477,7 +490,7 @@ impl PluginMarks {
             })
         })();
         if saved.is_err() {
-            self.unsaved.extend(ids.iter().map(|id| (mark, id.clone(), value)));
+            self.unsaved.extend(changes.iter().map(|(id, value)| (mark, id.clone(), *value)));
         }
         saved
     }
