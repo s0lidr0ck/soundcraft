@@ -34,7 +34,7 @@ pub mod mix_window;
 pub mod os_window;
 pub mod palette;
 pub mod panels;
-pub mod plugin_browser;
+pub mod plugin_manager;
 pub mod preferences;
 pub mod shortcuts;
 pub mod theme;
@@ -394,7 +394,7 @@ pub enum Gesture {
 pub struct SoundApp {
     pub engine: Engine,
     /// The Plugins window's filters, list and keyboard place.
-    pub plugin_browser: plugin_browser::PluginBrowser,
+    pub plugin_manager: plugin_manager::PluginManager,
     /// The session path as of the last frame, and whether the recent list changed since the host
     /// last saved it (see `recent`).
     recent_seen: Option<String>,

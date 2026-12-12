@@ -41,7 +41,7 @@ impl Panel {
             Self::Midi => "MIDI Editor",
             Self::Memory => "Memory Locations",
             Self::History => "Undo History",
-            Self::Plugins => "Plugins",
+            Self::Plugins => "Plugin Manager",
         }
     }
 }
@@ -80,7 +80,7 @@ fn dock(side: DockEdge, panel: Panel, width: f32) -> Node<Panel> {
 
 const MEMORY_RECT: Rect = Rect::from_min_max(pos2(160.0, 120.0), pos2(640.0, 400.0));
 const HISTORY_RECT: Rect = Rect::from_min_max(pos2(680.0, 120.0), pos2(940.0, 420.0));
-const PLUGINS_RECT: Rect = Rect::from_min_max(pos2(220.0, 100.0), pos2(760.0, 620.0));
+const PLUGINS_RECT: Rect = Rect::from_min_max(pos2(220.0, 100.0), pos2(1140.0, 700.0));
 
 /// The floating windows both windows start with. Fixed ids: the default is rebuilt every frame
 /// and must stay the same windows.
@@ -714,7 +714,7 @@ impl DockPanels<Panel> for Panels<'_> {
             }
             Panel::Memory => crate::panels::memory_locations(app, ui),
             Panel::History => crate::panels::undo_history(app, ui),
-            Panel::Plugins => crate::plugin_browser::show(app, ui),
+            Panel::Plugins => crate::plugin_manager::show(app, ui),
         }
     }
 

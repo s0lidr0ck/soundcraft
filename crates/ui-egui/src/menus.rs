@@ -21,7 +21,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.big_counter", "Big Counter", "Window > Big Counter", Some("Cmd+3")),
     ("window.memory_locations", "Memory Locations", "Window > Memory Locations", Some("Cmd+5")),
     ("window.undo_history", "Undo History", "Window > Undo History", None),
-    ("window.plugins", "Plugins", "Window > Plugins", None),
+    ("window.plugins", "Plugin Manager", "Window > Plugin Manager", None),
     ("window.clip_list", "Clip List", "Window > Clip List", None),
     ("window.track_list", "Track List", "View > Other Displays > Track List", None),
     ("window.clip_list_view", "Clip List", "View > Other Displays > Clip List", None),
@@ -736,7 +736,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.plugins" => {
             let shown = toggle(&mut app.ui.show_plugins);
             if app.ui.show_plugins {
-                app.plugin_browser.opened();
+                app.plugin_manager.opened();
             }
             shown
         }
