@@ -45,6 +45,26 @@ fn set_title(ctx: &egui::Context, title: String) {
     }
 }
 
+impl App {
+    /// What the app does as it leaves, from eframe's `on_exit`.
+    fn exit(&mut self) {
+        self.0.close_autosave();
+        save_prefs(&self.2, &self.0.ui);
+        if let Some(logger) = self.1 {
+            logger.report_audio_thread();
+        }
+        // The system Quit (⌘Q) ends the process from inside the event loop, so `run_native` never
+        // returns: release the player's plugin instances and shut plugin hosting down here, and
+        // start the helper of an update that waits for the app to close.
+        self.0.player = None;
+        soundcraft_engine::shutdown_plugin_hosts();
+        self.0.start_pending_update();
+        // The binary's last step: on Nightly, finishing the session-health record. macOS ends the
+        // process from inside AppKit's terminate, so this is that channel's only exit path.
+        self.0.services.run_exit_hook();
+    }
+}
+
 impl eframe::App for App {
     /// Per-frame app logic: report audio-thread logs, run the shared app logic with the macOS menu driven around it,
     /// then handle dropped paths, quit/close requests, window geometry, recent-list persistence and the window title.
@@ -107,21 +127,15 @@ impl eframe::App for App {
         soundcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
         self.0.guarded(|app| app.ui(ui));
     }
+    #[cfg(not(target_os = "macos"))]
     fn on_exit(&mut self) {
-        self.0.close_autosave();
-        save_prefs(&self.2, &self.0.ui);
-        if let Some(logger) = self.1 {
-            logger.report_audio_thread();
-        }
-        // The system Quit (⌘Q) ends the process from inside the event loop, so `run_native` never
-        // returns: release the player's plugin instances and shut plugin hosting down here, and
-        // start the helper of an update that waits for the app to close.
-        self.0.player = None;
-        soundcraft_engine::shutdown_plugin_hosts();
-        self.0.start_pending_update();
-        // The binary's last step: on Nightly, finishing the session-health record. macOS ends the
-        // process from inside AppKit's terminate, so this is that channel's only exit path.
-        self.0.services.run_exit_hook();
+        self.exit();
+    }
+    /// macOS builds eframe's OpenGL renderer too (see renderer.rs), which changes this signature; the
+    /// context is unused.
+    #[cfg(target_os = "macos")]
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.exit();
     }
 }
 
