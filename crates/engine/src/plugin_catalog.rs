@@ -172,7 +172,12 @@ pub struct SavedMarks {
     formats_off: BTreeSet<String>,
     /// Folders scanned on top of the standard ones, as `<format>:<path>`.
     folders: BTreeSet<String>,
+    /// How the plugin windows show their lists, as `<setting>=<value>` (see [`VIEW_SETTINGS`]).
+    views: BTreeSet<String>,
 }
+
+/// The view settings the plugin windows keep, each with its values; the first is the default.
+pub const VIEW_SETTINGS: [(&str, &[&str]); 2] = [("slot_group", &["category", "maker", "az"]), ("slot_view", &["list", "grid"])];
 
 impl SavedMarks {
     pub fn is_favorite(&self, id: &str) -> bool {
@@ -198,6 +203,12 @@ impl SavedMarks {
         self.folders.iter().filter_map(|f| f.strip_prefix(&prefix)).map(PathBuf::from).collect()
     }
 
+    /// A view setting's value: the one chosen, else its default.
+    pub fn view(&self, setting: &str) -> Option<&'static str> {
+        let (_, values) = VIEW_SETTINGS.iter().find(|(s, _)| *s == setting)?;
+        values.iter().copied().find(|v| self.views.contains(&format!("{setting}={v}"))).or_else(|| values.first().copied())
+    }
+
     fn has(&self, mark: Mark, id: &str) -> bool {
         match mark {
             Mark::Favorite => self.is_favorite(id),
@@ -205,6 +216,7 @@ impl SavedMarks {
             Mark::Seen => self.is_seen(id),
             Mark::FormatOff => self.formats_off.contains(id),
             Mark::Folder => self.folders.contains(id),
+            Mark::View => self.views.contains(id),
         }
     }
 
@@ -215,6 +227,7 @@ impl SavedMarks {
             Mark::Seen => &mut self.seen,
             Mark::FormatOff => &mut self.formats_off,
             Mark::Folder => &mut self.folders,
+            Mark::View => &mut self.views,
         };
         if *value {
             set.insert(id.clone());
@@ -235,6 +248,8 @@ pub enum Mark {
     FormatOff,
     /// An added folder; the id is `<format>:<path>`.
     Folder,
+    /// A view setting's value; the id is `<setting>=<value>`.
+    View,
 }
 
 /// The user's marks on the catalog: `plugins.json` in the settings folder, plus any change this
