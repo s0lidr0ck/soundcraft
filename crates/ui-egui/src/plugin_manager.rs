@@ -246,7 +246,7 @@ pub(crate) fn category_label(category: &str) -> &'static str {
 
 /// A toggle chip: filled with the accent when on. Says whether it was clicked.
 pub(crate) fn chip(ui: &mut Ui, t: &Tokens, label: &str, on: bool) -> bool {
-    let text = if on { t.text_on(t.accent) } else { t.text };
+    let text = if on { t.on_selection } else { t.text };
     let galley = ui.painter().layout_no_wrap(label.to_string(), regular(11.5), text);
     let (r, resp) = ui.allocate_exact_size(galley.size() + vec2(18.0, 10.0), Sense::click());
     let fill = if on {
@@ -532,9 +532,8 @@ fn toolbar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                 ui.label(egui::RichText::new(crate::localization::text(SCAN_UNAVAILABLE)).color(t.text_dim).font(regular(11.0)));
                 return;
             }
-            let primary =
-                egui::Button::new(egui::RichText::new(crate::localization::text("Scan for new")).font(bold(12.0)).color(t.text_on(t.accent)))
-                    .fill(t.accent);
+            let primary = egui::Button::new(egui::RichText::new(crate::localization::text("Scan for new")).font(bold(12.0)).color(t.on_selection))
+                .fill(t.accent);
             if ui.add(primary).on_hover_text(crate::localization::text("Read only plugin files that are new or changed")).clicked() {
                 asks.push(Ask::Scan(json!({"mode": "new"})));
             }
