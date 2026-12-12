@@ -172,6 +172,18 @@ fn folders_holding(s: &Session, users: &HashSet<TrackId>) -> HashSet<TrackId> {
     folders
 }
 
+/// Whether track `t` shows once it is unhidden and every folder holding it is open:
+/// `Session::track_shown` follows at most 64 folder links, so a deeper or cyclic chain, as a
+/// hostile file can hold, never shows.
+fn within_reach(s: &Session, t: &Track) -> bool {
+    let mut folder = t.folder;
+    for _ in 0..64 {
+        let Some(parent) = folder.and_then(|id| s.track(id)) else { return true };
+        folder = parent.folder;
+    }
+    false
+}
+
 /// The `(hidden, folder_open)` Show (`only` false) or Show only (`only` true) leaves track `t`
 /// with: users shown, the folders holding them open; with `only`, every other track hidden, those
 /// folders included (an open folder shows its tracks even when its own row is hidden).
@@ -208,6 +220,10 @@ fn show(e: &mut Engine, p: &Value, only: bool) -> Result<Value> {
     let (_, tracks) = users(e, p, id)?;
     let s = e.session();
     let users: HashSet<TrackId> = tracks.iter().copied().collect();
+    // Show only must not hide the other tracks unless every track using the path is then shown.
+    if only && s.tracks.iter().any(|t| users.contains(&t.id) && !within_reach(s, t)) {
+        return Err(bad(id, "a track using this path is nested in too many folders to be shown, so no track was hidden"));
+    }
     let folders = folders_holding(s, &users);
     let target = |t: &Track| show_target(t, &users, &folders, only);
     let hidden: Vec<TrackId> = s.tracks.iter().filter(|t| only && target(t).0).map(|t| t.id).collect();
@@ -363,6 +379,37 @@ mod tests {
         assert_eq!(hidden(&e), [vox, pad]);
         assert!(e.undo());
         assert_eq!(hidden(&e), [kick, vox]);
+    }
+
+    /// A track using the path nested in more folders than a track can be shown through (as a
+    /// hostile file can hold) cannot be shown, so Show only refuses rather than hide every other
+    /// track: a visible track stays visible, and Undo and Redo are as they were.
+    #[test]
+    fn show_only_that_cannot_show_its_target_changes_nothing() {
+        let (mut e, [kick, snare, verb, vox, _]) = engine();
+        // Snare and Verb leave the path, so Kick, buried below, is its only user.
+        e.execute("track.output", &json!({"tracks": [snare], "output": "main"})).unwrap();
+        e.execute("track.input", &json!({"tracks": [verb], "input": "none"})).unwrap();
+        let mut parent = None;
+        for i in 0..64 {
+            let f = new_track(&mut e, &format!("F{i}"), "folder");
+            if let Some(p) = parent {
+                e.session_mut().tracks.iter_mut().find(|t| t.id.0 == f).unwrap().folder = Some(TrackId(p));
+            }
+            parent = Some(f);
+        }
+        e.session_mut().tracks.iter_mut().find(|t| t.id.0 == kick).unwrap().folder = parent.map(TrackId);
+        e.execute("track.hide", &json!({"tracks": [kick], "hidden": true})).unwrap();
+        e.execute("track.hide", &json!({"tracks": [snare], "hidden": true})).unwrap();
+        assert!(e.undo());
+        let (undo, redo) = (e.undo_history(), e.redo_label().map(str::to_string));
+        let before = e.session().tracks.clone();
+        assert!(e.session().track_shown(e.session().track(TrackId(vox)).unwrap()));
+        let err = e.execute("track.show_only_using_path", &json!({"path": "Drums"}));
+        assert!(err.is_err(), "Show only refuses when it cannot show its target: {err:?}");
+        assert_eq!(e.session().tracks, before, "nothing was hidden or opened");
+        assert!(e.session().track_shown(e.session().track(TrackId(vox)).unwrap()), "Vox is still shown");
+        assert_eq!((e.undo_history(), e.redo_label().map(str::to_string)), (undo, redo), "Undo and Redo are unchanged");
     }
 
     /// A bus named like a hardware input stays a different path from that input.
