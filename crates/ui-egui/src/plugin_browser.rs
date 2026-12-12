@@ -933,11 +933,12 @@ fn act(app: &mut SoundApp, ask: Ask) {
                     }
                     std::fs::rename(dir.join(format!("{from}.json")), target).map_err(|e| e.to_string())
                 });
-            app.plugin_browser.note = match done {
+            app.plugin_browser.note = match &done {
                 Ok(()) => crate::localized_format!("{from} renamed to {to}", from = from, to = to),
                 Err(e) => crate::localized_format!("Could not rename the preset: {e}", e = e),
             };
-            if app.plugin_browser.selected_preset.as_deref() == Some(from.as_str()) {
+            // Only a rename that happened moves the selection: a refused one leaves the preset Insert applies.
+            if done.is_ok() && app.plugin_browser.selected_preset.as_deref() == Some(from.as_str()) {
                 app.plugin_browser.selected_preset = Some(to);
             }
             app.plugin_browser.renaming = None;
@@ -977,6 +978,29 @@ fn save_current(app: &mut SoundApp, p: &Plugin, name: &str) -> Result<String, St
 #[cfg(test)]
 mod tests {
     use crate::theme::Tokens;
+
+    #[test]
+    fn a_rename_onto_an_existing_preset_keeps_the_one_selected() {
+        let dir = std::env::temp_dir().join(format!("sc-browser-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugin = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
+        let folder = dir.join(crate::preset_folder_name(plugin));
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["Alpha", "Beta"] {
+            std::fs::write(folder.join(format!("{name}.json")), b"{}").unwrap();
+        }
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.preset_dir = Some(dir.clone());
+        app.plugin_browser.stale = true;
+        super::refresh(&mut app);
+        let i = app.plugin_browser.plugins.iter().position(|p| p.id == plugin).unwrap();
+        app.plugin_browser.selected = Some(plugin.to_string());
+        app.plugin_browser.selected_preset = Some("Alpha".into());
+        super::act(&mut app, super::Ask::RenamePreset(i, "Alpha".into(), "Beta".into()));
+        assert!(app.plugin_browser.note.contains("already exists"), "{}", app.plugin_browser.note);
+        assert_eq!(app.plugin_browser.selected_preset.as_deref(), Some("Alpha"), "Insert still applies Alpha, not Beta");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Text on a category colour and the selected line's text on the accent stay readable in both themes.
     #[test]

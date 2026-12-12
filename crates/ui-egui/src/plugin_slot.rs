@@ -432,6 +432,12 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                                 tile(ui, &mut cx, &plugins[*i], *i, w);
                             }
                         });
+                        // The presets the search matched stay lines under their tiles, so they can still be picked.
+                        for (i, matched) in pair {
+                            for name in matched {
+                                row(ui, &mut cx, &plugins[*i], *i, Some(name), "");
+                            }
+                        }
                         ui.add_space(8.0);
                     }
                 }
@@ -586,16 +592,24 @@ fn act(app: &mut SoundApp, ask: Ask) {
         }
         Ask::Insert(i, preset) => {
             let (Some(p), Some((track, slot))) = (plugins.get(i), app.plugin_slot.slot) else { return };
+            // Filled meanwhile (the quick menu, an agent): `mix.insert` would replace it, so say so instead.
+            let filled = app.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)).is_some_and(Option::is_some);
+            if filled {
+                let note = crate::localized_format!("Insert {slot} is no longer empty: pick another slot", slot = slot_letter(slot));
+                app.ui.status.clone_from(&note);
+                app.plugin_slot.note = note;
+                return;
+            }
+            // The browser's own target, borrowed for this insert and given back whatever happens.
             let before = app.plugin_browser.target.replace(Target::Insert(track, slot));
             let done = insert(app, p, preset.as_deref());
+            app.plugin_browser.target = before;
             app.plugin_slot.note = std::mem::take(&mut app.plugin_browser.note);
             if done {
                 app.plugin_slot.slot = None;
                 app.ui.show_plugin_slot = false;
                 // The new insert opens, as a pick from the quick menu does.
                 app.pending_open = Some((track, slot));
-            } else {
-                app.plugin_browser.target = before;
             }
         }
         Ask::Favorite(i) => {

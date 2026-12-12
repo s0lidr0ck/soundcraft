@@ -774,6 +774,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.plugin_browser" => {
             let shown = toggle(&mut app.ui.show_plugin_browser);
             if app.ui.show_plugin_browser {
+                // Opened from the menu, not a slot: a pick goes to the selected track, not a slot it was opened for.
+                app.plugin_browser.target = None;
                 app.plugin_browser.opened();
             }
             shown

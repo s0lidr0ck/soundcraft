@@ -66,3 +66,79 @@ fn full_browser_carries_the_slot_and_the_search() {
     assert_eq!(s.plugin_browser.search, "comp");
     assert_eq!(s.plugin_browser.target, Some(Target::Insert(voice(&h), 3)), "what is picked there still goes in slot D");
 }
+
+#[test]
+fn a_slot_filled_while_the_panel_was_open_is_not_replaced() {
+    let mut h = harness(app(true));
+    h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
+    h.run_steps(4);
+    let (first, _) = unique_effect();
+    // Filled from elsewhere (the quick menu, an agent) while the panel waits.
+    h.state_mut().run("mix.insert", json!({"plugin": first, "slot": 0})).unwrap();
+    h.run_steps(2);
+    let other = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument && p.id != first).unwrap();
+    h.event(Event::Text(other.name.into()));
+    h.run_steps(3);
+    crate::plugin_browser::press(&mut h, egui::Key::ArrowDown);
+    crate::plugin_browser::press(&mut h, egui::Key::Enter);
+    h.run_steps(3);
+    let slot = h.state().engine.session().track(voice(&h)).unwrap().mixer.inserts[0].clone().unwrap();
+    assert_eq!(slot.plugin, first, "the insert made meanwhile stays");
+    assert!(h.state().plugin_slot.note.contains("no longer empty"), "{}", h.state().plugin_slot.note);
+}
+
+#[test]
+fn an_insert_from_the_panel_leaves_the_browser_aimed_where_it_was() {
+    let mut h = harness(app(true));
+    let v = voice(&h);
+    h.state_mut().plugin_browser.open_for(Target::Insert(v, 4));
+    h.state_mut().ui.show_plugin_browser = true;
+    h.run_steps(3);
+    h.state_mut().run("ui.plugin_slot", json!({"slot": 1})).unwrap();
+    h.run_steps(4);
+    let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().name;
+    h.event(Event::Text(name.into()));
+    h.run_steps(3);
+    crate::plugin_browser::press(&mut h, egui::Key::ArrowDown);
+    crate::plugin_browser::press(&mut h, egui::Key::Enter);
+    h.run_steps(3);
+    assert!(h.state().engine.session().track(v).unwrap().mixer.inserts[1].is_some(), "the panel's slot is filled");
+    assert_eq!(h.state().plugin_browser.target, Some(Target::Insert(v, 4)), "the browser still inserts into slot E");
+}
+
+#[test]
+fn opening_the_browser_from_the_window_menu_forgets_an_old_slot() {
+    let mut h = harness(app(true));
+    let v = voice(&h);
+    h.state_mut().plugin_browser.open_for(Target::Insert(v, 2));
+    h.state_mut().ui.show_plugin_browser = true;
+    h.run_steps(2);
+    h.state_mut().run("window.plugin_browser", json!({})).unwrap();
+    h.run_steps(2);
+    assert!(!h.state().ui.show_plugin_browser);
+    h.state_mut().run("window.plugin_browser", json!({})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().plugin_browser.target, None, "a pick now goes to the selected track, not the slot it was opened from");
+}
+
+#[test]
+fn grid_view_keeps_preset_matches_to_pick() {
+    let dir = std::env::temp_dir().join(format!("sc-slot-grid-presets-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let p = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    let folder = dir.join(soundcraft_ui_egui::preset_folder_name(p.id));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Zebra Vox.json"), b"{}").unwrap();
+    let mut a = app(true);
+    a.preset_dir = Some(dir.clone());
+    let mut h = harness(a);
+    h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
+    h.run_steps(4);
+    h.event(Event::Text("zebra".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("preset Zebra Vox").is_some(), "the list shows the matching preset");
+    h.get_by_role_and_label(Role::RadioButton, "Grid view").click();
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("preset Zebra Vox").is_some(), "the matching preset can still be picked in the grid");
+    let _ = std::fs::remove_dir_all(&dir);
+}
