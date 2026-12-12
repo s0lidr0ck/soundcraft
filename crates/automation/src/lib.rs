@@ -277,16 +277,20 @@ impl Remote {
     /// there is none.
     fn connection(&mut self) -> Result<&mut Connection, RemoteError> {
         if self.conn.is_none() {
+            // The token files are read before connecting, so reading them doesn't use up the
+            // app's sign-in deadline; a missing one is reported after the connection, so an app
+            // that isn't running still says so first.
+            #[cfg(not(target_arch = "wasm32"))]
+            let tokens = match (&self.token, self.control_port) {
+                (Some(token), _) => Ok(vec![token.clone()]),
+                (None, Some(port)) => control_token::candidates(self.control_token_file.as_deref(), profile::config_dir().as_deref(), port),
+                (None, None) => Ok(vec![]),
+            };
             #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
             let mut conn = connect(&self.addr, self.read_timeout)?;
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let tokens = match (&self.token, self.control_port) {
-                    (Some(token), _) => vec![token.clone()],
-                    (None, Some(port)) => control_token::candidates(self.control_token_file.as_deref(), profile::config_dir().as_deref(), port)
-                        .map_err(RemoteError::SignIn)?,
-                    (None, None) => vec![],
-                };
+                let tokens = tokens.map_err(RemoteError::SignIn)?;
                 if !tokens.is_empty() {
                     let hint = if self.control_port.is_some() { control_token::WHERE_THE_TOKEN_IS } else { "" };
                     conn = sign_in_with_any(conn, &self.addr, self.read_timeout, &tokens, hint)?;

@@ -186,9 +186,9 @@ impl AutomationRoots {
     fn check_as(&self, path: &Path, access: Access, given: Given) -> Result<(), String> {
         let shown_path = path.display();
         if self.local {
-            if cfg!(windows) {
+            if cfg!(windows) && !mapped(path, given) {
                 refuse_remote(path, path)?;
-                // Lexical on Windows, like the check in `resolve`.
+                // Lexical on Windows, like the check in `resolve_as`.
                 if let Ok(absolute) = std::path::absolute(path) {
                     refuse_remote(&absolute, path)?;
                 }
@@ -322,6 +322,11 @@ enum Given {
     Canonical,
 }
 
+/// Is `path` the real path of a file on a mapped drive (`\\?\UNC\…` from `canonicalize`)?
+fn mapped(path: &Path, given: Given) -> bool {
+    given == Given::Canonical && path.to_string_lossy().starts_with(r"\\?\UNC\")
+}
+
 /// `path` made absolute with its links followed; for a path that doesn't exist (yet), its nearest
 /// existing folder's links followed and the rest appended.
 fn resolve_as(path: &Path, given: Given) -> Result<PathBuf, String> {
@@ -332,7 +337,7 @@ fn resolve_as(path: &Path, given: Given) -> Result<PathBuf, String> {
     if cfg!(windows) && path.components().any(|c| matches!(c, Component::Normal(n) if is_device_name(&n.to_string_lossy()))) {
         return Err(format!("automation path rejected: reserved device names are not allowed: {}", path.display()));
     }
-    let mapped = given == Given::Canonical && path.to_string_lossy().starts_with(r"\\?\UNC\");
+    let mapped = mapped(path, given);
     // Before anything below touches the file system: on Windows, looking up a path on another
     // computer opens a connection to it, which sends the user's sign-in response there.
     if cfg!(windows) && !mapped {
@@ -815,6 +820,11 @@ mod tests {
             assert_eq!(local.check("relative.png", access), Ok(()));
             let remote = local.check(r"\\127.0.0.1\share\shot.png", access);
             assert_eq!(remote.is_err(), cfg!(windows), "{remote:?}");
+            // The real path of a file on a mapped drive, which `check` alone refuses.
+            let real = r"\\?\UNC\127.0.0.1\share\shot.png";
+            assert_eq!(local.check(real, access).is_err(), cfg!(windows));
+            assert_eq!(local.check_canonical(real, access), Ok(()));
+            assert_eq!(local.check_canonical(r"\\127.0.0.1\share\shot.png", access).is_err(), cfg!(windows));
         }
     }
 
