@@ -102,10 +102,13 @@ fn spawn(app: &mut SoundApp, params: Value, ctx: &egui::Context) {
     let path = params.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
     let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
     let rate = app.engine.session().sample_rate.hz();
+    // A file too long to hold in memory is converted into the session's media folder (#675).
+    let unsaved = if app.engine.path.is_some() { None } else { app.unsaved_media_dir().ok() };
+    let large = soundcraft_engine::io::LargeImport::for_session(&app.engine, unsaved.as_deref());
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
     let work = move || {
-        let r = soundcraft_engine::io::decode_import(&path, rate).map_err(|e| e.to_string());
+        let r = soundcraft_engine::io::decode_import_into(&path, rate, large.as_ref()).map_err(|e| e.to_string());
         let _ = tx.send(r);
         ctx.request_repaint();
     };

@@ -506,3 +506,99 @@ fn new_sessions_show_clip_gain_info_and_opened_ones_keep_their_choice() {
     assert!(!info(&opened), "opening a session turned its Clip Gain Info back on");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Two seconds of a stereo tone at 44.1 kHz as FLAC: a compressed file that is "long" once a test
+/// lowers the import limit (issue #675).
+fn tone_flac(dir: &std::path::Path, name: &str) -> String {
+    let left: Vec<f32> = (0..88_200).map(|i| (i as f32 * 0.03).sin() * 0.3).collect();
+    let right: Vec<f32> = left.iter().map(|v| -v * 0.5).collect();
+    let buf = AudioBuffer { sample_rate: 44_100, channels: vec![left, right] };
+    let bytes = craft_audio::encode(&buf, &EncodeOptions::new(craft_audio::EncodeFormat::Flac)).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+fn fresh_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("sc-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn files_in(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |d| d.count())
+}
+
+/// Issue #675: a compressed file whose audio would not fit the in-memory import limit is decoded a
+/// block at a time into a WAV in the session's Audio Files folder and played from there, with the
+/// same samples an in-memory import gives.
+#[test]
+fn a_compressed_import_too_long_for_memory_is_converted_to_a_file_played_from_disk() {
+    let dir = fresh_dir("import-large");
+    let flac = tone_flac(&dir, "long.flac");
+    let rate = 48_000;
+    let whole = crate::io::decode_import(&flac, rate).unwrap();
+    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), bit_depth: craft_audio::BitDepth::Float32, owner_only: false };
+    let _limit = crate::io::ImportLimit::set(whole.frames() * 2 / 4);
+    // Refused as before when there is nowhere to convert it to.
+    assert!(crate::io::decode_import(&flac, rate).is_err());
+    let d = crate::io::decode_import_into(&flac, rate, Some(&large)).unwrap();
+    assert_eq!(d.frames(), whole.frames());
+    assert_eq!(files_in(&large.dir), 1);
+
+    let mut e = Engine::default();
+    e.offer_import(d);
+    let r = e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    assert_eq!(r["imported"][0]["frames"], whole.frames());
+    let src = &e.session().sources[0];
+    assert!(std::path::Path::new(&src.path).starts_with(&large.dir), "the source plays the converted file: {}", src.path);
+    let audio = e.session().pool.get(src.id).unwrap();
+    assert!(soundcraft_mix::streamed(audio).is_some(), "played from disk");
+    assert!(audio.buffer.channels.iter().all(Vec::is_empty), "no samples held in memory");
+    let played = soundcraft_mix::whole(audio).unwrap();
+    let held = &whole.audio.buffer;
+    assert_eq!(played.buffer.channels.len(), held.channels.len());
+    for (a, b) in played.buffer.channels.iter().zip(&held.channels) {
+        assert_eq!(a.len(), b.len());
+        assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-6), "the converted file holds the in-memory import's samples");
+    }
+    drop(_limit);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Files that fit in memory import as before: nothing is written.
+#[test]
+fn a_short_compressed_import_stays_in_memory() {
+    let dir = fresh_dir("import-short");
+    let flac = tone_flac(&dir, "short.flac");
+    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), bit_depth: craft_audio::BitDepth::Int24, owner_only: false };
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    assert!(!large.dir.exists());
+    assert!(soundcraft_mix::streamed(&d.audio).is_none());
+    assert!(d.audio.frames() > 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without the app (CLI, MCP), `file.import_audio` converts a long file into a saved session's
+/// own Audio Files folder, and saving keeps that file instead of writing the audio again. A
+/// session never saved has no folder to convert into, so the file is refused with the reason.
+#[test]
+fn import_audio_converts_a_long_file_into_the_saved_sessions_folder() {
+    let dir = fresh_dir("import-large-cmd");
+    let flac = tone_flac(&dir, "long.flac");
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let mut e = Engine::default();
+    let err = e.execute("file.import_audio", &json!({"path": flac})).unwrap_err().to_string();
+    assert!(err.contains("too large") || err.contains("limit"), "{err}");
+    let session = dir.join("Song").join("Song.scraft");
+    crate::io::save_session(&mut e, &session.to_string_lossy()).unwrap();
+    let audio_dir = dir.join("Song").join("Audio Files");
+    e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    assert_eq!(files_in(&audio_dir), 1);
+    crate::io::save_session(&mut e, &session.to_string_lossy()).unwrap();
+    assert_eq!(files_in(&audio_dir), 1, "saving keeps the converted file");
+    assert!(e.session().sources[0].path.starts_with("Audio Files/"), "{}", e.session().sources[0].path);
+    drop(_limit);
+    let _ = std::fs::remove_dir_all(&dir);
+}

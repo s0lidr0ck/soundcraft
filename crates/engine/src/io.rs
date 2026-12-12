@@ -22,7 +22,9 @@ mod strip;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
-pub use import::{DecodedImport, add_source, decode_import, import_audio_bytes, load_sampler_bytes, relink_videos};
+#[cfg(test)]
+pub(crate) use import::ImportLimit;
+pub use import::{DecodedImport, LargeImport, add_source, decode_import, decode_import_into, import_audio_bytes, load_sampler_bytes, relink_videos};
 pub(crate) use import::{MAX_IMPORT_SAMPLES, at_rate, place_decoded};
 pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
@@ -235,10 +237,48 @@ pub(crate) fn make_dir(dir: impl AsRef<Path>) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// `path` with its links followed, inside the automation read root when there is one. The root is
 /// checked on the path as named (links followed, a missing tail resolved by its nearest folder)
 /// before anything is resolved, so a name that leads out of the root is refused the same way
 /// whether or not it exists there.
+/// A file [`open_read`] or [`create_new_file`] opened.
+pub(crate) type OpenFile = std::fs::File;
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Opens the file at `path` for reading, once the read roots allow it: for reading it a block at a time.
+pub(crate) fn open_read(path: &Path) -> Result<std::fs::File> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    std::fs::File::open(path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// [`make_dir`] for a folder of unsaved work: owner-only on Unix, as the autosaves are.
+pub(crate) fn make_private_dir(dir: &Path) -> Result<()> {
+    crate::file_access::check_write(dir).map_err(EngineError::Io)?;
+    crate::autosave::create_folder(dir).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Creates `path` as a new file to write, once the write roots allow it; `None` when something
+/// of that name exists already, which is never opened.
+pub(crate) fn create_new_file(path: &Path) -> Result<Option<std::fs::File>> {
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(f) => Ok(Some(f)),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Err(err) => Err(EngineError::Io(format!("{}: {err}", path.display()))),
+    }
+}
+
+/// Removes a file this engine wrote and no longer wants (a conversion that failed), if the write
+/// roots allow it.
+pub(crate) fn remove_written(path: &Path) {
+    if crate::file_access::check_write(path).is_ok() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 pub(crate) fn canonical_path(path: impl AsRef<Path>) -> Result<PathBuf> {
     let path = path.as_ref();
     let checked = if path.as_os_str().is_empty() { Path::new(".") } else { path };

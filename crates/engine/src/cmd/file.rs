@@ -274,9 +274,12 @@ fn import_audio(e: &mut Engine, p: &Value) -> Result<Value> {
         crate::file_access::check_read(std::path::Path::new(path)).map_err(crate::EngineError::Io)?;
         let r = match e.take_import(std::path::Path::new(path)) {
             Some(d) => crate::io::place_decoded(e, &name, d, Some(path.as_str()), target, at)?,
+            // A file too long to hold in memory is converted into the saved session's folder;
+            // a session never saved has none here, so such a file is refused as before.
             None => {
-                let bytes = crate::io::read_file(path)?;
-                crate::io::import_audio_bytes(e, &name, &bytes, Some(path.as_str()), target, at)?
+                let large = crate::io::LargeImport::for_session(e, None);
+                let d = crate::io::decode_import_into(path, e.session().sample_rate.hz(), large.as_ref())?;
+                crate::io::place_decoded(e, &name, d, Some(path.as_str()), target, at)?
             }
         };
         out.push(r);
