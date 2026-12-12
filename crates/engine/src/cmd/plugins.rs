@@ -186,13 +186,10 @@ fn set_view(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(ID, format!("`{setting}` takes {}", values.join(", "))));
     }
     marks_now(e);
-    // One value per setting: the others are cleared in the same save.
-    let others: Vec<String> = values.iter().filter(|v| **v != value).map(|v| format!("{setting}={v}")).collect();
-    let mut warning = e.plugin_marks.set_each(Mark::View, &others, false).err();
-    if let Err(why) = e.plugin_marks.set_each(Mark::View, &[format!("{setting}={value}")], true) {
-        warning = Some(why);
-    }
-    let saved = note_unsaved(e, &warning.filter(|w| !w.is_empty()).map_or(Ok(()), Err));
+    // One value per setting: the chosen one on and the others off, in one save.
+    let changes: Vec<(String, bool)> = values.iter().map(|v| (format!("{setting}={v}"), *v == value)).collect();
+    let saved = e.plugin_marks.set_changes(Mark::View, &changes);
+    let saved = note_unsaved(e, &saved.or_else(|w| if w.is_empty() { Ok(()) } else { Err(w) }));
     Ok(json!({"setting": setting, "value": e.plugin_marks.current().view(setting), "saved": saved}))
 }
 
@@ -238,6 +235,7 @@ fn folder(e: &mut Engine, p: &Value, add: bool) -> Result<Value> {
 
 fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
     const ID: &str = "plugins.scan";
+    e.plugin_marks.touch();
     let marks = marks_now(e);
     let (clap_on, vst3_on) = (marks.format_on(Format::Clap), marks.format_on(Format::Vst3));
     if let Some(file) = str_param(p, "file") {
@@ -254,6 +252,9 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
             .into_iter()
             .find(|x| x.id == plugin)
             .ok_or_else(|| bad(ID, format!("unknown plugin `{plugin}` (plugins.list)")))?;
+        if !marks.format_on(entry.format) {
+            return Err(bad(ID, format!("`{plugin}` is a {} plugin, and that format is switched off (plugins.set_format)", entry.format.id())));
+        }
         let path = entry.path.ok_or_else(|| bad(ID, format!("`{plugin}` has no file to scan (built-in plugins and Audio Units)")))?;
         return Ok(rescan_one(entry.format, std::path::Path::new(&path)));
     }
@@ -1015,6 +1016,78 @@ mod tests {
         later.set_settings_dir(&dir);
         assert_eq!(list(&mut later, json!({"recent": true})), vec!["compressor".to_string(), "chorus".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_recent_insert_that_could_not_be_saved_stays_listed_after_a_later_save() {
+        use soundcraft_model::{ChannelFormat, Session, TrackKind};
+        let dir = settings_dir("recent-unsaved");
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Tone"));
+        s.edit.selected_tracks = vec![t];
+        let mut e = Engine::new(s);
+        e.set_settings_dir(&dir);
+        let held = held_lock(&dir);
+        e.execute("mix.insert", &json!({"plugin": "compressor"})).unwrap();
+        drop(held);
+        e.execute("mix.insert", &json!({"plugin": "chorus"})).unwrap();
+        assert_eq!(list(&mut e, json!({"recent": true})), vec!["chorus".to_string(), "compressor".to_string()], "the unsaved one isn't dropped");
+        let mut later = Engine::default();
+        later.set_settings_dir(&dir);
+        assert_eq!(list(&mut later, json!({"recent": true})), vec!["chorus".to_string(), "compressor".to_string()], "and both are now saved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_view_change_is_one_save_never_a_file_without_the_setting() {
+        let dir = settings_dir("view-one-save");
+        let file = dir.join(crate::plugin_catalog::PREFS_FILE);
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        e.execute("plugins.set_view", &json!({"setting": "slot_group", "value": "maker"})).unwrap();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = {
+            let (file, done) = (file.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut without = 0;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let Ok(text) = std::fs::read_to_string(&file) else { continue };
+                    let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+                    let set =
+                        v["views"].as_array().map_or(0, |a| a.iter().filter(|x| x.as_str().is_some_and(|s| s.starts_with("slot_group="))).count());
+                    if set != 1 {
+                        without += 1;
+                    }
+                }
+                without
+            })
+        };
+        for value in ["az", "maker"].iter().cycle().take(60) {
+            e.execute("plugins.set_view", &json!({"setting": "slot_group", "value": value})).unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(watcher.join().unwrap(), 0, "a reader never sees the setting cleared or doubled between saves");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changes_count_what_alters_the_catalog_and_not_reads() {
+        let mut e = Engine::default();
+        let plugin = list(&mut e, json!({}))[0].clone();
+        let before = e.plugin_changes();
+        list(&mut e, json!({}));
+        e.execute("plugins.settings", &json!({})).unwrap();
+        assert_eq!(e.plugin_changes(), before, "reading changes nothing");
+        e.execute("plugins.set_hidden", &json!({"plugin": plugin, "value": true})).unwrap();
+        let hidden = e.plugin_changes();
+        assert!(hidden > before, "a mark is a change");
+        // With both hosted formats off, the scan loads nothing from this machine.
+        for format in ["clap", "vst3"] {
+            e.execute("plugins.set_format", &json!({"format": format, "on": false})).unwrap();
+        }
+        let off = e.plugin_changes();
+        e.execute("plugins.scan", &json!({"mode": "new"})).unwrap();
+        assert!(e.plugin_changes() > off, "so is a scan");
     }
 
     #[test]

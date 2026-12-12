@@ -95,3 +95,54 @@ fn a_search_announces_how_many_match() {
         h.state().plugin_manager.note
     );
 }
+
+#[test]
+fn a_plugin_command_from_elsewhere_shows_without_reopening() {
+    let mut h = opened(soundcraft_engine::Engine::default());
+    let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    let before = h.state().plugin_manager.lists_read();
+    // As an agent would, through the control channel: not through the window.
+    h.state_mut().engine.execute("plugins.set_hidden", &json!({"plugin": name.id, "value": true})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().plugin_manager.lists_read() > before, "the window read the list again");
+    h.run_steps(10);
+    let again = h.state().plugin_manager.lists_read();
+    h.run_steps(10);
+    assert_eq!(h.state().plugin_manager.lists_read(), again, "and then stays idle");
+}
+
+#[test]
+fn switching_the_filter_announces_the_new_count() {
+    let mut h = opened(soundcraft_engine::Engine::default());
+    let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().name;
+    h.event(egui::Event::Text(name.into()));
+    h.run_steps(3);
+    assert!(!h.state().plugin_manager.note.contains("No plugins"), "{}", h.state().plugin_manager.note);
+    h.state_mut().plugin_manager.show = plugin_manager::Show::Hidden;
+    h.run_steps(3);
+    assert!(h.state().plugin_manager.note.contains("No plugins match"), "{}", h.state().plugin_manager.note);
+}
+
+#[test]
+fn a_narrow_window_still_reaches_the_last_columns() {
+    let mut h = opened(soundcraft_engine::Engine::default());
+    // 320 points wide, as narrow as a side column the docking limits allow.
+    h.state_mut().run("ui.dock", json!({"operation": "moveFloating", "panel": "plugins", "rect": [10.0, 60.0, 320.0, 700.0]})).unwrap();
+    h.run_steps(4);
+    let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().name;
+    h.state_mut().plugin_manager.search = name.to_string();
+    h.run_steps(3);
+    let hide = format!("Hide {name}");
+    for _ in 0..80 {
+        if h.query_by_label_contains(&hide).is_some_and(|n| n.is_focused()) {
+            break;
+        }
+        h.key_press(egui::Key::Tab);
+        h.run_steps(2);
+    }
+    h.run_steps(3);
+    let node = h.get_by_label_contains(&hide);
+    assert!(node.is_focused(), "Tab reaches the row's Hide box");
+    let r = node.rect();
+    assert!(r.min.x >= 10.0 && r.max.x <= 330.0, "and it is scrolled into view inside the panel, not clipped: {r:?}");
+}

@@ -153,7 +153,17 @@ pub fn rescan_file(path: &Path) -> Result<usize, Vst3Error> {
     ensure_scanned(&mut r);
     let stamp = modified(path);
     let result = load_bundle(path);
-    match &result {
+    record_rescan(&mut r, path, stamp, &result);
+    result.map(|ds| ds.len())
+}
+
+/// Keeps what reading one file again found. Its plugins may start again: an earlier failure to start is forgotten.
+fn record_rescan(r: &mut Registry, path: &Path, stamp: Option<SystemTime>, result: &Result<Vec<Vst3Descriptor>, Vst3Error>) {
+    let before: Vec<String> = r.files.get(path).map(|(_, ds)| ds.iter().map(|d| d.id.clone()).collect()).unwrap_or_default();
+    for id in before.iter().chain(result.iter().flatten().map(|d| &d.id)) {
+        r.failed.remove(id);
+    }
+    match result {
         Ok(ds) => {
             r.failures.remove(path);
             r.files.insert(path.to_path_buf(), (stamp, ds.clone()));
@@ -164,7 +174,6 @@ pub fn rescan_file(path: &Path) -> Result<usize, Vst3Error> {
         }
     }
     r.scanned = Some(merged(&r.files));
-    result.map(|ds| ds.len())
 }
 
 /// Sets the folders searched on top of the standard ones. When they change after a scan, the new ones are scanned
@@ -391,5 +400,27 @@ mod tests {
         assert_eq!(unit_from_label("cents"), Unit::Cents);
         assert_eq!(unit_from_label("st"), Unit::Semitones);
         assert_eq!(unit_from_label("furlongs"), Unit::None);
+    }
+
+    #[test]
+    fn reading_a_file_again_lets_its_plugins_start_again() {
+        let path = PathBuf::from("Fixed.vst3");
+        let d = Vst3Descriptor {
+            id: "vst3:fixed".into(),
+            class_id: "X".into(),
+            sdk_version: String::new(),
+            sub_categories: Vec::new(),
+            name: "Fixed".into(),
+            vendor: String::new(),
+            version: String::new(),
+            category: soundcraft_dsp::Category::Other,
+            is_instrument: false,
+            path: path.clone(),
+        };
+        let mut r = Registry::default();
+        r.files.insert(path.clone(), (None, vec![d.clone()]));
+        r.failed.insert(d.id.clone());
+        record_rescan(&mut r, &path, None, &Ok(vec![d.clone()]));
+        assert!(!r.failed.contains(&d.id), "a working copy read again is tried again, not refused as failed before");
     }
 }
