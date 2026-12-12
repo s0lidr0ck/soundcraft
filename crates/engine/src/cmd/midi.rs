@@ -169,7 +169,14 @@ fn notes_velocity(e: &mut Engine, p: &Value) -> Result<Value> {
     let idx = indices(p);
     let set = p.get("set").and_then(Value::as_i64);
     let add = p.get("add").and_then(Value::as_i64);
-    let values: Option<Vec<i64>> = p.get("values").and_then(Value::as_array).map(|a| a.iter().map(|v| v.as_i64().unwrap_or(1)).collect());
+    let values: Option<Vec<i64>> = match p.get("values") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_array()
+                .and_then(|a| a.iter().map(Value::as_i64).collect::<Option<Vec<i64>>>())
+                .ok_or_else(|| bad("midi.notes_velocity", "`values` must be a list of numbers"))?,
+        ),
+    };
     if set.is_none() && add.is_none() && values.is_none() {
         return Err(bad("midi.notes_velocity", "`set`, `add` or `values` required"));
     }
@@ -263,6 +270,11 @@ mod tests {
         let v = vels(&mut e);
         assert!(v[3] < v[0] && v[0] < v[2], "each named note took its own value: {v:?}");
         assert!(e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [0, 1], "values": [40]})).is_err());
+        let before = vels(&mut e);
+        for bad in [json!([90, null]), json!([90, "loud"]), json!(90)] {
+            assert!(e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [0, 1], "values": bad})).is_err(), "{bad} is refused");
+        }
+        assert_eq!(vels(&mut e), before, "a refused call changes nothing");
     }
 
     #[test]

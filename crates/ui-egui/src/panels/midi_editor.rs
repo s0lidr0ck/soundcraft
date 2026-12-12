@@ -23,14 +23,27 @@ pub struct MidiEditorState {
     pub vel_drag: Option<VelocityDrag>,
 }
 
-/// A velocity-lane drag: the notes it changes and their velocities when it began. Every frame
-/// sets each note to its starting velocity plus the drag's total change, so a note held at 1 or
-/// 127 on the way gets its own velocity back when the pointer returns.
-#[derive(Debug, Clone)]
+/// A velocity-lane drag: the selected notes it changes and their velocities when it began. The
+/// change is how far the pointer moved from the press, and every frame sets each note to its
+/// starting velocity plus that change, so a note held at 1 or 127 on the way gets its own velocity
+/// back, and returning to the press point leaves every note as it was.
+#[derive(Debug, Clone, Default)]
 pub struct VelocityDrag {
-    /// Note indices; the grabbed note first.
+    /// Note indices; the grabbed note first. Empty once the drag has ended: it stays inert until
+    /// the button is released.
     pub targets: Vec<usize>,
     pub start: Vec<u8>,
+    /// The pointer's height at the press.
+    pub press_y: f32,
+    /// How many notes the clip had when the drag began. Notes added or deleted since (Delete,
+    /// undo) shift indices, so the drag ends rather than edit whatever note moved into place.
+    pub notes: usize,
+}
+
+impl VelocityDrag {
+    fn end(&mut self) {
+        *self = VelocityDrag::default();
+    }
 }
 
 impl MidiEditorState {
@@ -318,18 +331,19 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
     if tb.small_button(crate::localization::text("Legato")).clicked() {
         op = Some(("event.change_duration", json!({"legato": 0})));
     }
-    if tb.small_button(crate::localization::text("Vel −10")).clicked() {
+    // The velocity steps change the selected notes only, so they wait for a selection.
+    let has_selection = !app.midi.selected.is_empty();
+    if tb.add_enabled(has_selection, egui::Button::new(crate::localization::text("Vel −10")).small()).clicked() {
         op = Some(("event.change_velocity", json!({"add": -10})));
     }
-    if tb.small_button(crate::localization::text("Vel +10")).clicked() {
+    if tb.add_enabled(has_selection, egui::Button::new(crate::localization::text("Vel +10")).small()).clicked() {
         op = Some(("event.change_velocity", json!({"add": 10})));
     }
     if tb.small_button(crate::localization::text("Quantize")).on_hover_text(crate::localization::text("Quantize to the grid")).clicked() {
         op = Some(("event.quantize", json!({"grid": grid_ticks, "strength": 100})));
     }
     if let Some((id, mut p)) = op {
-        // With notes selected, the velocity buttons change only those notes; otherwise the whole clip.
-        if id == "event.change_velocity" && !app.midi.selected.is_empty() {
+        if id == "event.change_velocity" {
             if let Ok(reply) = app.run("midi.notes_velocity", json!({"clip": cid.0, "indices": app.midi.selected, "add": p["add"]})) {
                 app.midi.follow_moves(&reply);
             }
@@ -636,31 +650,61 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
         return;
     }
     let Some(p) = vresp.interact_pointer_pos() else { return };
-    // Pick the stem once, where the press began, and keep it and the starting velocities for the
-    // whole drag.
     if app.midi.vel_drag.is_none() {
         let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
-        app.midi.vel_drag = velocity_stem_at(&sequence.notes, &app.midi.selected, |t| g.x_of(t), origin.x).map(|grab| {
-            let targets = velocity_targets(grab, &app.midi.selected);
-            let start = targets.iter().map(|&i| sequence.notes.get(i).map_or(1, |n| n.velocity)).collect();
-            VelocityDrag { targets, start }
-        });
+        let add = ui.input(|i| i.modifiers.shift);
+        let drag = begin_velocity_drag(&mut app.midi.selected, &sequence.notes, |t| g.x_of(t), origin, add);
+        app.midi.vel_drag = Some(drag);
     }
-    let v = (((vel.max.y - 2.0 - p.y) / (vel.height() - 4.0)) * 127.0).round().clamp(1.0, 127.0) as i64;
-    let Some(drag) = &app.midi.vel_drag else { return };
-    let Some(&from) = drag.start.first() else { return };
-    let values = drag_values(&drag.start, v - i64::from(from));
-    let current: Option<Vec<i64>> = drag.targets.iter().map(|&i| sequence.notes.get(i).map(|n| i64::from(n.velocity))).collect();
+    let Some(drag) = &mut app.midi.vel_drag else { return };
+    let Some(values) = velocity_drag_step(drag, &sequence.notes, vel, p.y) else { return };
     let params = json!({"clip": cid.0, "indices": drag.targets, "values": values});
-    match current {
-        None => app.midi.vel_drag = None,
-        Some(current) if current != values => {
-            if let Ok(reply) = app.engine.execute_merged("midi.notes_velocity", &params, &format!("vel:{}", cid.0)) {
-                app.midi.follow_moves(&reply);
-            }
-        }
-        Some(_) => {}
+    if let Ok(reply) = app.engine.execute_merged("midi.notes_velocity", &params, &format!("vel:{}", cid.0)) {
+        app.midi.follow_moves(&reply);
     }
+}
+
+/// Starts a velocity drag pressed at `press`. The stem there is selected first when it wasn't (a
+/// plain press makes it the only selected note, with `add` it joins the selection, as a click on a
+/// note does), and the drag then changes the whole selection. A press away from every stem starts
+/// an ended drag.
+fn begin_velocity_drag(
+    selected: &mut Vec<usize>,
+    notes: &[soundcraft_midi::Note],
+    x_of: impl Fn(i64) -> f32,
+    press: egui::Pos2,
+    add: bool,
+) -> VelocityDrag {
+    let Some(grab) = velocity_stem_at(notes, selected, x_of, press.x) else { return VelocityDrag::default() };
+    if !selected.contains(&grab) {
+        if !add {
+            selected.clear();
+        }
+        selected.push(grab);
+        selected.sort_unstable();
+    }
+    let mut targets = velocity_targets(grab, selected);
+    targets.retain(|&i| i < notes.len());
+    let start = targets.iter().filter_map(|&i| notes.get(i).map(|n| n.velocity)).collect();
+    VelocityDrag { targets, start, press_y: press.y, notes: notes.len() }
+}
+
+/// One frame of a velocity drag with the pointer at height `y` over the lane `vel`: the
+/// velocities to set, when they differ from the notes' own. Ends the drag for good when the clip
+/// gained or lost notes since the press.
+fn velocity_drag_step(drag: &mut VelocityDrag, notes: &[soundcraft_midi::Note], vel: Rect, y: f32) -> Option<Vec<i64>> {
+    if drag.targets.is_empty() {
+        return None;
+    }
+    let current: Option<Vec<i64>> = drag.targets.iter().map(|&i| notes.get(i).map(|n| i64::from(n.velocity))).collect();
+    let Some(current) = current.filter(|_| notes.len() == drag.notes) else {
+        drag.end();
+        return None;
+    };
+    let per_point = 127.0 / (vel.height() - 4.0).max(1.0);
+    let delta = ((drag.press_y - y) * per_point).round() as i64;
+    let values = drag_values(&drag.start, delta);
+    (values != current).then_some(values)
 }
 
 impl MidiEditorState {
@@ -794,13 +838,72 @@ mod tests {
         assert_eq!(velocity_targets(4, &[0, 3]), [4], "an unselected stem changes only itself");
     }
 
+    /// Notes at ticks 0, 100, 200, … with the given velocities, one point per tick.
+    fn vel_notes(vels: &[u8]) -> Vec<soundcraft_midi::Note> {
+        vels.iter()
+            .enumerate()
+            .map(|(i, &velocity)| soundcraft_midi::Note { pitch: 60, velocity, release_velocity: 64, channel: 0, start: 100 * i as i64, length: 10 })
+            .collect()
+    }
+
+    /// Runs one drag frame at height `y` and applies what it sends, as the engine would.
+    fn drag_to(drag: &mut VelocityDrag, notes: &mut [soundcraft_midi::Note], vel: Rect, y: f32) {
+        if let Some(values) = velocity_drag_step(drag, notes, vel, y) {
+            for (&i, v) in drag.targets.iter().zip(values) {
+                notes[i].velocity = v as u8;
+            }
+        }
+    }
+
     #[test]
-    fn a_group_velocity_drag_returns_to_where_it_began() {
-        let start = [80u8, 120];
-        let up = drag_values(&start, 20);
-        assert!(up[0] > 80 && up[1] <= 127, "the drag raises both and holds the louder at the top: {up:?}");
-        assert_eq!(drag_values(&start, 0), [80, 120], "back at the start, each note has its own velocity again");
-        assert!(drag_values(&start, -200).iter().all(|&v| v >= 1));
+    fn pressing_an_unselected_stem_selects_it_first() {
+        let notes = vel_notes(&[100, 100, 100]);
+        let x_of = |t: i64| t as f32;
+        let mut selected = vec![0];
+        let drag = begin_velocity_drag(&mut selected, &notes, x_of, pos2(200.0, 0.0), false);
+        assert_eq!(selected, [2], "a plain press selects only the pressed note");
+        assert_eq!(drag.targets, [2], "and the drag changes only the selection");
+        let mut selected = vec![0];
+        let drag = begin_velocity_drag(&mut selected, &notes, x_of, pos2(200.0, 0.0), true);
+        assert_eq!(selected, [0, 2], "Shift adds it to the selection");
+        assert!(drag.targets[0] == 2 && drag.targets.contains(&0));
+        let mut selected = vec![0];
+        let drag = begin_velocity_drag(&mut selected, &notes, x_of, pos2(150.0, 0.0), false);
+        assert!(drag.targets.is_empty() && selected == [0], "a press between stems changes nothing");
+    }
+
+    #[test]
+    fn a_velocity_drag_back_to_its_press_point_changes_nothing() {
+        // A lane where one point is one velocity step.
+        let vel = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 131.0));
+        let mut notes = vel_notes(&[80, 120]);
+        let mut selected = vec![0, 1];
+        // Pressed partway down the first stem, well below its top (velocity 80 sits at y = 49).
+        let press = pos2(0.0, 90.0);
+        let mut drag = begin_velocity_drag(&mut selected, &notes, |t| t as f32, press, false);
+        drag_to(&mut drag, &mut notes, vel, press.y);
+        assert_eq!((notes[0].velocity, notes[1].velocity), (80, 120), "the press alone changes nothing");
+        drag_to(&mut drag, &mut notes, vel, press.y - 20.0);
+        assert!(notes[0].velocity > 80 && notes[1].velocity == 127, "dragging up raises both, the louder held at the top");
+        drag_to(&mut drag, &mut notes, vel, press.y);
+        assert_eq!((notes[0].velocity, notes[1].velocity), (80, 120), "back at the press point, each note has its own velocity again");
+    }
+
+    #[test]
+    fn deleting_notes_ends_the_velocity_drag() {
+        let vel = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 131.0));
+        let mut notes = vel_notes(&[100, 50]);
+        let mut selected = vec![0];
+        let mut drag = begin_velocity_drag(&mut selected, &notes, |t| t as f32, pos2(0.0, 60.0), false);
+        drag_to(&mut drag, &mut notes, vel, 50.0);
+        assert!(notes[0].velocity > 100, "the drag edits the selected note");
+        // Delete it mid-drag: the other note moves into its index.
+        notes.remove(0);
+        for y in [40.0, 20.0, 60.0] {
+            drag_to(&mut drag, &mut notes, vel, y);
+        }
+        assert_eq!(notes[0].velocity, 50, "the note that moved into place keeps its velocity");
+        assert!(drag.targets.is_empty(), "the drag has ended");
     }
 
     #[test]
@@ -814,7 +917,7 @@ mod tests {
             e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "velocity": v})).unwrap();
         }
         let mut st = MidiEditorState { selected: vec![0], ..Default::default() };
-        st.vel_drag = Some(VelocityDrag { targets: vec![0], start: vec![80] });
+        st.vel_drag = Some(VelocityDrag { targets: vec![0], start: vec![80], press_y: 0.0, notes: 2 });
         let reply = e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [0], "values": [110]})).unwrap();
         st.follow_moves(&reply);
         let notes = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
