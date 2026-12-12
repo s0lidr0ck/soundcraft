@@ -74,8 +74,8 @@ fn enter_on_the_keyboard_lead_undoes_back_to_that_step() {
     assert_eq!(steps(&h), 2, "Up then Enter undoes the latest step only");
 }
 
-/// The arrow keys move only the keyboard lead: until Enter undoes anything, the selection stays on the latest step,
-/// so it always shows where the session is.
+/// The arrow keys move only the keyboard lead: until Enter or Space undoes anything, the selection stays on the latest
+/// step, so it always shows where the session is.
 #[test]
 fn the_arrow_keys_move_the_lead_without_moving_the_selection() {
     let mut h = harness();
@@ -93,6 +93,10 @@ fn the_arrow_keys_move_the_lead_without_moving_the_selection() {
     assert!(lead.accesskit_node().is_focused(), "the lead moved up");
     assert!(lead.accesskit_node().is_selected() != Some(true), "the step the lead is on does not read as selected");
     assert!(h.get_by_label(&latest).accesskit_node().is_selected() == Some(true), "the latest step stays selected");
+    press(&mut h, Key::Space);
+    assert_eq!(steps(&h), 2, "Space, like Enter, undoes back to the step the lead is on");
+    assert!(!h.state().engine.transport.playing, "the list takes Space, so it does not also start playback");
+    assert!(h.get_by_label(&earlier).accesskit_node().is_selected() == Some(true), "that step is now the latest, and selected");
 }
 
 /// In a history longer than the window, moving the keyboard lead to a step out of view scrolls the window to it, so

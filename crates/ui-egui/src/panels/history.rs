@@ -1,6 +1,6 @@
 use super::{SoundApp, Tokens, Ui, json};
 use craft_behavior::{DisplayOrder, ItemSource, Selection};
-use craft_ui::contract::{ActivateOn, Bind, CollectionEvent, Props as _, SelectMode, ShowCollection as _, Sizing};
+use craft_ui::contract::{ActivateOn, Bind, CollectionEvent, Props as _, SelectMode, ShowCollection as _, Sizing, SpaceAction};
 use craft_ui::list::{List, ListRow};
 use std::borrow::Cow;
 
@@ -46,6 +46,8 @@ pub(crate) fn undo_history(app: &mut SoundApp, ui: &mut Ui) {
             .activate(ActivateOn::Click)
             // The arrows move only the keyboard lead, so the selection never shows a step nothing has undone back to.
             .arrows_select(false)
+            // Space undoes back to the lead like Enter, instead of only selecting it.
+            .space(SpaceAction::ActivateLead)
             .selection(Bind::bound(&mut selection))
             .show_items(ui, &source, &mut |key, _| ListRow::new(steps[*key].clone()));
         picked = out.events.into_iter().find_map(|event| match event {
