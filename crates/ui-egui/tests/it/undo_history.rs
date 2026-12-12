@@ -74,6 +74,27 @@ fn enter_on_the_keyboard_lead_undoes_back_to_that_step() {
     assert_eq!(steps(&h), 2, "Up then Enter undoes the latest step only");
 }
 
+/// The arrow keys move only the keyboard lead: until Enter undoes anything, the selection stays on the latest step,
+/// so it always shows where the session is.
+#[test]
+fn the_arrow_keys_move_the_lead_without_moving_the_selection() {
+    let mut h = harness();
+    let (earlier, latest) = (row(&h, 2), row(&h, 3));
+    h.get_by_label(&latest).focus();
+    h.run_steps(2);
+    // Read the frame that takes the key, not only the ones after it.
+    h.event(Event::Key { key: Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.step();
+    assert!(h.get_by_label(&earlier).accesskit_node().is_selected() != Some(true), "the key's own frame paints no selection on the lead");
+    h.event(Event::Key { key: Key::ArrowUp, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    assert_eq!(steps(&h), 3, "moving the lead undoes nothing");
+    let lead = h.get_by_label(&earlier);
+    assert!(lead.accesskit_node().is_focused(), "the lead moved up");
+    assert!(lead.accesskit_node().is_selected() != Some(true), "the step the lead is on does not read as selected");
+    assert!(h.get_by_label(&latest).accesskit_node().is_selected() == Some(true), "the latest step stays selected");
+}
+
 /// In a history longer than the window, moving the keyboard lead to a step out of view scrolls the window to it, so
 /// Enter never undoes back to a step the user cannot see.
 #[test]

@@ -44,6 +44,8 @@ pub(crate) fn undo_history(app: &mut SoundApp, ui: &mut Ui) {
             .sizing(Sizing::FillWidth)
             .select(SelectMode::Single)
             .activate(ActivateOn::Click)
+            // The arrows move only the keyboard lead, so the selection never shows a step nothing has undone back to.
+            .arrows_select(false)
             .selection(Bind::bound(&mut selection))
             .show_items(ui, &source, &mut |key, _| ListRow::new(steps[*key].clone()));
         picked = out.events.into_iter().find_map(|event| match event {
