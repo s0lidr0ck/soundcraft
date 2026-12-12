@@ -664,12 +664,18 @@ fn wants_dialog(id: &str) -> bool {
 }
 
 /// Handle UI-layer commands. Returns None when `id` is not a UI command.
-/// `ui.plugin_slot {track?, slot}` (track defaults to the selected one) opens the slot panel to fill that empty insert slot; `{value: false}` closes it.
+/// `ui.plugin_slot {track?, slot}` (track defaults to the selected one) brings the docked slot panel forward to fill that empty insert slot;
+/// `{}` brings it forward aimed at no slot (an insert goes on the selected track's first free slot); `{value: false}` closes it.
 fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     if p.get("value").and_then(Value::as_bool) == Some(false) {
         app.plugin_slot.slot = None;
         app.ui.show_plugin_slot = false;
         return Ok(json!({"value": false}));
+    }
+    if p.get("slot").is_none_or(Value::is_null) && p.get("track").is_none() {
+        // No slot: the docked panel comes forward aimed at none, inserting on the selected track's first free slot.
+        crate::plugin_slot::SlotPanel::open(app, None);
+        return Ok(json!({"value": true, "slot": null}));
     }
     let track = match p.get("track").and_then(Value::as_u64) {
         Some(t) => soundcraft_model::TrackId(t),
@@ -772,11 +778,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             shown
         }
         "window.plugin_browser" => {
-            // A tab behind another (docked beside Clips) comes to the front rather than closing.
-            let behind = app.ui.show_plugin_browser
-                && p.get("value").and_then(Value::as_bool) != Some(false)
-                && !crate::docking::in_front(app, crate::docking::Panel::PluginBrowser);
-            let shown = if behind { json!({"value": true}) } else { toggle(&mut app.ui.show_plugin_browser) };
+            let shown = toggle(&mut app.ui.show_plugin_browser);
             if app.ui.show_plugin_browser {
                 // Opened from the menu, not a slot: a pick goes to the selected track, not a slot it was opened for.
                 app.plugin_browser.target = None;

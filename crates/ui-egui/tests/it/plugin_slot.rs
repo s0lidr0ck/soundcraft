@@ -62,7 +62,8 @@ fn full_browser_carries_the_slot_and_the_search() {
     h.get_by_role_and_label(Role::Button, "Full browser").click();
     h.run_steps(4);
     let s = h.state();
-    assert!(s.ui.show_plugin_browser && !s.ui.show_plugin_slot, "the browser takes over from the panel");
+    assert!(s.ui.show_plugin_browser, "the floating browser takes over the pick");
+    assert!(s.ui.show_plugin_slot, "the docked panel stays in its tab");
     assert_eq!(s.plugin_browser.search, "comp");
     assert_eq!(s.plugin_browser.target, Some(Target::Insert(voice(&h), 3)), "what is picked there still goes in slot D");
 }
@@ -159,21 +160,47 @@ fn full_browser_does_not_aim_at_a_slot_filled_meanwhile() {
 }
 
 #[test]
-fn full_browser_brings_the_docked_browser_from_behind_clips() {
+fn an_empty_slot_brings_the_docked_panel_from_behind_clips_aimed_at_it() {
     use craft_behavior::dock::PanelState;
     use soundcraft_ui_egui::docking::Panel;
+    let state = |h: &egui_kittest::Harness<'_, soundcraft_ui_egui::SoundApp>, p: Panel| h.state().ui.docking.layout().panel_state(&p);
     let mut h = harness(app(true));
-    h.state_mut().run("window.plugin_browser", json!({})).unwrap();
-    h.run_steps(3);
-    h.state_mut().run("ui.dock", json!({"operation": "activate", "panel": "clips"})).unwrap();
-    h.run_steps(3);
-    assert_eq!(h.state().ui.docking.layout().panel_state(&Panel::PluginBrowser), PanelState::Open);
     h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
     h.run_steps(4);
-    h.get_by_role_and_label(Role::Button, "Full browser").click();
+    let layout = h.state().ui.docking.layout();
+    assert!(!layout.floating.iter().any(|w| w.contains(&Panel::PluginSlot)), "docked, not floating");
+    assert_eq!(state(&h, Panel::PluginSlot), PanelState::Front);
+    assert_eq!(state(&h, Panel::Clips), PanelState::Open, "Clips is the tab behind it, in the same group");
+    h.state_mut().run("ui.dock", json!({"operation": "activate", "panel": "clips"})).unwrap();
+    h.run_steps(3);
+    assert_eq!(state(&h, Panel::PluginSlot), PanelState::Open);
+    // Another empty slot brings the tab forward, aimed at that slot, with the keyboard in its search.
+    h.state_mut().run("ui.plugin_slot", json!({"slot": 2})).unwrap();
     h.run_steps(4);
-    assert_eq!(h.state().ui.docking.layout().panel_state(&Panel::PluginBrowser), PanelState::Front);
-    assert!(matches!(h.state().plugin_browser.target, Some(soundcraft_ui_egui::plugin_browser::Target::Insert(_, 0))));
+    assert_eq!(state(&h, Panel::PluginSlot), PanelState::Front);
+    assert_eq!(h.state().plugin_slot.slot, Some((voice(&h), 2)));
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(soundcraft_ui_egui::plugin_slot::search_id()));
+}
+
+#[test]
+fn with_no_slot_aimed_at_the_docked_panel_says_so_and_inserts_on_the_first_free_slot() {
+    let mut h = harness(app(true));
+    let (first, _) = unique_effect();
+    h.state_mut().run("mix.insert", json!({"plugin": first, "slot": 0})).unwrap();
+    h.state_mut().run("ui.plugin_slot", json!({})).unwrap();
+    h.run_steps(4);
+    assert_eq!(h.state().plugin_slot.slot, None);
+    assert!(h.query_by_label_contains("No slot picked").is_some(), "the panel says where an insert goes");
+    let (_, name) = unique_effect();
+    h.event(Event::Text(name.clone()));
+    h.run_steps(3);
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    let t = h.state().engine.session().track(voice(&h)).unwrap().mixer.inserts.clone();
+    assert!(t.get(1).is_some_and(Option::is_some), "the first free slot (B) took it");
+    assert!(h.state().ui.show_plugin_slot, "the docked panel stays");
 }
 
 /// A user preset folder holding `name` for each of `plugins`, and an app that reads it.
