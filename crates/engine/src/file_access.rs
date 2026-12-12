@@ -71,8 +71,17 @@ fn kind(access: &Access) -> &'static str {
 }
 
 impl Root {
-    /// The folder at `path`, which must exist.
+    /// The folder at `path`, which must exist. On Windows a folder on another computer or a device
+    /// path is refused from its text, as every path checked against the roots is ([`resolve`]): a
+    /// root no path inside could be read by would only look granted.
     fn open(path: &Path, access: Access) -> Result<Self, RootError> {
+        let refused = |e: String| RootError { access, path: path.to_owned(), source: std::io::Error::new(std::io::ErrorKind::InvalidInput, e) };
+        if cfg!(windows) {
+            refuse_remote(path, path).map_err(refused)?;
+            if let Ok(absolute) = std::path::absolute(path) {
+                refuse_remote(&absolute, path).map_err(refused)?;
+            }
+        }
         let resolved = std::fs::canonicalize(path)
             .and_then(|p| if p.is_dir() { Ok(p) } else { Err(std::io::ErrorKind::NotADirectory.into()) })
             .map_err(|source| RootError { access, path: path.to_owned(), source })?;
@@ -631,6 +640,19 @@ mod tests {
             assert!(e.contains("device paths"), "{e}");
         }
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A root on another computer is refused when the roots are set, rather than accepted and
+    /// then refusing every path inside it. A share mapped to a drive letter is the way to grant one.
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_network_and_device_roots() {
+        for root in [r"\\127.0.0.1\c$", r"\\?\UNC\127.0.0.1\c$", r"\\.\C:\"] {
+            for (read, write) in [(&[Path::new(root)][..], &[][..]), (&[][..], &[Path::new(root)][..])] {
+                let e = AutomationRoots::new(read, write).unwrap_err().to_string();
+                assert!(e.contains("another computer") || e.contains("device paths"), "{root}: {e}");
+            }
+        }
     }
 
     #[test]
