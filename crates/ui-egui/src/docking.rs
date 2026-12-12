@@ -83,7 +83,7 @@ fn dock(side: DockEdge, panel: Panel, width: f32) -> Node<Panel> {
 const MEMORY_RECT: Rect = Rect::from_min_max(pos2(160.0, 120.0), pos2(640.0, 400.0));
 const HISTORY_RECT: Rect = Rect::from_min_max(pos2(680.0, 120.0), pos2(940.0, 420.0));
 const PLUGINS_RECT: Rect = Rect::from_min_max(pos2(220.0, 100.0), pos2(1140.0, 700.0));
-const BROWSER_RECT: Rect = Rect::from_min_max(pos2(240.0, 110.0), pos2(860.0, 700.0));
+const BROWSER_RECT: Rect = Rect::from_min_max(pos2(240.0, 110.0), pos2(1240.0, 760.0));
 
 /// The floating windows both windows start with. Fixed ids: the default is rebuilt every frame
 /// and must stay the same windows.
@@ -825,7 +825,7 @@ fn panel_limits(panel: &Panel) -> SizeLimits {
         Panel::Memory => (vec2(260.0, 160.0), SizeLimits::BOUND),
         Panel::History => (vec2(200.0, 160.0), 720.0),
         Panel::Plugins => (vec2(320.0, 240.0), SizeLimits::BOUND),
-        Panel::PluginBrowser => (vec2(300.0, 240.0), SizeLimits::BOUND),
+        Panel::PluginBrowser => (vec2(720.0, 360.0), SizeLimits::BOUND),
     };
     SizeLimits::new(min, vec2(max_width, SizeLimits::BOUND))
 }
