@@ -224,6 +224,18 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    /// Text drawn on a coloured fill (the accent, a category colour): of the theme's text colours, the one that
+    /// reads best on it.
+    pub fn text_on(&self, fill: Color32) -> Color32 {
+        let mut best = self.text;
+        for c in [self.text_dark, self.mode_on_text] {
+            if contrast_ratio(c, fill) > contrast_ratio(best, fill) {
+                best = c;
+            }
+        }
+        best
+    }
+
     pub const DARK: Tokens = Tokens {
         window_bg: Color32::from_rgb(30, 30, 30),
         panel_bg: Color32::from_rgb(37, 37, 38),
@@ -514,6 +526,19 @@ pub fn apply(ctx: &egui::Context, light: bool) {
         s.spacing.button_padding = egui::vec2(6.0, 2.0);
         s.interaction.tooltip_delay = 0.4;
     });
+}
+
+/// The WCAG contrast ratio of two colours.
+pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let l = |c: Color32| {
+        let lin = |v: u8| {
+            let v = f32::from(v) / 255.0;
+            if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    };
+    let (x, y) = (l(a), l(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
 #[cfg(test)]

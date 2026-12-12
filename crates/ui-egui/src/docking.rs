@@ -464,6 +464,10 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
     app.ui.show_tracks_list = layout.contains(&Panel::Tracks);
     app.ui.show_memory_locations = layout.contains(&Panel::Memory);
     app.ui.show_undo_history = layout.contains(&Panel::History);
+    // The Plugin Manager put back by docking reads the marks again, as opening it from the menu does.
+    if layout.contains(&Panel::Plugins) && !app.ui.show_plugins {
+        app.plugin_manager.reopened();
+    }
     app.ui.show_plugins = layout.contains(&Panel::Plugins);
     if edit {
         app.ui.show_clip_list = layout.contains(&Panel::Clips);
