@@ -723,3 +723,42 @@ fn importing_a_pipe_is_refused_without_waiting() {
     assert!(err.contains("not a regular file"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An import longer, at the session rate, than an in-memory rate conversion gives is never cut
+/// short: it is converted to a file at its full length, or refused when there is nowhere to put
+/// one, though its sample count is within the import limit.
+#[test]
+fn an_import_longer_than_an_in_memory_conversion_is_never_cut_short() {
+    let dir = fresh_dir("import-cap");
+    let flac = tone_flac(&dir, "long.flac");
+    let whole = crate::io::decode_import(&flac, 48_000).unwrap();
+    let large = large_in(&dir);
+    let _cap = crate::io::ImportLimit::set(usize::MAX).with_resample_cap(whole.frames() / 2);
+    let err = crate::io::decode_import(&flac, 48_000).unwrap_err().to_string();
+    assert!(err.contains("too large"), "{err}");
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    assert_eq!(d.frames(), whole.frames(), "the whole file, not the first part");
+    assert!(soundcraft_mix::streamed(&d.audio).is_some());
+    // At its own rate nothing is converted, so it still fits in memory.
+    let same = crate::io::decode_import_into(&flac, 44_100, Some(&large)).unwrap();
+    assert!(soundcraft_mix::streamed(&same.audio).is_none());
+    assert_eq!(same.frames(), 88_200);
+    drop(_cap);
+    drop((d, same));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Opening or starting another session changes the session serial an import is tied to; saving
+/// the same session does not.
+#[test]
+fn the_session_serial_changes_with_the_session_not_with_a_save() {
+    let dir = fresh_dir("session-serial");
+    let mut e = Engine::default();
+    let first = e.session_serial();
+    assert_ne!(Engine::default().session_serial(), first, "two engines share a serial");
+    crate::io::save_session(&mut e, &dir.join("A.scraft").to_string_lossy()).unwrap();
+    assert_eq!(e.session_serial(), first, "saving changed it");
+    e.replace_session(soundcraft_model::Session::default());
+    assert_ne!(e.session_serial(), first, "another session kept it");
+    let _ = std::fs::remove_dir_all(&dir);
+}

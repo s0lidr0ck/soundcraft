@@ -12,6 +12,29 @@ thread_local! {
     static TEST_IMPORT_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_RESAMPLE_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The most frames per channel an in-memory rate conversion gives
+/// ([`soundcraft_dsp::offline::MAX_OFFLINE_SAMPLES`]; less in a test). Audio that would be longer
+/// at the session rate is never converted in memory, where the rest would be cut off.
+fn resample_cap() -> usize {
+    #[cfg(test)]
+    if let Some(n) = TEST_RESAMPLE_CAP.with(std::cell::Cell::get) {
+        return n;
+    }
+    soundcraft_dsp::offline::MAX_OFFLINE_SAMPLES
+}
+
+/// Whether `frames` per channel of `channels` at `from` Hz fit in memory at `rate`: within
+/// `limit` samples, and, when the rate changes, within [`resample_cap`] frames per channel.
+fn holds(frames: f64, channels: f64, from: u32, rate: u32, limit: usize) -> bool {
+    let out = frames * f64::from(rate) / f64::from(from.max(1));
+    out * channels <= limit as f64 && (from == rate || out <= resample_cap() as f64)
+}
+
 /// The most samples an import may decode into memory: [`MAX_IMPORT_SAMPLES`], or less in a test.
 fn import_limit() -> usize {
     #[cfg(test)]
@@ -34,9 +57,19 @@ impl ImportLimit {
 }
 
 #[cfg(test)]
+impl ImportLimit {
+    /// Also lowers this thread's [`resample_cap`] until dropped.
+    pub(crate) fn with_resample_cap(self, frames: usize) -> ImportLimit {
+        TEST_RESAMPLE_CAP.with(|l| l.set(Some(frames)));
+        self
+    }
+}
+
+#[cfg(test)]
 impl Drop for ImportLimit {
     fn drop(&mut self) {
         TEST_IMPORT_LIMIT.with(|l| l.set(None));
+        TEST_RESAMPLE_CAP.with(|l| l.set(None));
     }
 }
 
@@ -66,15 +99,16 @@ impl RateError {
     }
 }
 
-/// `buf` converted to `rate`, unless it would then hold more than `limit` samples, or grow more
-/// than [`MAX_RATE_EXPANSION`]-fold: a file with a tiny sample rate grows by orders of magnitude.
+/// `buf` converted to `rate`, unless it would then hold more than `limit` samples, be longer than
+/// the in-memory conversion gives ([`resample_cap`]: it would be cut short), or grow more than
+/// [`MAX_RATE_EXPANSION`]-fold: a file with a tiny sample rate grows by orders of magnitude.
 pub(crate) fn at_rate(mut buf: AudioBuffer, rate: u32, limit: usize) -> std::result::Result<AudioBuffer, RateError> {
     let from = buf.sample_rate.max(1);
     // widened integers: dividing first would truncate 128.86-fold down to 128
     if u64::from(rate) > u64::from(from) * u64::from(MAX_RATE_EXPANSION) {
         return Err(RateError::Ratio { from, to: rate });
     }
-    if buf.frames() as f64 * buf.num_channels() as f64 * f64::from(rate) / f64::from(from) > limit as f64 {
+    if !holds(buf.frames() as f64, buf.num_channels() as f64, from, rate, limit) {
         return Err(RateError::TooLarge);
     }
     if from != rate {
@@ -340,8 +374,7 @@ fn length_at(path: &Path, rate: u32) -> Length {
     if !dec.length_known() {
         return Length::Unknown;
     }
-    let samples = info.frames as f64 * f64::from(info.channels.max(1)) * f64::from(rate) / f64::from(info.sample_rate);
-    if samples > import_limit() as f64 { Length::TooLong } else { Length::Fits }
+    if holds(info.frames as f64, f64::from(info.channels.max(1)), info.sample_rate, rate, import_limit()) { Length::Fits } else { Length::TooLong }
 }
 
 /// A new file in `dir` named after `stem`, never one that exists already.
@@ -388,6 +421,20 @@ impl WavSink {
                 Err(EngineError::Io(format!("{name}: {e}")))
             }
         }
+    }
+
+    /// [`WavSink::push`] for audio of any length, a bounded chunk at a time, so the resampler
+    /// never copies (or makes) more than a chunk of it.
+    fn push_chunked(&mut self, audio: &[Vec<f32>]) -> std::result::Result<(), String> {
+        // (smaller in tests, so a short file spills in several)
+        const CHUNK: usize = if cfg!(test) { 1 << 10 } else { 1 << 16 };
+        let frames = audio.iter().map(Vec::len).min().unwrap_or(0);
+        for at in (0..frames).step_by(CHUNK) {
+            let end = (at + CHUNK).min(frames);
+            let chunk: Vec<Vec<f32>> = audio.iter().map(|c| c[at..end].to_vec()).collect();
+            self.push(&chunk)?;
+        }
+        Ok(())
     }
 
     fn push(&mut self, block: &[Vec<f32>]) -> std::result::Result<(), String> {
@@ -438,8 +485,7 @@ fn decode_streaming(
     if from == 0 {
         return Err(io("no audio".into()));
     }
-    let limit = import_limit() as f64;
-    let ratio = f64::from(rate) / f64::from(from);
+    let limit = import_limit();
     // Planar audio held in memory, as wide as the first block, as a whole-file decode is.
     let mut held: Vec<Vec<f32>> = Vec::new();
     let mut sink: Option<WavSink> = None;
@@ -465,8 +511,7 @@ fn decode_streaming(
             };
             if sink.is_none() {
                 let frames = held[0].len() + block.first().map_or(0, Vec::len);
-                let samples = (frames * width) as f64;
-                let fits = hold && samples <= limit && samples * ratio <= limit;
+                let fits = hold && frames * width <= limit && holds(frames as f64, width as f64, from, rate, limit);
                 if fits && held.iter_mut().zip(&block).all(|(h, b)| h.try_reserve(b.len()).is_ok()) {
                     held.iter_mut().zip(block).for_each(|(h, b)| h.extend(b));
                     continue;
@@ -474,7 +519,8 @@ fn decode_streaming(
                 // Too long to hold: write what is held so far, and the rest after it.
                 let mut s = WavSink::create(large, name, from, rate, width)?;
                 let so_far = std::mem::take(&mut held);
-                let r = s.push(&so_far);
+                let r = s.push_chunked(&so_far);
+                drop(so_far);
                 sink = Some(s);
                 r.map_err(io)?;
             }

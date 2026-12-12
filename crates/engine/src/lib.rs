@@ -237,6 +237,15 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// Which session this is ([`Engine::session_serial`]).
+    serial: u64,
+}
+
+/// The next [`Engine::session_serial`]: unique across engines, so no two sessions share one.
+static NEXT_SESSION_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_session_serial() -> u64 {
+    NEXT_SESSION_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Default for Engine {
@@ -278,6 +287,7 @@ impl Engine {
             messages: Vec::new(),
             last_selection: None,
             imports: Vec::new(),
+            serial: next_session_serial(),
         }
     }
 
@@ -346,6 +356,14 @@ impl Engine {
         self.last_selection = None;
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
+        self.serial = next_session_serial();
+    }
+
+    /// A number that changes whenever another session is opened or a new one started (and only
+    /// then; saving keeps it): work begun for one session, such as an import converting into its
+    /// folder, can tell whether that session is still the one open.
+    pub fn session_serial(&self) -> u64 {
+        self.serial
     }
 
     /// Whether the document changed since it was opened or saved. Selecting, locating and zooming

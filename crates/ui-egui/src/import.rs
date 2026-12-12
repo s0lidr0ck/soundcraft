@@ -34,6 +34,9 @@ struct Running {
     name: String,
     /// The session rate the audio is decoded for.
     rate: u32,
+    /// The session it is decoded for ([`soundcraft_engine::Engine::session_serial`]): a file
+    /// converted into that session's folder belongs to no other.
+    session: u64,
     rx: Worker,
     /// Stops a conversion ([`soundcraft_engine::io::LargeImport::cancel`]).
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -141,6 +144,7 @@ fn spawn(app: &mut SoundApp, params: Value, ctx: &egui::Context) {
     let path = params.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
     let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
     let rate = app.engine.session().sample_rate.hz();
+    let session = app.engine.session_serial();
     // A file too long to hold in memory is converted into the session's media folder (#675).
     let unsaved = if app.engine.path.is_some() { None } else { app.unsaved_media_dir().ok() };
     let large = soundcraft_engine::io::LargeImport::for_session(&app.engine, unsaved.as_deref());
@@ -154,7 +158,7 @@ fn spawn(app: &mut SoundApp, params: Value, ctx: &egui::Context) {
     };
     match std::thread::Builder::new().name("audio-import".into()).spawn(work) {
         // No status line here: it may hold the previous file's failure, and the progress note names this file.
-        Ok(_) => app.imports.running = Some(Running { params, name, rate, rx, cancel }),
+        Ok(_) => app.imports.running = Some(Running { params, name, rate, session, rx, cancel }),
         // No thread to spare: import the old way rather than not at all.
         Err(_) => {
             run_now(app, params);
@@ -172,10 +176,10 @@ fn finish(app: &mut SoundApp) {
         Err(std::sync::mpsc::TryRecvError::Empty) => return,
         Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(format!("{}: the import stopped", r.name)),
     };
-    let Some(Running { params, name, rate, .. }) = app.imports.running.take() else { return };
-    // The session changed rate meanwhile (another session was opened): decode again for it. A file
-    // converted for the old session is removed as `done` is dropped.
-    if rate != app.engine.session().sample_rate.hz() {
+    let Some(Running { params, name, rate, session, .. }) = app.imports.running.take() else { return };
+    // Another session was opened meanwhile, or the rate changed: decode again for the session open
+    // now. A file converted into the old session's folder is removed as `done` is dropped.
+    if session != app.engine.session_serial() || rate != app.engine.session().sample_rate.hz() {
         app.imports.queue.push_front(params);
         return;
     }
