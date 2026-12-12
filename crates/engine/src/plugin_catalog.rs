@@ -289,6 +289,9 @@ pub struct PluginMarks {
     unsaved: Vec<(Mark, String, bool)>,
     /// The recent list as this run has it, when the last insert couldn't be saved to the file.
     unsaved_recent: Option<Vec<String>>,
+    /// Counts the changes made through this engine (marks, settings, recent inserts, scans), so a window can tell
+    /// that a command from elsewhere changed what it shows.
+    changes: u64,
 }
 
 impl PluginMarks {
@@ -364,6 +367,16 @@ impl PluginMarks {
         marks
     }
 
+    /// How many changes went through this engine: compare two reads to see whether anything changed between them.
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    /// Counts a change made outside the marks (a scan).
+    pub fn touch(&mut self) {
+        self.changes += 1;
+    }
+
     /// Is there a settings folder to keep the marks in?
     pub fn has_dir(&self) -> bool {
         self.dir.is_some()
@@ -377,6 +390,7 @@ impl PluginMarks {
     /// Puts a plugin first in the recent list and saves it, holding the lock file; when the file can't be written
     /// the list still holds for this run, and the reason comes back.
     pub fn note_recent(&mut self, id: &str) -> Result<(), String> {
+        self.changes += 1;
         let saved = (|| {
             let Some(dir) = self.dir.clone() else { return Err("no settings folder".to_string()) };
             let _lock = SaveLock::take(&dir)?;
@@ -416,6 +430,7 @@ impl PluginMarks {
     /// mark may only be cleared (a plugin the catalog doesn't know). When the file can't be
     /// written the change still holds for this run, and the reason comes back.
     pub fn set(&mut self, mark: Mark, id: &str, value: Option<bool>, may_mark: bool) -> SetOutcome {
+        self.changes += 1;
         let pending = self.unsaved.iter().position(|(m, i, _)| *m == mark && i == id).map(|at| self.unsaved.remove(at));
         // A toggle of a mark this run couldn't save flips that mark, not the file's.
         let value = value.or_else(|| pending.as_ref().map(|(_, _, v)| !*v));
@@ -470,6 +485,7 @@ impl PluginMarks {
     /// Sets each listed mark to its own value, all in one save (a view setting: the chosen value on, the others
     /// off). When the file can't be written the changes still hold for this run, and the reason comes back.
     pub fn set_changes(&mut self, mark: Mark, changes: &[(String, bool)]) -> Result<(), String> {
+        self.changes += 1;
         self.unsaved.retain(|(m, i, _)| !(*m == mark && changes.iter().any(|(id, _)| id == i)));
         let saved = (|| {
             let Some(dir) = self.dir.clone() else { return Err("no settings folder".to_string()) };

@@ -235,6 +235,7 @@ fn folder(e: &mut Engine, p: &Value, add: bool) -> Result<Value> {
 
 fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
     const ID: &str = "plugins.scan";
+    e.plugin_marks.touch();
     let marks = marks_now(e);
     let (clap_on, vst3_on) = (marks.format_on(Format::Clap), marks.format_on(Format::Vst3));
     if let Some(file) = str_param(p, "file") {
@@ -1067,6 +1068,26 @@ mod tests {
         done.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(watcher.join().unwrap(), 0, "a reader never sees the setting cleared or doubled between saves");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changes_count_what_alters_the_catalog_and_not_reads() {
+        let mut e = Engine::default();
+        let plugin = list(&mut e, json!({}))[0].clone();
+        let before = e.plugin_changes();
+        list(&mut e, json!({}));
+        e.execute("plugins.settings", &json!({})).unwrap();
+        assert_eq!(e.plugin_changes(), before, "reading changes nothing");
+        e.execute("plugins.set_hidden", &json!({"plugin": plugin, "value": true})).unwrap();
+        let hidden = e.plugin_changes();
+        assert!(hidden > before, "a mark is a change");
+        // With both hosted formats off, the scan loads nothing from this machine.
+        for format in ["clap", "vst3"] {
+            e.execute("plugins.set_format", &json!({"format": format, "on": false})).unwrap();
+        }
+        let off = e.plugin_changes();
+        e.execute("plugins.scan", &json!({"mode": "new"})).unwrap();
+        assert!(e.plugin_changes() > off, "so is a scan");
     }
 
     #[test]
