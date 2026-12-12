@@ -142,3 +142,62 @@ fn grid_view_keeps_preset_matches_to_pick() {
     assert!(h.query_by_label_contains("preset Zebra Vox").is_some(), "the matching preset can still be picked in the grid");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn full_browser_does_not_aim_at_a_slot_filled_meanwhile() {
+    let mut h = harness(app(true));
+    h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
+    h.run_steps(4);
+    let (first, _) = unique_effect();
+    h.state_mut().run("mix.insert", json!({"plugin": first, "slot": 0})).unwrap();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Full browser").click();
+    h.run_steps(4);
+    assert!(h.state().ui.show_plugin_browser, "the browser still opens");
+    assert_eq!(h.state().plugin_browser.target, None, "but not aimed at the filled slot, where an insert would replace it");
+    assert!(h.state().plugin_browser.note.contains("no longer empty"), "{}", h.state().plugin_browser.note);
+}
+
+/// A user preset folder holding `name` for each of `plugins`, and an app that reads it.
+fn with_presets(tag: &str, plugins: &[&str], name: &str) -> (soundcraft_ui_egui::SoundApp, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("sc-slot-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for p in plugins {
+        let folder = dir.join(soundcraft_ui_egui::preset_folder_name(p));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(format!("{name}.json")), b"{\"params\": {}}").unwrap();
+    }
+    let mut a = app(true);
+    a.preset_dir = Some(dir.clone());
+    (a, dir)
+}
+
+#[test]
+fn a_grid_preset_line_inserts_by_keyboard() {
+    let p = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    let (a, dir) = with_presets("grid-keys", &[p.id], "Zebra Vox");
+    let mut h = harness(a);
+    h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
+    h.run_steps(4);
+    h.event(Event::Text("zebra".into()));
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::RadioButton, "Grid view").click();
+    h.run_steps(3);
+    // From the search, forward through the panel.
+    h.get_by_label_contains("Search plugins and presets").click();
+    h.run_steps(3);
+    for _ in 0..30 {
+        if h.query_by_label_contains("preset Zebra Vox").is_some_and(|n| n.is_focused()) {
+            break;
+        }
+        h.key_press(egui::Key::Tab);
+        h.run_steps(2);
+    }
+    assert!(h.get_by_label_contains("preset Zebra Vox").is_focused(), "Tab reaches the preset line");
+    crate::plugin_browser::press(&mut h, egui::Key::Enter);
+    h.run_steps(3);
+    let slot = h.state().engine.session().track(voice(&h)).unwrap().mixer.inserts[0].clone();
+    assert_eq!(slot.map(|s| s.plugin), Some(p.id.to_string()), "Enter inserts the plugin");
+    assert!(h.state().plugin_slot.note.contains("Zebra Vox"), "with the preset: {}", h.state().plugin_slot.note);
+    let _ = std::fs::remove_dir_all(&dir);
+}

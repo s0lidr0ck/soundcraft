@@ -338,20 +338,16 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         let why = if s.recent { "Nothing inserted lately." } else { "No plugins match." };
         ui.label(egui::RichText::new(crate::localization::text(why)).color(t.text_dim));
     }
-    // The items in the order the keyboard walks them.
-    let order: Vec<(usize, Option<String>)> = groups
-        .iter()
-        .filter(|g| !s.folded.contains(&g.title))
-        .flat_map(|g| {
-            g.items.iter().flat_map(move |(i, presets)| {
-                std::iter::once((*i, None)).chain(if s.view == View::List {
-                    presets.iter().map(|n| (*i, Some(n.clone()))).collect()
-                } else {
-                    Vec::new()
-                })
-            })
-        })
-        .collect();
+    // The items in the order the keyboard walks them, as they are drawn: in the list each plugin then its matched
+    // presets; in the grid a pair of tiles, then the presets of both.
+    let mut order: Vec<(usize, Option<String>)> = Vec::new();
+    for g in groups.iter().filter(|g| !s.folded.contains(&g.title)) {
+        let per = if s.view == View::List { 1 } else { 2 };
+        for run in g.items.chunks(per) {
+            order.extend(run.iter().map(|(i, _)| (*i, None)));
+            order.extend(run.iter().flat_map(|(i, presets)| presets.iter().map(move |n| (*i, Some(n.clone())))));
+        }
+    }
     let selected_at = order.iter().position(|(i, pr)| Some(&plugins[*i].id) == s.selected.as_ref() && pr == &s.selected_preset);
     let focused = ui.ctx().memory(|m| order.iter().position(|(i, pr)| m.has_focus(item_id(&plugins[*i].id, pr.as_deref()))));
     let (down, enter, f, esc) =
@@ -433,9 +429,10 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                             }
                         });
                         // The presets the search matched stay lines under their tiles, so they can still be picked.
+                        // Named after their plugin, which isn't beside them as in the list.
                         for (i, matched) in pair {
                             for name in matched {
-                                row(ui, &mut cx, &plugins[*i], *i, Some(name), "");
+                                row(ui, &mut cx, &plugins[*i], *i, Some(name), &plugins[*i].name);
                             }
                         }
                         ui.add_space(8.0);
@@ -475,7 +472,8 @@ struct Cx<'a> {
     asks: &'a mut Vec<Ask>,
 }
 
-/// A list row: the category swatch, the name and the maker (or category); a preset line instead names the preset.
+/// A list row: the category swatch, the name and `sub` (the maker or category). A preset line names the preset, and
+/// its plugin when `sub` gives one (under a grid tile).
 fn row(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, preset: Option<&str>, sub: &str) {
     let (t, s, want) = (cx.t, cx.s, cx.want);
     let id = item_id(&p.id, preset);
@@ -515,12 +513,20 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, preset: Option<&str>,
             );
         }
         Some(name) => {
-            let label = crate::localized_format!("· preset: {preset}", preset = name);
+            let label = preset_line((!sub.is_empty()).then_some(sub), name);
             painter.text(pos2(r.min.x + 26.0, r.center().y), egui::Align2::LEFT_CENTER, label, regular(12.0), dim);
         }
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, on, spoken(p, preset)));
     pointer(&resp, i, preset, None, cx.asks);
+}
+
+/// The text of a preset line: under its tile in grid view it names its plugin, which isn't beside it.
+fn preset_line(plugin: Option<&str>, preset: &str) -> String {
+    match plugin {
+        Some(plugin) => crate::localized_format!("· {plugin} preset: {preset}", plugin = plugin, preset = preset),
+        None => crate::localized_format!("· preset: {preset}", preset = preset),
+    }
 }
 
 /// A grid tile: a block in the category's colour with the favorite star and the format, then the name and maker.
@@ -635,7 +641,16 @@ fn act(app: &mut SoundApp, ask: Ask) {
         Ask::FullBrowser => {
             if let Some((track, slot)) = app.plugin_slot.slot.take() {
                 app.plugin_browser.search = std::mem::take(&mut app.plugin_slot.search);
-                app.plugin_browser.open_for(Target::Insert(track, slot));
+                let filled = app.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)).is_some_and(Option::is_some);
+                if filled {
+                    // Filled meanwhile: aimed at it, a pick would replace that insert. Open on the selected track instead.
+                    app.plugin_browser.target = None;
+                    app.plugin_browser.opened();
+                    app.plugin_browser.note =
+                        crate::localized_format!("Insert {slot} is no longer empty: a pick goes on the selected track", slot = slot_letter(slot));
+                } else {
+                    app.plugin_browser.open_for(Target::Insert(track, slot));
+                }
                 app.ui.show_plugin_browser = true;
             }
             app.ui.show_plugin_slot = false;
@@ -653,5 +668,16 @@ fn remember(app: &mut SoundApp, setting: &str, value: &str) {
         Ok(v) if v["saved"] == true => {}
         Ok(_) => app.plugin_slot.note = crate::localization::text("This view is kept for this run only.").to_string(),
         Err(e) => app.plugin_slot.note = crate::localization::error_text(&e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn grid_preset_lines_of_the_same_name_say_whose_they_are() {
+        let a = super::preset_line(Some("Chorus"), "Vocal");
+        let b = super::preset_line(Some("Flanger"), "Vocal");
+        assert_ne!(a, b);
+        assert!(a.contains("Chorus") && b.contains("Flanger"));
     }
 }
