@@ -170,6 +170,8 @@ pub struct PluginManager {
     stale: bool,
     /// Mark the new plugins seen after the next read.
     opening: bool,
+    /// Put the keyboard in the search field when the window is next drawn.
+    focus_search: bool,
     saved: bool,
     /// A folder typed in, where the app has no folder picker.
     folder: String,
@@ -183,7 +185,13 @@ impl PluginManager {
     pub fn opened(&mut self) {
         self.stale = true;
         self.opening = true;
+        self.focus_search = true;
         self.new_here.clear();
+    }
+
+    /// The window was put back by docking: read everything afresh, but leave the keyboard where it is.
+    pub fn reopened(&mut self) {
+        self.stale = true;
     }
 
     /// How many times the window has read `plugins.list`.
@@ -229,7 +237,7 @@ pub(crate) fn category_label(category: &str) -> &'static str {
 
 /// A toggle chip: filled with the accent when on. Says whether it was clicked.
 pub(crate) fn chip(ui: &mut Ui, t: &Tokens, label: &str, on: bool) -> bool {
-    let text = if on { t.text_dark } else { t.text };
+    let text = if on { t.text_on(t.accent) } else { t.text };
     let galley = ui.painter().layout_no_wrap(label.to_string(), regular(11.5), text);
     let (r, resp) = ui.allocate_exact_size(galley.size() + vec2(18.0, 10.0), Sense::click());
     let fill = if on {
@@ -274,7 +282,16 @@ fn run_noted(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, Strin
     let warnings: Vec<String> = app.engine.messages_since(before).to_vec();
     if let Some(last) = warnings.last() {
         app.ui.status.clone_from(last);
-        app.plugin_manager.note = warnings.join(" ");
+        // Added to the note, so the read that follows an action keeps that action's result.
+        let note = &mut app.plugin_manager.note;
+        for w in &warnings {
+            if !note.contains(w.as_str()) {
+                if !note.is_empty() {
+                    note.push(' ');
+                }
+                note.push_str(w);
+            }
+        }
     }
     if let Err(e) = &r {
         app.plugin_manager.note = crate::localization::error_text(e);
@@ -373,7 +390,10 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
             .id(search_id())
             .hint_text(crate::localization::text("Search name, maker or category"))
             .desired_width((ui.available_width() - 420.0).max(140.0));
-        crate::widgets::named_text_field(ui.add(field), crate::localization::text("Search installed plugins"));
+        let search = crate::widgets::named_text_field(ui.add(field), crate::localization::text("Search installed plugins"));
+        if std::mem::take(&mut app.plugin_manager.focus_search) {
+            search.request_focus();
+        }
         ui.spacing_mut().item_spacing.x = 5.0;
         let chips = [
             (Show::All, crate::localization::text("All").to_string()),
@@ -467,7 +487,8 @@ fn toolbar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                 return;
             }
             let primary =
-                egui::Button::new(egui::RichText::new(crate::localization::text("Scan for new")).font(bold(12.0)).color(t.text_dark)).fill(t.accent);
+                egui::Button::new(egui::RichText::new(crate::localization::text("Scan for new")).font(bold(12.0)).color(t.text_on(t.accent)))
+                    .fill(t.accent);
             if ui.add(primary).on_hover_text(crate::localization::text("Read only plugin files that are new or changed")).clicked() {
                 asks.push(Ask::Scan(json!({"mode": "new"})));
             }
@@ -659,9 +680,10 @@ fn act(app: &mut SoundApp, ask: Ask) {
         }),
     };
     if let Ok(done) = result {
-        // A warning the engine gave (an unsaved change) stays beside the result.
+        // A warning the engine gave (an unsaved change) stays beside the result, in the window and the status line.
         let m = &mut app.plugin_manager;
         m.note = if m.note.is_empty() || m.note == done { done } else { format!("{done}. {}", m.note) };
+        app.ui.status.clone_from(&app.plugin_manager.note);
     }
     app.plugin_manager.stale = true;
 }

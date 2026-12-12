@@ -78,7 +78,9 @@ pub struct SlotPanel {
     /// The selected plugin's id, and the preset line picked under it.
     pub selected: Option<String>,
     selected_preset: Option<String>,
-    focus_search: bool,
+    focus_search: crate::plugin_browser::SearchFocus,
+    /// An item had egui's focus last frame: egui lets go of it on Escape before the panel sees the key.
+    item_focused: bool,
     /// The last result or warning, read out by the live region.
     pub note: String,
 }
@@ -92,7 +94,7 @@ impl SlotPanel {
         s.selected = None;
         s.selected_preset = None;
         s.note.clear();
-        s.focus_search = true;
+        s.focus_search.anywhere();
         app.plugin_browser.stale = true;
         if let Ok(v) = app.run("plugins.settings", json!({})) {
             let s = &mut app.plugin_slot;
@@ -225,7 +227,7 @@ fn segment(ui: &mut Ui, t: &Tokens, label: &str, on: bool, icon: Option<View>) -
     };
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     let (fill, fg) = if on {
-        (t.accent, t.text_dark)
+        (t.accent, t.text_on(t.accent))
     } else if resp.hovered() {
         (t.button_hi, t.text)
     } else {
@@ -264,12 +266,17 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         .hint_text(crate::localization::text("Search plugins and presets"))
         .desired_width(f32::INFINITY);
     let search = crate::widgets::named_text_field(ui.add(field), crate::localization::text("Search plugins and presets"));
-    if std::mem::take(&mut app.plugin_slot.focus_search) {
+    if app.plugin_slot.focus_search.take(ui.ctx()) {
         search.request_focus();
     }
     let plugins = Arc::clone(&app.plugin_browser.plugins);
     let recent = Arc::clone(&app.plugin_browser.recent);
     let presets = Arc::clone(&app.plugin_browser.presets);
+    if search.changed() {
+        // The list changes away from the field that has the keyboard: say how many match.
+        let n: usize = sections(&app.plugin_slot, &plugins, &recent, &presets).iter().map(|g| g.items.len()).sum();
+        app.plugin_slot.note = crate::plugin_browser::match_count(n);
+    }
     let s = &mut app.plugin_slot;
     ui.horizontal(|ui| {
         if chip(ui, t, &format!("★ {}", crate::localization::text("Favorites")), s.favorites) {
@@ -328,7 +335,7 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     let s = &app.plugin_slot;
     let groups = sections(s, &plugins, &recent, &presets);
     if groups.is_empty() {
-        let why = if s.recent { "Recently inserted plugins aren't recorded yet." } else { "No plugins match." };
+        let why = if s.recent { "Nothing inserted lately." } else { "No plugins match." };
         ui.label(egui::RichText::new(crate::localization::text(why)).color(t.text_dim));
     }
     // The items in the order the keyboard walks them.
@@ -362,10 +369,12 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
             asks.push(Ask::Insert(*i, pr.clone()));
         } else if f {
             asks.push(Ask::Favorite(*i));
-        } else if esc {
-            app.plugin_slot.focus_search = true;
         }
     }
+    if esc && (focused.is_some() || app.plugin_slot.item_focused) {
+        app.plugin_slot.focus_search.here(ui.ctx());
+    }
+    app.plugin_slot.item_focused = focused.is_some();
     let s = &app.plugin_slot;
     let want = want.map(|w| item_id(&plugins[order[w].0].id, order[w].1.as_deref()));
     let mut cx = Cx { t, s, want, asks };
@@ -471,14 +480,19 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, preset: Option<&str>,
         resp.scroll_to_me(None);
     }
     let on = s.selected.as_ref() == Some(&p.id) && s.selected_preset.as_deref() == preset;
-    let (fg, dim) = if on { (t.text_dark, t.text_dark) } else { (t.text, t.text_dim) };
+    let (fg, dim) = if on { (t.text_on(t.accent), t.text_on(t.accent)) } else { (t.text, t.text_dim) };
     if on {
         ui.painter().rect_filled(r, 4.0, t.accent);
     } else if resp.hovered() {
         ui.painter().rect_filled(r, 4.0, t.button_hi);
     }
     if resp.has_focus() {
-        ui.painter().rect_stroke(r.shrink(1.0), 4.0, egui::Stroke::new(1.5, if on { t.text_dark } else { t.accent }), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            r.shrink(1.0),
+            4.0,
+            egui::Stroke::new(1.5, if on { t.text_on(t.accent) } else { t.accent }),
+            egui::StrokeKind::Inside,
+        );
     }
     let painter = ui.painter().with_clip_rect(r);
     match preset {
@@ -516,7 +530,8 @@ fn tile(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, width: f32) {
     let on = s.selected.as_ref() == Some(&p.id) && s.selected_preset.is_none();
     let block = Rect::from_min_size(r.min, vec2(width, 72.0));
     let painter = ui.painter();
-    painter.rect_filled(block, 6.0, tint(t, &p.category));
+    let fill = tint(t, &p.category);
+    painter.rect_filled(block, 6.0, fill);
     if on {
         painter.rect_stroke(block, 6.0, egui::Stroke::new(2.5, t.accent), egui::StrokeKind::Outside);
     } else if resp.hovered() {
@@ -526,13 +541,13 @@ fn tile(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, width: f32) {
         painter.rect_stroke(block.expand(3.0), 8.0, egui::Stroke::new(1.5, t.text), egui::StrokeKind::Outside);
     }
     let star = Rect::from_center_size(pos2(block.max.x - 12.0, block.min.y + 12.0), vec2(22.0, 22.0));
-    let star_colour = if p.favorite { Color32::from_rgb(255, 214, 92) } else { Color32::from_white_alpha(150) };
-    painter.text(star.center(), egui::Align2::CENTER_CENTER, if p.favorite { "★" } else { "☆" }, regular(15.0), star_colour);
+    // Filled or hollow says whether it is a favorite; the colour only has to read on the tile.
+    painter.text(star.center(), egui::Align2::CENTER_CENTER, if p.favorite { "★" } else { "☆" }, regular(15.0), t.text_on(fill));
     let badge_text = crate::localization::text(format_label(&p.format)).to_uppercase();
-    let g = painter.layout_no_wrap(badge_text, bold(10.0), Color32::WHITE);
+    let g = painter.layout_no_wrap(badge_text, bold(10.0), t.text);
     let badge = Rect::from_min_size(pos2(block.min.x + 6.0, block.max.y - 6.0 - g.size().y - 2.0), g.size() + vec2(10.0, 2.0));
-    painter.rect_filled(badge, 3.0, Color32::from_rgba_unmultiplied(20, 21, 24, 220));
-    painter.galley(badge.min + vec2(5.0, 1.0), g, Color32::WHITE);
+    painter.rect_filled(badge, 3.0, t.panel_bg);
+    painter.galley(badge.min + vec2(5.0, 1.0), g, t.text);
     let text = ui.painter().with_clip_rect(Rect::from_min_max(pos2(r.min.x, block.max.y), r.max));
     text.text(pos2(r.min.x, block.max.y + 14.0), egui::Align2::LEFT_CENTER, &p.name, bold(12.5), t.text);
     let sub = if s.group == Group::Maker { crate::localization::text(category_label(&p.category)).to_string() } else { p.vendor.clone() };
@@ -548,7 +563,7 @@ fn buttons(app: &SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     ui.horizontal_centered(|ui| {
         let full = egui::Button::new(crate::localization::text("Full browser")).min_size(vec2(0.0, 32.0));
         let full_w = 110.0;
-        let label = egui::RichText::new(crate::localization::text("Insert")).font(bold(13.0)).color(t.text_dark);
+        let label = egui::RichText::new(crate::localization::text("Insert")).font(bold(13.0)).color(t.text_on(t.accent));
         let insert =
             ui.add_enabled(picked.is_some(), egui::Button::new(label).fill(t.accent).min_size(vec2(ui.available_width() - full_w - 6.0, 32.0)));
         if insert.clicked()
@@ -577,6 +592,8 @@ fn act(app: &mut SoundApp, ask: Ask) {
             if done {
                 app.plugin_slot.slot = None;
                 app.ui.show_plugin_slot = false;
+                // The new insert opens, as a pick from the quick menu does.
+                app.pending_open = Some((track, slot));
             } else {
                 app.plugin_browser.target = before;
             }

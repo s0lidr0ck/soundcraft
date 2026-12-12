@@ -96,9 +96,35 @@ struct Line {
     preset: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum Focus {
-    Search,
+/// A request to put the keyboard in a panel's search field. The plugin panels can be docked in the Edit and the Mix
+/// window at once, and egui keeps focus per window, so a request made in one window waits for that window; one made
+/// on opening goes to whichever window draws the panel first.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct SearchFocus(Option<Option<egui::ViewportId>>);
+
+impl SearchFocus {
+    /// For the first window that draws the panel.
+    pub(crate) fn anywhere(&mut self) {
+        self.0 = Some(None);
+    }
+
+    /// For the window drawing now.
+    pub(crate) fn here(&mut self, ctx: &egui::Context) {
+        self.0 = Some(Some(ctx.viewport_id()));
+    }
+
+    /// Whether the window drawing now should take the request; taking it clears it.
+    pub(crate) fn take(&mut self, ctx: &egui::Context) -> bool {
+        let ours = match self.0 {
+            Some(None) => true,
+            Some(Some(v)) => v == ctx.viewport_id(),
+            None => false,
+        };
+        if ours {
+            self.0 = None;
+        }
+        ours
+    }
 }
 
 /// The window's state. Not saved.
@@ -120,7 +146,9 @@ pub struct PluginBrowser {
     pub selected: Option<String>,
     /// The selected line's preset, when it is one.
     selected_preset: Option<String>,
-    focus: Option<Focus>,
+    focus: SearchFocus,
+    /// A list line had egui's focus last frame: egui lets go of it on Escape before the list sees the key.
+    line_focused: bool,
     /// The last result or warning, shown in the window's live region.
     pub note: String,
     /// The slot the browser was opened for: what is picked goes there rather than to the selected track's first free
@@ -153,7 +181,7 @@ impl PluginBrowser {
     /// The window was opened: read the list afresh and put the keyboard in the search field.
     pub fn opened(&mut self) {
         self.stale = true;
-        self.focus = Some(Focus::Search);
+        self.focus.anywhere();
     }
 
     /// How many times the window has read `plugins.list`.
@@ -191,7 +219,16 @@ fn run_noted(app: &mut SoundApp, id: &str, params: Value) -> (Result<Value, Stri
     let warnings: Vec<String> = app.engine.messages_since(before).to_vec();
     if let Some(last) = warnings.last() {
         app.ui.status.clone_from(last);
-        app.plugin_browser.note = warnings.join(" ");
+        // Added to the note, so a read after an action keeps that action's result.
+        let note = &mut app.plugin_browser.note;
+        for w in &warnings {
+            if !note.contains(w.as_str()) {
+                if !note.is_empty() {
+                    note.push(' ');
+                }
+                note.push_str(w);
+            }
+        }
     }
     (r, warnings)
 }
@@ -214,8 +251,12 @@ pub(crate) fn refresh(app: &mut SoundApp) {
         }
     }
     plugins.sort_by_cached_key(|p| (p.name.to_lowercase(), p.id.clone()));
-    // The engine doesn't record which plugins were inserted lately yet, so Recent stays empty and says so.
-    let recent: Vec<String> = Vec::new();
+    // The plugins mix.insert / mix.instrument put in lately, newest first.
+    let recent: Vec<String> = run_noted(app, "plugins.list", json!({"recent": true}))
+        .0
+        .ok()
+        .and_then(|v| v["plugins"].as_array().map(|a| a.iter().filter_map(|p| p["id"].as_str().map(str::to_string)).collect()))
+        .unwrap_or_default();
     let mut presets = BTreeMap::new();
     for p in &plugins {
         let names = user_presets(app, &p.id);
@@ -352,6 +393,8 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
     app.plugin_browser.note = note;
     // The slot is filled: the next pick goes to the selected track again.
     app.plugin_browser.target = None;
+    // Recent changed.
+    app.plugin_browser.stale = true;
     true
 }
 
@@ -391,8 +434,14 @@ fn on_destination(app: &SoundApp, plugin: &str) -> Option<(soundcraft_model::Tra
     inserts.iter().position(|i| i.as_ref().is_some_and(|i| i.plugin == plugin)).map(|slot| (track, slot))
 }
 
+/// The live region's word on a search: how many lines match, or none.
+pub(crate) fn match_count(n: usize) -> String {
+    if n == 0 { crate::localization::text("No plugins match.").to_string() } else { crate::localized_format!("{count} match", count = n) }
+}
+
 /// Toggle a mark and read the list again.
 pub(crate) fn mark(app: &mut SoundApp, plugin: &Plugin, command: &str) {
+    app.plugin_browser.note.clear();
     let (result, warnings) = run_noted(app, command, json!({"plugin": plugin.id}));
     let (saved, now) = match result {
         Ok(v) => (v["saved"] == true, v[if command == "plugins.set_favorite" { "favorite" } else { "hidden" }] == true),
@@ -412,6 +461,7 @@ pub(crate) fn mark(app: &mut SoundApp, plugin: &Plugin, command: &str) {
         (false, true) => crate::localized_format!("{done} for this session only", done = done),
         (false, false) => crate::localized_format!("{done} for this session only: {reason}", done = done, reason = warnings.join(" ")),
     };
+    app.ui.status.clone_from(&app.plugin_browser.note);
     app.plugin_browser.stale = true;
 }
 
@@ -491,7 +541,7 @@ fn sidebar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens) {
             };
             let on = side == current;
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-            let fg = if on { t.text_dark } else { t.text };
+            let fg = if on { t.text_on(t.accent) } else { t.text };
             if on {
                 ui.painter().rect_filled(r, 0.0, t.accent);
             } else if resp.hovered() {
@@ -501,7 +551,7 @@ fn sidebar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens) {
                 ui.painter().rect_stroke(
                     r.shrink(1.0),
                     2.0,
-                    egui::Stroke::new(1.5, if on { t.text_dark } else { t.accent }),
+                    egui::Stroke::new(1.5, if on { t.text_on(t.accent) } else { t.accent }),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -512,7 +562,7 @@ fn sidebar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens) {
                 egui::Align2::RIGHT_CENTER,
                 n.to_string(),
                 regular(11.0),
-                if on { t.text_dark } else { t.text_dim },
+                if on { t.text_on(t.accent) } else { t.text_dim },
             );
             let spoken = crate::localized_format!("{label}, {count} plugins", label = label, count = n);
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, &spoken));
@@ -532,15 +582,20 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     const MAKER: f32 = 130.0;
     const FORMAT: f32 = 66.0;
     const ROW: f32 = 30.0;
-    let focus = app.plugin_browser.focus.take();
+    let focus = app.plugin_browser.focus.take(ui.ctx());
     ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
     let field = egui::TextEdit::singleline(&mut app.plugin_browser.search)
         .id(search_id())
         .hint_text(crate::localization::text("Search plugins and presets"))
         .desired_width(f32::INFINITY);
     let search = crate::widgets::named_text_field(ui.add(field), crate::localization::text("Search plugins and presets"));
-    if focus == Some(Focus::Search) {
+    if focus {
         search.request_focus();
+    }
+    if search.changed() {
+        // The list changes away from the field that has the keyboard: say how many match.
+        let n = lines(&app.plugin_browser).len();
+        app.plugin_browser.note = match_count(n);
     }
     let b = &app.plugin_browser;
     let lines = lines(b);
@@ -573,7 +628,7 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     }
     ui.painter().hline(head.x_range(), head.max.y, egui::Stroke::new(1.0, t.border));
     if lines.is_empty() {
-        let why = if b.side == Side::Recent { "Recently inserted plugins aren't recorded yet." } else { "No plugins match." };
+        let why = if b.side == Side::Recent { "Nothing inserted lately." } else { "No plugins match." };
         ui.label(egui::RichText::new(crate::localization::text(why)).color(t.text_dim));
     }
 
@@ -597,10 +652,12 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
             asks.push(Ask::Mark(l.plugin, "plugins.set_favorite"));
         } else if h {
             asks.push(Ask::Mark(l.plugin, "plugins.set_hidden"));
-        } else if esc {
-            app.plugin_browser.focus = Some(Focus::Search);
         }
     }
+    if esc && (focused_line.is_some() || app.plugin_browser.line_focused) {
+        app.plugin_browser.focus.here(ui.ctx());
+    }
+    app.plugin_browser.line_focused = focused_line.is_some();
     if let Some(i) = want {
         let l = &lines[i];
         asks.push(Ask::Select(l.plugin, l.preset.clone()));
@@ -622,7 +679,7 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                     resp.scroll_to_me(None);
                 }
                 let on = Some(i) == selected_at;
-                let (fg, dim) = if on { (t.text_dark, t.text_dark) } else { (t.text, t.text_dim) };
+                let (fg, dim) = if on { (t.text_on(t.accent), t.text_on(t.accent)) } else { (t.text, t.text_dim) };
                 if on {
                     ui.painter().rect_filled(r, 0.0, t.accent);
                 } else if resp.hovered() {
@@ -633,7 +690,7 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                     ui.painter().rect_stroke(
                         r.shrink(1.0),
                         2.0,
-                        egui::Stroke::new(1.5, if on { t.text_dark } else { t.accent }),
+                        egui::Stroke::new(1.5, if on { t.text_on(t.accent) } else { t.accent }),
                         egui::StrokeKind::Inside,
                     );
                 }
@@ -713,8 +770,10 @@ fn details(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     };
     // The picture: a placeholder coloured by category, with the category named on it.
     let (tile, _) = ui.allocate_exact_size(vec2(ui.available_width(), 110.0), Sense::hover());
-    ui.painter().rect_filled(tile, 6.0, tint(t, &p.category));
-    ui.painter().text(tile.center(), egui::Align2::CENTER_CENTER, crate::localization::text(category_label(&p.category)), bold(18.0), t.text);
+    let fill = tint(t, &p.category);
+    ui.painter().rect_filled(tile, 6.0, fill);
+    let label = crate::localization::text(category_label(&p.category));
+    ui.painter().text(tile.center(), egui::Align2::CENTER_CENTER, label, bold(18.0), t.text_on(fill));
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(egui::RichText::new(&p.name).font(bold(15.0)).color(t.text));
@@ -726,7 +785,7 @@ fn details(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
             Some(d) => crate::localized_format!("Insert on {track}", track = d),
             None => crate::localization::text("Insert").to_string(),
         };
-        let insert = egui::Button::new(egui::RichText::new(label).font(bold(12.0)).color(t.text_dark))
+        let insert = egui::Button::new(egui::RichText::new(label).font(bold(12.0)).color(t.text_on(t.accent)))
             .fill(t.accent)
             .min_size(vec2(ui.available_width() - 40.0, 28.0));
         let resp = ui.add_enabled(destination.is_some(), insert);
@@ -931,21 +990,19 @@ mod tests {
             let t = if dark { Tokens::DARK } else { Tokens::LIGHT };
             for c in super::CATEGORIES {
                 let fill = super::tint(&t, c);
-                assert!(contrast(t.text, fill) >= 4.5, "dark {dark}: {c} tile text {:.2}", contrast(t.text, fill));
+                let text = t.text_on(fill);
+                assert!(
+                    crate::theme::contrast_ratio(text, fill) >= 4.5,
+                    "dark {dark}: {c} tile text {:.2}",
+                    crate::theme::contrast_ratio(text, fill)
+                );
             }
-            assert!(contrast(t.text_dark, t.accent) >= 4.5, "dark {dark}: selected text {:.2}", contrast(t.text_dark, t.accent));
+            let on = t.text_on(t.accent);
+            assert!(
+                crate::theme::contrast_ratio(on, t.accent) >= 4.5,
+                "dark {dark}: selected text {:.2}",
+                crate::theme::contrast_ratio(on, t.accent)
+            );
         }
-    }
-
-    fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
-        let l = |c: egui::Color32| {
-            let lin = |v: u8| {
-                let v = f32::from(v) / 255.0;
-                if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-        };
-        let (x, y) = (l(a), l(b));
-        (x.max(y) + 0.05) / (x.min(y) + 0.05)
     }
 }

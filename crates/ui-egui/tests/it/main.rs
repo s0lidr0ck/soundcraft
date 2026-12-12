@@ -46,6 +46,8 @@ mod palette;
 mod plugin_browser;
 mod plugin_default_reset;
 mod plugin_fine_sliders;
+mod plugin_manager;
+mod plugin_slot;
 mod plugin_window;
 mod pro_tools_keys;
 mod record_hint;
