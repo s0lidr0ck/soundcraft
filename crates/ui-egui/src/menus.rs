@@ -23,6 +23,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.undo_history", "Undo History", "Window > Undo History", None),
     ("window.plugins", "Plugin Manager", "Window > Plugin Manager", None),
     ("window.plugin_browser", "Plugin Browser", "Window > Plugin Browser", None),
+    ("ui.plugin_slot", "Insert Plugin", "", None),
     ("window.clip_list", "Clip List", "Window > Clip List", None),
     ("window.track_list", "Track List", "View > Other Displays > Track List", None),
     ("window.clip_list_view", "Clip List", "View > Other Displays > Clip List", None),
@@ -661,6 +662,29 @@ fn wants_dialog(id: &str) -> bool {
 }
 
 /// Handle UI-layer commands. Returns None when `id` is not a UI command.
+/// `ui.plugin_slot {track?, slot}` (track defaults to the selected one) opens the slot panel to fill that empty insert slot; `{value: false}` closes it.
+fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    if p.get("value").and_then(Value::as_bool) == Some(false) {
+        app.plugin_slot.slot = None;
+        app.ui.show_plugin_slot = false;
+        return Ok(json!({"value": false}));
+    }
+    let track = match p.get("track").and_then(Value::as_u64) {
+        Some(t) => soundcraft_model::TrackId(t),
+        None => *app.engine.target_tracks().first().ok_or("ui.plugin_slot: `track` required (no track is selected)")?,
+    };
+    let slot = p.get("slot").and_then(Value::as_u64).and_then(|s| usize::try_from(s).ok()).ok_or("ui.plugin_slot: `slot` required")?;
+    let t = app.engine.session().track(track).ok_or_else(|| format!("ui.plugin_slot: no track {}", track.0))?;
+    if slot >= soundcraft_model::INSERT_SLOTS {
+        return Err(format!("ui.plugin_slot: slot {slot} is out of range (0–{})", soundcraft_model::INSERT_SLOTS - 1));
+    }
+    if t.mixer.inserts.get(slot).is_some_and(Option::is_some) {
+        return Err(format!("ui.plugin_slot: slot {slot} on {} is not empty", t.name));
+    }
+    crate::plugin_slot::SlotPanel::open_for(app, track, slot);
+    Ok(json!({"value": true, "track": track.0, "slot": slot}))
+}
+
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id == "ui.agent_settings" {
         return Some(agent_settings(app, p));
@@ -673,6 +697,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     }
     if let Some(v) = crate::extra_windows::run(app, id, p) {
         return Some(Ok(v));
+    }
+    if id == "ui.plugin_slot" {
+        return Some(plugin_slot_command(app, p));
     }
     if id == "ui.audio_device" {
         return Some(crate::windows::audio_device_command(app, p));
@@ -839,6 +866,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.show_undo_history = false;
             app.ui.show_plugins = false;
             app.ui.show_plugin_browser = false;
+            app.ui.show_plugin_slot = false;
             app.ui.show_session_info = false;
             app.ui.show_audio_health = false;
             app.ui.show_preferences = false;

@@ -117,6 +117,9 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
             used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None);
         }
     }
+    if resp.clicked() && ins.is_none() {
+        crate::plugin_slot::SlotPanel::open_for(app, id, slot);
+    }
     if resp.clicked() && ins.is_some() {
         if ui.input(|i| i.modifiers.command) {
             let _ = app.run("mix.insert_bypass", json!({"track": id.0, "slot": slot}));
@@ -126,8 +129,12 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     }
     let cmd = if ui.ctx().os().is_mac() { "⌘" } else { "Ctrl+" };
     let tip = format!("{name}: click to open · {cmd}click to bypass · right-click to change");
-    let menu_resp = if ins.is_none() { resp.clone() } else { resp.clone().on_hover_text(tip) };
-    let popup = if ins.is_none() { egui::Popup::menu(&menu_resp) } else { egui::Popup::context_menu(&menu_resp) };
+    let menu_resp = if ins.is_none() {
+        resp.clone().on_hover_text(crate::localization::text("click to choose a plugin · right-click for the quick menu"))
+    } else {
+        resp.clone().on_hover_text(tip)
+    };
+    let popup = egui::Popup::context_menu(&menu_resp);
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     popup.show(|ui| plugin_menu(app, ui, id, slot, ins.is_some()));
 }

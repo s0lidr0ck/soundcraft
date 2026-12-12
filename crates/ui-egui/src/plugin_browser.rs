@@ -41,17 +41,17 @@ pub enum Side {
 
 /// One plugin as `plugins.list` gave it.
 #[derive(Debug, Clone, PartialEq)]
-struct Plugin {
-    id: String,
-    name: String,
-    vendor: String,
-    format: String,
+pub(crate) struct Plugin {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) vendor: String,
+    pub(crate) format: String,
     kind: String,
-    category: String,
-    favorite: bool,
-    hidden: bool,
+    pub(crate) category: String,
+    pub(crate) favorite: bool,
+    pub(crate) hidden: bool,
     /// Lower-cased name, maker and category, for the search.
-    haystack: String,
+    pub(crate) haystack: String,
 }
 
 impl Plugin {
@@ -73,12 +73,12 @@ impl Plugin {
         })
     }
 
-    fn instrument(&self) -> bool {
+    pub(crate) fn instrument(&self) -> bool {
         self.kind == "instrument"
     }
 
     /// The details line: maker, format and category.
-    fn details(&self) -> String {
+    pub(crate) fn details(&self) -> String {
         crate::localized_format!(
             "{vendor} · {format} · {category}",
             vendor = self.vendor,
@@ -107,12 +107,12 @@ pub struct PluginBrowser {
     pub side: Side,
     pub search: String,
     /// Every plugin listed, hidden ones too.
-    plugins: Arc<Vec<Plugin>>,
+    pub(crate) plugins: Arc<Vec<Plugin>>,
     /// Plugin ids inserted lately, newest first.
-    recent: Arc<Vec<String>>,
+    pub(crate) recent: Arc<Vec<String>>,
     /// The user's presets per plugin id, by name.
-    presets: Arc<BTreeMap<String, Vec<String>>>,
-    stale: bool,
+    pub(crate) presets: Arc<BTreeMap<String, Vec<String>>>,
+    pub(crate) stale: bool,
     /// Whether every mark shown is in the user's settings file.
     saved: bool,
     reads: u64,
@@ -177,7 +177,7 @@ const CATEGORIES: [&str; 10] = ["eq", "dynamics", "reverb", "delay", "modulation
 
 /// A category's colour: a strong hue per category, so it reads at a glance, set a little into the theme's panel
 /// colour so it sits in either theme.
-fn tint(t: &Tokens, category: &str) -> Color32 {
+pub(crate) fn tint(t: &Tokens, category: &str) -> Color32 {
     let i = CATEGORIES.iter().position(|c| *c == category).unwrap_or(CATEGORIES.len() - 1);
     let hue = (i as f32 * 0.137 + 0.58).fract();
     let colour: Color32 = egui::ecolor::Hsva::new(hue, 0.7, 0.72, 1.0).into();
@@ -197,7 +197,7 @@ fn run_noted(app: &mut SoundApp, id: &str, params: Value) -> (Result<Value, Stri
 }
 
 /// Read the plugins, the recent list and the user's preset names when the list went stale.
-fn refresh(app: &mut SoundApp) {
+pub(crate) fn refresh(app: &mut SoundApp) {
     if !app.plugin_browser.stale {
         return;
     }
@@ -293,19 +293,20 @@ fn destination(app: &SoundApp, instrument: bool) -> Option<String> {
 }
 
 /// An insert slot's letter, as the mixer shows it.
-fn slot_letter(slot: usize) -> String {
+pub(crate) fn slot_letter(slot: usize) -> String {
     u8::try_from(slot).ok().filter(|s| *s < 26).map_or_else(|| (slot + 1).to_string(), |s| char::from(b'A' + s).to_string())
 }
 
 /// Insert the plugin (with a preset applied, when one is given) on the slot the browser was opened for, else on the
 /// selected track: an effect in its first free insert, an instrument as the track's instrument. The result, or why
 /// not, goes to the live region and the status line.
-fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) {
+/// Returns whether the plugin went in.
+pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) -> bool {
     let instrument = plugin.instrument();
     if preset.is_some() && instrument {
         app.plugin_browser.note =
             crate::localization::text("Presets for instruments aren't supported yet: the engine applies presets to inserts only.").to_string();
-        return;
+        return false;
     }
     let command = if instrument { "mix.instrument" } else { "mix.insert" };
     let params = match (app.plugin_browser.target, instrument) {
@@ -315,7 +316,7 @@ fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) {
             let why = if instrument { "an instrument goes in an instrument slot" } else { "an effect goes in an insert slot" };
             app.plugin_browser.note =
                 crate::localized_format!("{plugin} not inserted: {why}", plugin = plugin.name, why = crate::localization::text(why));
-            return;
+            return false;
         }
         (None, _) => json!({"plugin": plugin.id}),
     };
@@ -324,7 +325,7 @@ fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) {
         Err(e) => {
             app.plugin_browser.note =
                 crate::localized_format!("{plugin} not inserted: {e}", plugin = plugin.name, e = crate::localization::error_text(&e));
-            return;
+            return false;
         }
     };
     let track = v["track"].as_u64().map(soundcraft_model::TrackId).or_else(|| app.engine.target_tracks().first().copied());
@@ -351,6 +352,7 @@ fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) {
     app.plugin_browser.note = note;
     // The slot is filled: the next pick goes to the selected track again.
     app.plugin_browser.target = None;
+    true
 }
 
 /// The stored name of the factory default, as the insert's preset menu stores it.
@@ -390,7 +392,7 @@ fn on_destination(app: &SoundApp, plugin: &str) -> Option<(soundcraft_model::Tra
 }
 
 /// Toggle a mark and read the list again.
-fn mark(app: &mut SoundApp, plugin: &Plugin, command: &str) {
+pub(crate) fn mark(app: &mut SoundApp, plugin: &Plugin, command: &str) {
     let (result, warnings) = run_noted(app, command, json!({"plugin": plugin.id}));
     let (saved, now) = match result {
         Ok(v) => (v["saved"] == true, v[if command == "plugins.set_favorite" { "favorite" } else { "hidden" }] == true),

@@ -36,6 +36,7 @@ pub mod palette;
 pub mod panels;
 pub mod plugin_browser;
 pub mod plugin_manager;
+pub mod plugin_slot;
 pub mod preferences;
 pub mod shortcuts;
 pub mod theme;
@@ -118,6 +119,8 @@ pub struct UiState {
     pub show_plugins: bool,
     /// The Plugin Browser window.
     pub show_plugin_browser: bool,
+    /// The slot panel, filling an empty insert slot.
+    pub show_plugin_slot: bool,
     pub show_session_info: bool,
     pub show_audio_health: bool,
     pub show_about: bool,
@@ -210,6 +213,7 @@ impl Default for UiState {
             show_undo_history: false,
             show_plugins: false,
             show_plugin_browser: false,
+            show_plugin_slot: false,
             show_session_info: false,
             show_audio_health: false,
             show_about: false,
@@ -401,6 +405,7 @@ pub struct SoundApp {
     pub plugin_manager: plugin_manager::PluginManager,
     /// The Plugin Browser's filters, cards and keyboard place.
     pub plugin_browser: plugin_browser::PluginBrowser,
+    pub plugin_slot: plugin_slot::SlotPanel,
     /// The session path as of the last frame, and whether the recent list changed since the host
     /// last saved it (see `recent`).
     recent_seen: Option<String>,

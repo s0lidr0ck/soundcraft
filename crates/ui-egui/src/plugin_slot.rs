@@ -1,0 +1,626 @@
+//! The slot panel: a narrow window opened from an empty insert slot to fill it. From the top:
+//!
+//! - the track and slot it fills, and a close button;
+//! - a search over plugin names, makers, categories and preset names, and chips for Favorites, Recent and one effect
+//!   category;
+//! - Group by (Category, Maker or A–Z) and the view (a list, or a grid two tiles across), both kept per user through
+//!   `plugins.set_view`;
+//! - the plugins in their groups, each group with a header that folds it and its count;
+//! - Insert, and Full browser, which opens the Plugin Browser aimed at the same slot.
+//!
+//! It shares the Plugin Browser's list (read through `plugins.list` when either opens, never every frame), its marks
+//! and its insert. Only effects are offered: an insert slot takes no instrument.
+//!
+//! Keyboard: the search field has focus when the panel opens. Down moves into the plugins; the arrows move between
+//! them, Enter inserts, F marks a favorite, and Escape returns to the search. Results go to a live region.
+
+use crate::SoundApp;
+use crate::plugin_browser::{Plugin, Target, insert, mark, refresh, slot_letter, tint};
+use crate::plugin_manager::{category_label, chip, format_label};
+use crate::theme::{Tokens, bold, regular};
+use egui::{Color32, Key, Rect, Sense, Ui, pos2, vec2};
+use serde_json::json;
+use soundcraft_model::TrackId;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+/// How the plugins are grouped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Group {
+    #[default]
+    Category,
+    Maker,
+    Az,
+}
+
+impl Group {
+    const ALL: [Self; 3] = [Self::Maker, Self::Category, Self::Az];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Category => "category",
+            Self::Maker => "maker",
+            Self::Az => "az",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Category => "Category",
+            Self::Maker => "Maker",
+            Self::Az => "A–Z",
+        }
+    }
+}
+
+/// A list, or a grid two tiles across.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum View {
+    #[default]
+    List,
+    Grid,
+}
+
+/// The panel's state. The grouping and view are the user's, read from `plugins.settings` when it opens.
+#[derive(Debug, Clone, Default)]
+pub struct SlotPanel {
+    /// The slot being filled.
+    pub slot: Option<(TrackId, usize)>,
+    pub search: String,
+    pub favorites: bool,
+    pub recent: bool,
+    /// One effect category, by catalog id.
+    pub category: Option<String>,
+    pub group: Group,
+    pub view: View,
+    /// Groups folded shut, by title.
+    folded: BTreeSet<String>,
+    /// The selected plugin's id, and the preset line picked under it.
+    pub selected: Option<String>,
+    selected_preset: Option<String>,
+    focus_search: bool,
+    /// The last result or warning, read out by the live region.
+    pub note: String,
+}
+
+impl SlotPanel {
+    /// Open the panel to fill a slot: read the list and the user's grouping and view, and put the keyboard in the
+    /// search field.
+    pub fn open_for(app: &mut SoundApp, track: TrackId, slot: usize) {
+        let s = &mut app.plugin_slot;
+        s.slot = Some((track, slot));
+        s.selected = None;
+        s.selected_preset = None;
+        s.note.clear();
+        s.focus_search = true;
+        app.plugin_browser.stale = true;
+        if let Ok(v) = app.run("plugins.settings", json!({})) {
+            let s = &mut app.plugin_slot;
+            s.group = match v["views"]["slot_group"].as_str() {
+                Some("maker") => Group::Maker,
+                Some("az") => Group::Az,
+                _ => Group::Category,
+            };
+            s.view = if v["views"]["slot_view"] == "grid" { View::Grid } else { View::List };
+        }
+        app.ui.show_plugin_slot = true;
+    }
+}
+
+/// The search field's id.
+pub fn search_id() -> egui::Id {
+    egui::Id::unique("soundcraft-plugin-slot-search")
+}
+
+/// A plugin's (or a preset line's) id in the panel.
+pub fn item_id(plugin: &str, preset: Option<&str>) -> egui::Id {
+    egui::Id::unique(("soundcraft-plugin-slot-item", plugin, preset))
+}
+
+/// One group: its title and its plugins (by index into the shared list), each with the presets the search matched.
+struct Section {
+    title: String,
+    items: Vec<(usize, Vec<String>)>,
+}
+
+/// The effects the chips and the search let through, grouped.
+fn sections(s: &SlotPanel, plugins: &[Plugin], recent: &[String], presets: &std::collections::BTreeMap<String, Vec<String>>) -> Vec<Section> {
+    let needle = s.search.trim().to_lowercase();
+    let mut kept: Vec<(usize, Vec<String>)> = Vec::new();
+    for (i, p) in plugins.iter().enumerate() {
+        if p.hidden || p.instrument() {
+            continue;
+        }
+        if (s.favorites && !p.favorite) || (s.recent && !recent.contains(&p.id)) || s.category.as_ref().is_some_and(|c| c != &p.category) {
+            continue;
+        }
+        let matched: Vec<String> = if needle.is_empty() {
+            Vec::new()
+        } else {
+            presets.get(&p.id).into_iter().flatten().filter(|n| n.to_lowercase().contains(&needle)).cloned().collect()
+        };
+        if needle.is_empty() || p.haystack.contains(&needle) || !matched.is_empty() {
+            kept.push((i, matched));
+        }
+    }
+    let title = |p: &Plugin| match s.group {
+        Group::Category => crate::localization::text(category_label(&p.category)).to_string(),
+        Group::Maker => p.vendor.clone(),
+        Group::Az => p.name.chars().next().filter(char::is_ascii_alphabetic).map_or_else(|| "#".to_string(), |c| c.to_ascii_uppercase().to_string()),
+    };
+    let mut out: Vec<Section> = Vec::new();
+    for (i, matched) in kept {
+        let t = title(&plugins[i]);
+        match out.iter_mut().find(|g| g.title == t) {
+            Some(g) => g.items.push((i, matched)),
+            None => out.push(Section { title: t, items: vec![(i, matched)] }),
+        }
+    }
+    out.sort_by_cached_key(|g| g.title.to_lowercase());
+    out
+}
+
+/// What the panel asked for this frame, done once it is drawn.
+enum Ask {
+    Select(usize, Option<String>),
+    Insert(usize, Option<String>),
+    Favorite(usize),
+    Group(Group),
+    View(View),
+    Fold(String),
+    FullBrowser,
+    Close,
+}
+
+/// The panel's contents.
+pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
+    let t = Tokens::current();
+    let Some((track, slot)) = app.plugin_slot.slot else {
+        ui.label(egui::RichText::new(crate::localization::text("Open this panel from an empty insert slot.")).color(t.text_dim));
+        return;
+    };
+    refresh(app);
+    let mut asks: Vec<Ask> = Vec::new();
+    let rect = ui.available_rect_before_wrap();
+    let header = Rect::from_min_size(rect.min, vec2(rect.width(), 40.0));
+    let footer = Rect::from_min_max(pos2(rect.min.x, rect.max.y - 52.0), rect.max);
+    let body = Rect::from_min_max(pos2(rect.min.x, header.max.y), pos2(rect.max.x, footer.min.y));
+    let p = ui.painter();
+    p.rect_filled(header, 0.0, t.panel_bg2);
+    p.hline(rect.x_range(), header.max.y, egui::Stroke::new(1.0, t.border));
+    p.rect_filled(footer, 0.0, t.panel_bg2);
+    p.hline(rect.x_range(), footer.min.y, egui::Stroke::new(1.0, t.border));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(header.shrink2(vec2(12.0, 4.0))), |ui| title_bar(app, ui, &t, track, slot, &mut asks));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(body.shrink2(vec2(12.0, 10.0))), |ui| contents(app, ui, &t, &mut asks));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(footer.shrink2(vec2(12.0, 10.0))), |ui| buttons(app, ui, &t, &mut asks));
+    ui.allocate_rect(rect, Sense::hover());
+    for ask in asks {
+        act(app, ask);
+    }
+}
+
+/// The slot being filled, and the close button.
+fn title_bar(app: &SoundApp, ui: &mut Ui, t: &Tokens, track: TrackId, slot: usize, asks: &mut Vec<Ask>) {
+    let name = app.engine.session().track(track).map(|t| t.name.clone()).unwrap_or_default();
+    ui.horizontal_centered(|ui| {
+        ui.label(egui::RichText::new(&name).font(bold(13.0)).color(t.text));
+        let where_ = crate::localized_format!("· Insert {slot}", slot = slot_letter(slot));
+        ui.label(egui::RichText::new(where_).font(regular(13.0)).color(t.text_dim));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let close = ui.add(egui::Button::new(egui::RichText::new("×").font(regular(18.0))).frame(false).min_size(vec2(32.0, 32.0)));
+            close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localization::text("Close")));
+            if close.clicked() {
+                asks.push(Ask::Close);
+            }
+        });
+    });
+}
+
+/// A segmented switch: each choice a radio button, the chosen one filled.
+fn segment(ui: &mut Ui, t: &Tokens, label: &str, on: bool, icon: Option<View>) -> egui::Response {
+    let size = if icon.is_some() {
+        vec2(30.0, 24.0)
+    } else {
+        vec2(ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), regular(12.0), t.text).size().x) + 20.0, 24.0)
+    };
+    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+    let (fill, fg) = if on {
+        (t.accent, t.text_dark)
+    } else if resp.hovered() {
+        (t.button_hi, t.text)
+    } else {
+        (Color32::TRANSPARENT, t.text)
+    };
+    ui.painter().rect_filled(r, 4.0, fill);
+    match icon {
+        Some(View::List) => {
+            for k in 0..3 {
+                let y = r.center().y - 4.0 + k as f32 * 4.0;
+                ui.painter().hline(r.center().x - 6.0..=r.center().x + 6.0, y, egui::Stroke::new(1.6, fg));
+            }
+        }
+        Some(View::Grid) => {
+            for (dx, dy) in [(-3.5, -3.5), (3.5, -3.5), (-3.5, 3.5), (3.5, 3.5)] {
+                let c = r.center() + vec2(dx, dy);
+                ui.painter().rect_stroke(Rect::from_center_size(c, vec2(5.0, 5.0)), 1.0, egui::Stroke::new(1.4, fg), egui::StrokeKind::Middle);
+            }
+        }
+        None => {
+            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label, regular(12.0), fg);
+        }
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, label));
+    resp
+}
+
+/// The search, the chips, the switches and the grouped plugins.
+fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
+    ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
+    let field = egui::TextEdit::singleline(&mut app.plugin_slot.search)
+        .id(search_id())
+        .hint_text(crate::localization::text("Search plugins and presets"))
+        .desired_width(f32::INFINITY);
+    let search = crate::widgets::named_text_field(ui.add(field), crate::localization::text("Search plugins and presets"));
+    if std::mem::take(&mut app.plugin_slot.focus_search) {
+        search.request_focus();
+    }
+    let plugins = Arc::clone(&app.plugin_browser.plugins);
+    let recent = Arc::clone(&app.plugin_browser.recent);
+    let presets = Arc::clone(&app.plugin_browser.presets);
+    let s = &mut app.plugin_slot;
+    ui.horizontal(|ui| {
+        if chip(ui, t, &format!("★ {}", crate::localization::text("Favorites")), s.favorites) {
+            s.favorites = !s.favorites;
+        }
+        if chip(ui, t, crate::localization::text("Recent"), s.recent) {
+            s.recent = !s.recent;
+        }
+        let shown = s
+            .category
+            .as_deref()
+            .map_or_else(|| crate::localization::text("Effects").to_string(), |c| crate::localization::text(category_label(c)).to_string());
+        let mut categories: Vec<&str> = plugins.iter().filter(|p| !p.hidden && !p.instrument()).map(|p| p.category.as_str()).collect();
+        categories.sort_unstable();
+        categories.dedup();
+        egui::ComboBox::from_id_salt("soundcraft-plugin-slot-category").selected_text(shown).show_ui(ui, |ui| {
+            ui.selectable_value(&mut s.category, None, crate::localization::text("All effects"));
+            for c in categories {
+                ui.selectable_value(&mut s.category, Some(c.to_string()), crate::localization::text(category_label(c)));
+            }
+        });
+    });
+    let (group, view) = (s.group, s.view);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
+        ui.label(egui::RichText::new(crate::localization::text("Group by")).font(regular(11.5)).color(t.text_dim));
+        egui::Frame::new().fill(t.panel_bg2).corner_radius(6.0).inner_margin(2.0).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for g in Group::ALL {
+                    if segment(ui, t, crate::localization::text(g.label()), group == g, None).clicked() {
+                        asks.push(Ask::Group(g));
+                    }
+                }
+            });
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            egui::Frame::new().fill(t.panel_bg2).corner_radius(6.0).inner_margin(2.0).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // Laid out right to left inside: Grid first puts List on the left.
+                    if segment(ui, t, crate::localization::text("Grid view"), view == View::Grid, Some(View::Grid)).clicked() {
+                        asks.push(Ask::View(View::Grid));
+                    }
+                    if segment(ui, t, crate::localization::text("List view"), view == View::List, Some(View::List)).clicked() {
+                        asks.push(Ask::View(View::List));
+                    }
+                });
+            });
+        });
+    });
+
+    // The live region: results and warnings are read out when they change.
+    let note = ui.label(egui::RichText::new(app.plugin_slot.note.as_str()).color(t.text_dim).font(regular(11.0)));
+    ui.ctx().accesskit_node_builder(note.id, |node| node.set_live(egui::accesskit::Live::Polite));
+    ui.painter().hline(ui.max_rect().x_range(), ui.cursor().min.y - 4.0, egui::Stroke::new(1.0, t.border));
+
+    let s = &app.plugin_slot;
+    let groups = sections(s, &plugins, &recent, &presets);
+    if groups.is_empty() {
+        let why = if s.recent { "Recently inserted plugins aren't recorded yet." } else { "No plugins match." };
+        ui.label(egui::RichText::new(crate::localization::text(why)).color(t.text_dim));
+    }
+    // The items in the order the keyboard walks them.
+    let order: Vec<(usize, Option<String>)> = groups
+        .iter()
+        .filter(|g| !s.folded.contains(&g.title))
+        .flat_map(|g| {
+            g.items.iter().flat_map(move |(i, presets)| {
+                std::iter::once((*i, None)).chain(if s.view == View::List {
+                    presets.iter().map(|n| (*i, Some(n.clone()))).collect()
+                } else {
+                    Vec::new()
+                })
+            })
+        })
+        .collect();
+    let selected_at = order.iter().position(|(i, pr)| Some(&plugins[*i].id) == s.selected.as_ref() && pr == &s.selected_preset);
+    let focused = ui.ctx().memory(|m| order.iter().position(|(i, pr)| m.has_focus(item_id(&plugins[*i].id, pr.as_deref()))));
+    let (down, enter, f, esc) =
+        ui.input(|i| (i.key_pressed(Key::ArrowDown), i.key_pressed(Key::Enter), i.key_pressed(Key::F), i.key_pressed(Key::Escape)));
+    let mut want = None;
+    if search.has_focus() && down && !order.is_empty() {
+        want = Some(selected_at.unwrap_or(0));
+        asks.push(Ask::Select(order[want.unwrap_or(0)].0, order[want.unwrap_or(0)].1.clone()));
+    }
+    if let Some(at) = focused {
+        let (i, pr) = &order[at];
+        if Some(at) != selected_at {
+            asks.push(Ask::Select(*i, pr.clone()));
+        } else if enter {
+            asks.push(Ask::Insert(*i, pr.clone()));
+        } else if f {
+            asks.push(Ask::Favorite(*i));
+        } else if esc {
+            app.plugin_slot.focus_search = true;
+        }
+    }
+    let s = &app.plugin_slot;
+    let want = want.map(|w| item_id(&plugins[order[w].0].id, order[w].1.as_deref()));
+    let mut cx = Cx { t, s, want, asks };
+    egui::ScrollArea::vertical().id_salt("soundcraft-plugin-slot-list").auto_shrink([false, false]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        for g in &groups {
+            let open = !s.folded.contains(&g.title);
+            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+            let count = crate::localized_format!("· {n}", n = g.items.len());
+            let p = ui.painter();
+            // The fold arrow, drawn: pointing down when the group is open, right when folded.
+            let c = pos2(r.min.x + 5.0, r.max.y - 9.0);
+            let arrow = if open {
+                vec![c + vec2(-4.0, -2.5), c + vec2(4.0, -2.5), c + vec2(0.0, 3.0)]
+            } else {
+                vec![c + vec2(-2.5, -4.0), c + vec2(3.0, 0.0), c + vec2(-2.5, 4.0)]
+            };
+            p.add(egui::Shape::convex_polygon(arrow, t.text_dim, egui::Stroke::NONE));
+            let title = p.text(pos2(r.min.x + 14.0, r.max.y - 9.0), egui::Align2::LEFT_CENTER, g.title.to_uppercase(), bold(11.0), t.text_dim);
+            p.text(pos2(title.max.x + 6.0, r.max.y - 9.0), egui::Align2::LEFT_CENTER, count, regular(11.0), t.text_dim);
+            if resp.has_focus() {
+                p.rect_stroke(r, 2.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+            }
+            let spoken = crate::localized_format!("{group}, {n} plugins", group = g.title, n = g.items.len());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &spoken));
+            let _ = ui.ctx().accesskit_node_builder(resp.id, |node| node.set_expanded(open));
+            if resp.clicked() {
+                cx.asks.push(Ask::Fold(g.title.clone()));
+            }
+            if !open {
+                continue;
+            }
+            ui.add_space(4.0);
+            match s.view {
+                View::List => {
+                    for (i, matched) in &g.items {
+                        let p = &plugins[*i];
+                        let sub = if s.group == Group::Maker {
+                            crate::localization::text(category_label(&p.category)).to_string()
+                        } else {
+                            p.vendor.clone()
+                        };
+                        row(ui, &mut cx, p, *i, None, &sub);
+                        for name in matched {
+                            row(ui, &mut cx, p, *i, Some(name), "");
+                        }
+                    }
+                }
+                View::Grid => {
+                    for pair in g.items.chunks(2) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                            let w = (ui.available_width() - 8.0) / 2.0;
+                            for (i, _) in pair {
+                                tile(ui, &mut cx, &plugins[*i], *i, w);
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Clicks and keys shared by a list row and a grid tile.
+fn pointer(resp: &egui::Response, i: usize, preset: Option<&str>, star: Option<Rect>, asks: &mut Vec<Ask>) {
+    let on_star = star.is_some_and(|s| resp.clicked() && resp.interact_pointer_pos().is_some_and(|pos| s.contains(pos)));
+    if on_star {
+        asks.push(Ask::Favorite(i));
+    } else if resp.double_clicked() {
+        asks.push(Ask::Insert(i, preset.map(str::to_string)));
+    } else if resp.clicked() {
+        asks.push(Ask::Select(i, preset.map(str::to_string)));
+    }
+}
+
+/// What a screen reader hears for a plugin or a preset line.
+fn spoken(p: &Plugin, preset: Option<&str>) -> String {
+    match preset {
+        Some(preset) => crate::localized_format!("{plugin} preset {preset}, {details}", plugin = p.name, preset = preset, details = p.details()),
+        None if p.favorite => crate::localized_format!("{plugin}, {details}, favorite", plugin = p.name, details = p.details()),
+        None => crate::localized_format!("{plugin}, {details}", plugin = p.name, details = p.details()),
+    }
+}
+
+/// What a row or tile needs from the panel: the theme, the state, the item the keyboard asked for, and the asks.
+struct Cx<'a> {
+    t: &'a Tokens,
+    s: &'a SlotPanel,
+    want: Option<egui::Id>,
+    asks: &'a mut Vec<Ask>,
+}
+
+/// A list row: the category swatch, the name and the maker (or category); a preset line instead names the preset.
+fn row(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, preset: Option<&str>, sub: &str) {
+    let (t, s, want) = (cx.t, cx.s, cx.want);
+    let id = item_id(&p.id, preset);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), if preset.is_some() { 26.0 } else { 32.0 }), Sense::hover());
+    let resp = ui.interact(r, id, Sense::click());
+    if want == Some(id) {
+        resp.request_focus();
+        resp.scroll_to_me(None);
+    }
+    let on = s.selected.as_ref() == Some(&p.id) && s.selected_preset.as_deref() == preset;
+    let (fg, dim) = if on { (t.text_dark, t.text_dark) } else { (t.text, t.text_dim) };
+    if on {
+        ui.painter().rect_filled(r, 4.0, t.accent);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(r, 4.0, t.button_hi);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(r.shrink(1.0), 4.0, egui::Stroke::new(1.5, if on { t.text_dark } else { t.accent }), egui::StrokeKind::Inside);
+    }
+    let painter = ui.painter().with_clip_rect(r);
+    match preset {
+        None => {
+            let swatch = Rect::from_center_size(pos2(r.min.x + 13.0, r.center().y), vec2(10.0, 10.0));
+            painter.rect_filled(swatch, 2.0, tint(t, &p.category));
+            let sub_rect = painter.text(pos2(r.max.x - 8.0, r.center().y), egui::Align2::RIGHT_CENTER, sub, regular(12.0), dim);
+            ui.painter().with_clip_rect(Rect::from_min_max(r.min, pos2(sub_rect.min.x - 8.0, r.max.y))).text(
+                pos2(swatch.max.x + 8.0, r.center().y),
+                egui::Align2::LEFT_CENTER,
+                &p.name,
+                bold(12.5),
+                fg,
+            );
+        }
+        Some(name) => {
+            let label = crate::localized_format!("· preset: {preset}", preset = name);
+            painter.text(pos2(r.min.x + 26.0, r.center().y), egui::Align2::LEFT_CENTER, label, regular(12.0), dim);
+        }
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, on, spoken(p, preset)));
+    pointer(&resp, i, preset, None, cx.asks);
+}
+
+/// A grid tile: a block in the category's colour with the favorite star and the format, then the name and maker.
+fn tile(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, width: f32) {
+    let (t, s, want) = (cx.t, cx.s, cx.want);
+    let id = item_id(&p.id, None);
+    let (r, _) = ui.allocate_exact_size(vec2(width, 112.0), Sense::hover());
+    let resp = ui.interact(r, id, Sense::click());
+    if want == Some(id) {
+        resp.request_focus();
+        resp.scroll_to_me(None);
+    }
+    let on = s.selected.as_ref() == Some(&p.id) && s.selected_preset.is_none();
+    let block = Rect::from_min_size(r.min, vec2(width, 72.0));
+    let painter = ui.painter();
+    painter.rect_filled(block, 6.0, tint(t, &p.category));
+    if on {
+        painter.rect_stroke(block, 6.0, egui::Stroke::new(2.5, t.accent), egui::StrokeKind::Outside);
+    } else if resp.hovered() {
+        painter.rect_stroke(block, 6.0, egui::Stroke::new(1.5, t.button_hi), egui::StrokeKind::Outside);
+    }
+    if resp.has_focus() {
+        painter.rect_stroke(block.expand(3.0), 8.0, egui::Stroke::new(1.5, t.text), egui::StrokeKind::Outside);
+    }
+    let star = Rect::from_center_size(pos2(block.max.x - 12.0, block.min.y + 12.0), vec2(22.0, 22.0));
+    let star_colour = if p.favorite { Color32::from_rgb(255, 214, 92) } else { Color32::from_white_alpha(150) };
+    painter.text(star.center(), egui::Align2::CENTER_CENTER, if p.favorite { "★" } else { "☆" }, regular(15.0), star_colour);
+    let badge_text = crate::localization::text(format_label(&p.format)).to_uppercase();
+    let g = painter.layout_no_wrap(badge_text, bold(10.0), Color32::WHITE);
+    let badge = Rect::from_min_size(pos2(block.min.x + 6.0, block.max.y - 6.0 - g.size().y - 2.0), g.size() + vec2(10.0, 2.0));
+    painter.rect_filled(badge, 3.0, Color32::from_rgba_unmultiplied(20, 21, 24, 220));
+    painter.galley(badge.min + vec2(5.0, 1.0), g, Color32::WHITE);
+    let text = ui.painter().with_clip_rect(Rect::from_min_max(pos2(r.min.x, block.max.y), r.max));
+    text.text(pos2(r.min.x, block.max.y + 14.0), egui::Align2::LEFT_CENTER, &p.name, bold(12.5), t.text);
+    let sub = if s.group == Group::Maker { crate::localization::text(category_label(&p.category)).to_string() } else { p.vendor.clone() };
+    text.text(pos2(r.min.x, block.max.y + 31.0), egui::Align2::LEFT_CENTER, sub, regular(11.5), t.text_dim);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, on, spoken(p, None)));
+    pointer(&resp, i, None, Some(star), cx.asks);
+}
+
+/// Insert and Full browser.
+fn buttons(app: &SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
+    let s = &app.plugin_slot;
+    let picked = s.selected.as_ref().and_then(|id| app.plugin_browser.plugins.iter().position(|p| &p.id == id));
+    ui.horizontal_centered(|ui| {
+        let full = egui::Button::new(crate::localization::text("Full browser")).min_size(vec2(0.0, 32.0));
+        let full_w = 110.0;
+        let label = egui::RichText::new(crate::localization::text("Insert")).font(bold(13.0)).color(t.text_dark);
+        let insert =
+            ui.add_enabled(picked.is_some(), egui::Button::new(label).fill(t.accent).min_size(vec2(ui.available_width() - full_w - 6.0, 32.0)));
+        if insert.clicked()
+            && let Some(i) = picked
+        {
+            asks.push(Ask::Insert(i, s.selected_preset.clone()));
+        }
+        if ui.add_sized(vec2(full_w, 32.0), full).clicked() {
+            asks.push(Ask::FullBrowser);
+        }
+    });
+}
+
+fn act(app: &mut SoundApp, ask: Ask) {
+    let plugins = Arc::clone(&app.plugin_browser.plugins);
+    match ask {
+        Ask::Select(i, preset) => {
+            app.plugin_slot.selected = plugins.get(i).map(|p| p.id.clone());
+            app.plugin_slot.selected_preset = preset;
+        }
+        Ask::Insert(i, preset) => {
+            let (Some(p), Some((track, slot))) = (plugins.get(i), app.plugin_slot.slot) else { return };
+            let before = app.plugin_browser.target.replace(Target::Insert(track, slot));
+            let done = insert(app, p, preset.as_deref());
+            app.plugin_slot.note = std::mem::take(&mut app.plugin_browser.note);
+            if done {
+                app.plugin_slot.slot = None;
+                app.ui.show_plugin_slot = false;
+            } else {
+                app.plugin_browser.target = before;
+            }
+        }
+        Ask::Favorite(i) => {
+            if let Some(p) = plugins.get(i) {
+                mark(app, p, "plugins.set_favorite");
+                app.plugin_slot.note = std::mem::take(&mut app.plugin_browser.note);
+            }
+        }
+        Ask::Group(g) => {
+            app.plugin_slot.group = g;
+            remember(app, "slot_group", g.id());
+        }
+        Ask::View(v) => {
+            app.plugin_slot.view = v;
+            remember(app, "slot_view", if v == View::Grid { "grid" } else { "list" });
+        }
+        Ask::Fold(title) => {
+            let folded = &mut app.plugin_slot.folded;
+            if !folded.remove(&title) {
+                folded.insert(title);
+            }
+        }
+        Ask::FullBrowser => {
+            if let Some((track, slot)) = app.plugin_slot.slot.take() {
+                app.plugin_browser.search = std::mem::take(&mut app.plugin_slot.search);
+                app.plugin_browser.open_for(Target::Insert(track, slot));
+                app.ui.show_plugin_browser = true;
+            }
+            app.ui.show_plugin_slot = false;
+        }
+        Ask::Close => {
+            app.plugin_slot.slot = None;
+            app.ui.show_plugin_slot = false;
+        }
+    }
+}
+
+/// Keep a view choice through the engine; say so when it holds for this run only.
+fn remember(app: &mut SoundApp, setting: &str, value: &str) {
+    match app.run("plugins.set_view", json!({"setting": setting, "value": value})) {
+        Ok(v) if v["saved"] == true => {}
+        Ok(_) => app.plugin_slot.note = crate::localization::text("This view is kept for this run only.").to_string(),
+        Err(e) => app.plugin_slot.note = crate::localization::error_text(&e),
+    }
+}
