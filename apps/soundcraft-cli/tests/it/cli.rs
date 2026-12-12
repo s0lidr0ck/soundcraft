@@ -402,8 +402,12 @@ fn mcp_roots_that_hold_the_settings_folder_keep_plugin_marks() {
         ("execute", serde_json::json!({"command": "plugins.list", "params": {"favorites": true}})),
         ("execute", serde_json::json!({"command": "plugins.set_hidden", "params": {"plugin": "room_reverb", "value": true}})),
     ];
-    let (success, stderr, replies) =
-        mcp_session_with(None, &[("SOUNDCRAFT_CONFIG_DIR", s)], &["--automation-read-root", s, "--automation-write-root", s], &calls);
+    let (success, stderr, replies) = mcp_session_with(
+        None,
+        &[("SOUNDCRAFT_CONFIG_DIR", s), ("SOUNDCRAFT_NO_PREFS", "0")],
+        &["--automation-read-root", s, "--automation-write-root", s],
+        &calls,
+    );
     assert!(success, "{stderr}");
     let listed: Value = serde_json::from_str(text(&replies[0])).unwrap();
     let favorites: Vec<&str> = listed["plugins"].as_array().unwrap().iter().filter_map(|p| p["id"].as_str()).collect();

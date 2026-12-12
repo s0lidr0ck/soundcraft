@@ -605,7 +605,7 @@ fn run_prints_the_engine_s_warnings_to_stderr() {
     let dir = sandbox("engine-warnings");
     std::fs::write(dir.join("plugins.json"), "{broken").unwrap();
     let out = Command::new(crate::common::soundcraft_cli_binary())
-        .env("SOUNDCRAFT_NO_PREFS", "1")
+        .env("SOUNDCRAFT_NO_PREFS", "0")
         .env("SOUNDCRAFT_CONFIG_DIR", &dir)
         .env_remove("SOUNDCRAFT_CONTROL_PORT")
         .current_dir(&dir)
