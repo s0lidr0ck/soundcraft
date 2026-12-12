@@ -324,13 +324,30 @@ fn resolve(path: &Path) -> Result<PathBuf, String> {
 /// device or object-manager path (`\\.\…`, `\\?\GLOBALROOT\…`, `\??\…`), read from its text
 /// alone, by Windows' rules; `shown` is the path as given, for the message. A local verbatim path
 /// (`\\?\C:\…`) passes. A network folder reached through a mapped drive letter passes too: the
-/// person mapped it, and its links resolve to the same share as a root on that drive.
+/// person mapped it, and its links resolve to the same share as a root on that drive. Any other
+/// path that starts with two separators is refused whatever the classifier makes of it, so a share
+/// path it calls invalid (a stream name, `\\host\share\a.wav:s`) is never looked up either.
 fn refuse_remote(path: &Path, shown: &Path) -> Result<(), String> {
-    match craft_docpath::classify(&path.to_string_lossy()) {
-        craft_docpath::PathKind::Network => Err(format!("automation path rejected: paths on another computer are not allowed: {}", shown.display())),
+    let text = path.to_string_lossy();
+    let network = || Err(format!("automation path rejected: paths on another computer are not allowed: {}", shown.display()));
+    match craft_docpath::classify(&text) {
+        craft_docpath::PathKind::Network => network(),
         craft_docpath::PathKind::Device => Err(format!("automation path rejected: device paths are not allowed: {}", shown.display())),
+        _ if starts_like_a_share(&text) && !is_local_verbatim(&text) => network(),
         _ => Ok(()),
     }
+}
+
+/// Two separators first (`\\…`, `//…`, mixed): Windows reads that as a share or a device.
+fn starts_like_a_share(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next().is_some_and(|c| c == '\\' || c == '/') && chars.next().is_some_and(|c| c == '\\' || c == '/')
+}
+
+/// `\\?\C:\…`: a verbatim path on a drive letter of this computer.
+fn is_local_verbatim(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() >= 6 && &b[..4] == br"\\?\" && b[4].is_ascii_alphabetic() && b[5] == b':'
 }
 
 /// Is `path` (resolved) `root` or inside it, component by component? Both come from
@@ -619,7 +636,13 @@ mod tests {
             let e = refuse_remote(Path::new(device), Path::new(device)).unwrap_err();
             assert!(e.contains("device paths"), "{device}: {e}");
         }
-        for local in [r"C:\work\a.wav", r"\\?\C:\work\a.wav", r"work\a.wav", "/home/me/a.wav", "a.wav", r"\work\a.wav"] {
+        // Paths the classifier calls invalid (a stream name) are still refused when they start
+        // like a share.
+        for remote in [r"\\host\share\a.wav:stream", "//host/share/a.wav:stream", r"\/host\share\a.wav:s", r"\\?\UNC\host\share\a.wav:s"] {
+            let e = refuse_remote(Path::new(remote), Path::new(remote)).unwrap_err();
+            assert!(e.contains("another computer"), "{remote}: {e}");
+        }
+        for local in [r"C:\work\a.wav", r"\\?\C:\work\a.wav", r"\\?\C:\work\a.wav:stream", r"work\a.wav", "/home/me/a.wav", "a.wav", r"\work\a.wav"] {
             assert_eq!(refuse_remote(Path::new(local), Path::new(local)), Ok(()), "{local}");
         }
     }
@@ -632,7 +655,12 @@ mod tests {
     fn windows_refuses_network_paths_before_looking_them_up() {
         let (base, roots) = folders("network");
         for access in [Access::Read, Access::Write] {
-            for path in [r"\\127.0.0.1\no-such-share\a.wav", "//127.0.0.1/no-such-share/a.wav", r"\\?\UNC\127.0.0.1\no-such-share\a.wav"] {
+            for path in [
+                r"\\127.0.0.1\no-such-share\a.wav",
+                "//127.0.0.1/no-such-share/a.wav",
+                r"\\?\UNC\127.0.0.1\no-such-share\a.wav",
+                r"\\127.0.0.1\no-such-share\a.wav:stream",
+            ] {
                 let e = roots.check(path, access).unwrap_err();
                 assert!(e.contains("another computer"), "{path}: {e}");
             }
