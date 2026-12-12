@@ -13,6 +13,9 @@
 //!   (`/work2` isn't inside `/work`), by the case the disk stores (links are resolved first, so a
 //!   differently cased spelling of a root still lands inside it).
 //! - Read and write access are separate: a root given alone grants only its own kind of access.
+//! - On Windows, a path on another computer (`\\host\share\…`) or a device path (`\\.\…`) is
+//!   refused from its text, before anything looks it up: looking up a network path connects to
+//!   that computer. A share reached through a mapped drive letter is a local path here.
 //!
 //! Roots are in force on a thread inside [`confine`], and in the whole process after
 //! [`confine_process`] (`soundcraft-cli mcp`), except inside [`unconfined`]. Without roots
@@ -260,7 +263,17 @@ fn resolve(path: &Path) -> Result<PathBuf, String> {
     if cfg!(windows) && path.components().any(|c| matches!(c, Component::Normal(n) if is_device_name(&n.to_string_lossy()))) {
         return Err(format!("automation path rejected: reserved device names are not allowed: {}", path.display()));
     }
+    // Before anything below touches the file system: on Windows, looking up a path on another
+    // computer opens a connection to it, which sends the user's sign-in response there.
+    if cfg!(windows) {
+        refuse_remote(path, path)?;
+    }
+    // Lexical on Windows (no file system call), so the result is checked the same way: a relative
+    // path made absolute against a working directory on a share lands on that share.
     let absolute = std::path::absolute(path).map_err(|e| format!("automation path rejected: cannot resolve {}: {e}", path.display()))?;
+    if cfg!(windows) {
+        refuse_remote(&absolute, path)?;
+    }
     // The names below the nearest existing folder, last first.
     let mut missing: Vec<OsString> = vec![];
     let mut at = absolute.as_path();
@@ -295,6 +308,19 @@ fn resolve(path: &Path) -> Result<PathBuf, String> {
                 return Err(format!("automation path rejected: cannot resolve {}: {e}", path.display()));
             }
         }
+    }
+}
+
+/// `Err` when `path` names another computer (`\\host\share`, `//host/share`, `\\?\UNC\…`) or a
+/// device or object-manager path (`\\.\…`, `\\?\GLOBALROOT\…`, `\??\…`), read from its text
+/// alone, by Windows' rules; `shown` is the path as given, for the message. A local verbatim path
+/// (`\\?\C:\…`) passes. A network folder reached through a mapped drive letter passes too: the
+/// person mapped it, and its links resolve to the same share as a root on that drive.
+fn refuse_remote(path: &Path, shown: &Path) -> Result<(), String> {
+    match craft_docpath::classify(&path.to_string_lossy()) {
+        craft_docpath::PathKind::Network => Err(format!("automation path rejected: paths on another computer are not allowed: {}", shown.display())),
+        craft_docpath::PathKind::Device => Err(format!("automation path rejected: device paths are not allowed: {}", shown.display())),
+        _ => Ok(()),
     }
 }
 
@@ -570,6 +596,40 @@ mod tests {
         assert!(r.is_err());
         assert_eq!(check_read(&outside), Ok(()), "restored after a panic");
         assert_eq!(confine(None, || check_read(&outside)), Ok(()));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Read from the text alone, on every platform (the check runs on Windows only).
+    #[test]
+    fn remote_and_device_paths_are_refused_lexically() {
+        for remote in [r"\\host\share\a.wav", "//host/share/a.wav", r"\\?\UNC\host\share\a.wav", r"\\host\share"] {
+            let e = refuse_remote(Path::new(remote), Path::new(remote)).unwrap_err();
+            assert!(e.contains("another computer"), "{remote}: {e}");
+        }
+        for device in [r"\\.\C:\a.wav", r"\\?\GLOBALROOT\Device\Mup\host\share\a.wav", r"\??\UNC\host\share\a.wav", r"\\.\pipe\x"] {
+            let e = refuse_remote(Path::new(device), Path::new(device)).unwrap_err();
+            assert!(e.contains("device paths"), "{device}: {e}");
+        }
+        for local in [r"C:\work\a.wav", r"\\?\C:\work\a.wav", r"work\a.wav", "/home/me/a.wav", "a.wav", r"\work\a.wav"] {
+            assert_eq!(refuse_remote(Path::new(local), Path::new(local)), Ok(()), "{local}");
+        }
+    }
+
+    /// A path on another computer is refused before it is looked up, with the reason, never with
+    /// the error a lookup gives ("cannot resolve"). `127.0.0.1` is this computer: the test reaches
+    /// no other host even where the check is missing.
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_network_paths_before_looking_them_up() {
+        let (base, roots) = folders("network");
+        for access in [Access::Read, Access::Write] {
+            for path in [r"\\127.0.0.1\no-such-share\a.wav", "//127.0.0.1/no-such-share/a.wav", r"\\?\UNC\127.0.0.1\no-such-share\a.wav"] {
+                let e = roots.check(path, access).unwrap_err();
+                assert!(e.contains("another computer"), "{path}: {e}");
+            }
+            let e = roots.check(r"\\?\GLOBALROOT\Device\Mup\127.0.0.1\no-such-share\a.wav", access).unwrap_err();
+            assert!(e.contains("device paths"), "{e}");
+        }
         let _ = std::fs::remove_dir_all(base);
     }
 

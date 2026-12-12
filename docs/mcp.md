@@ -138,8 +138,11 @@ works across the suite) keep the agent to the folders you give it:
   its nearest existing folder's links are followed and the rest must be plain names, so `..` below a
   folder that doesn't exist is refused, as is a link that leads nowhere (writing through it would
   create its target). The result is compared with the root by whole folder names: `/work2/x` is not
-  inside `/work`. On Windows case is ignored, UNC paths (`\\server\share\...`) are resolved like
-  drive-letter ones, and device names (`CON`, `NUL`, `COM1`...) are refused.
+  inside `/work`. On Windows case is ignored, and device names (`CON`, `NUL`, `COM1`...) are refused.
+  So are paths on another computer (`\\server\share\...`, `\\?\UNC\...`) and device paths
+  (`\\.\...`, `\\?\GLOBALROOT\...`), from their text, before anything looks them up: looking up a
+  network path connects to that computer. To work in a network folder, map it to a drive letter
+  and give paths on that drive.
 - A refused path is an ordinary tool error the agent can read and correct, for example
   `automation path rejected: outside the write root /work/project/out: /etc/x.wav` (with several,
   `outside the write roots /work/project/out, /tmp/scratch: ...`) or
