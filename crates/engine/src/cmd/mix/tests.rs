@@ -611,11 +611,18 @@ fn insert_on_many_tracks_uses_one_slot_and_reports_each_width() {
 fn insert_on_many_tracks_rejects_bad_targets_without_changes() {
     let mut e = many_track_session();
     let before = e.session().clone();
+    let undo_before = e.undo_history().len();
+    // `track` with `tracks` is ambiguous: neither target is guessed.
+    for tracks in [json!(["B"]), json!("all"), json!("selected")] {
+        let r = e.execute("mix.insert", &json!({"track": "A", "tracks": tracks, "slot": 0, "plugin": "compressor"}));
+        assert!(r.is_err(), "`track` with `tracks: {tracks}` was accepted: {r:?}");
+    }
     assert!(e.execute("mix.insert", &json!({"tracks": "some", "slot": 0, "plugin": "compressor"})).is_err());
     assert!(e.execute("mix.insert", &json!({"tracks": "all", "slot": 0, "plugin": "compressor", "params": {"nope": 1}})).is_err());
     e.session_mut().edit.selected_tracks.clear();
     assert!(e.execute("mix.insert", &json!({"tracks": "selected", "slot": 0, "plugin": "compressor"})).is_err());
     assert!(e.session().tracks.iter().zip(&before.tracks).all(|(a, b)| a.mixer.inserts == b.mixer.inserts));
+    assert_eq!(e.undo_history().len(), undo_before);
 }
 
 #[test]

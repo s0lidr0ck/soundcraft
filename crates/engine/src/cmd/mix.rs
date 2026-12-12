@@ -386,6 +386,10 @@ enum InsertTargets {
 fn insert_targets(e: &Engine, p: &Value) -> Result<InsertTargets> {
     const CMD: &str = "mix.insert";
     let s = e.session();
+    let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+    if given("track") && given("tracks") {
+        return Err(bad(CMD, "give `track` or `tracks`, not both"));
+    }
     match p.get("tracks") {
         None | Some(Value::Null) => tracks_required(e, CMD, p)?.first().copied().map(InsertTargets::One).ok_or_else(|| bad(CMD, "no track")),
         Some(Value::String(w)) => {
