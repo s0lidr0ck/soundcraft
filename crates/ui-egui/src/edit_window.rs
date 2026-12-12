@@ -136,26 +136,39 @@ pub(crate) fn main_area(app: &mut SoundApp, ui: &mut Ui) {
     crate::docking::minimum_body(ui, minimum, |ui| main_area_content(app, ui));
 }
 
-/// Lay out the Edit window: rulers, track headers and lanes, empty-area selection, overlays and both scrollbars.
-fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
-    let t = Tokens::current();
-    let full = ui.max_rect();
-    let rulers: Vec<String> = app.engine.session().edit.rulers.clone();
-    let mut rulers = rulers;
-    if app.engine.session().edit.flag("view.ruler.tempo_editor")
+/// The rulers shown, in order, with the tempo editor under the tempo ruler when it is open.
+fn edit_rulers(s: &soundcraft_model::Session) -> Vec<String> {
+    let mut rulers = s.edit.rulers.clone();
+    if s.edit.flag("view.ruler.tempo_editor")
         && let Some(i) = rulers.iter().position(|r| r == "tempo")
     {
         rulers.insert(i + 1, "tempo_editor".into());
     }
-    let cols = edit_columns(app.engine.session());
+    rulers
+}
+
+/// The track area inside the Edit window's body `full`: below the rulers and column titles, right of the track
+/// headers and columns, above the horizontal scrollbar. Read from the session, so it follows rulers and columns a
+/// command has just changed.
+pub(crate) fn track_area(s: &soundcraft_model::Session, full: Rect) -> Rect {
+    let cols = edit_columns(s);
     let titles_h = if cols.is_empty() { 0.0 } else { COLUMN_TITLES_H };
-    let rulers_h = rulers.iter().map(|r| ruler_height(r)).sum::<f32>() + 6.0 + titles_h;
+    let rulers_h = edit_rulers(s).iter().map(|r| ruler_height(r)).sum::<f32>() + 6.0 + titles_h;
     let hscroll_h = 14.0;
-    let head_w = track_header_width(app.engine.session());
-    let hw = head_w + cols.iter().map(|c| c.3).sum::<f32>();
-    let header = Rect::from_min_max(full.min, pos2(full.min.x + hw, full.max.y - hscroll_h));
-    let tl = Rect::from_min_max(pos2(full.min.x + hw, full.min.y + rulers_h), pos2(full.max.x - 12.0, full.max.y - hscroll_h));
-    let rulers_rect = Rect::from_min_max(pos2(full.min.x, full.min.y), pos2(full.max.x, full.min.y + rulers_h));
+    let hw = track_header_width(s) + cols.iter().map(|c| c.3).sum::<f32>();
+    Rect::from_min_max(pos2(full.min.x + hw, full.min.y + rulers_h), pos2(full.max.x - 12.0, full.max.y - hscroll_h))
+}
+
+/// Lay out the Edit window: rulers, track headers and lanes, empty-area selection, overlays and both scrollbars.
+fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
+    let t = Tokens::current();
+    let full = ui.max_rect();
+    let rulers = edit_rulers(app.engine.session());
+    let cols = edit_columns(app.engine.session());
+    let tl = track_area(app.engine.session(), full);
+    let header = Rect::from_min_max(full.min, pos2(tl.min.x, tl.max.y));
+    let rulers_rect = Rect::from_min_max(pos2(full.min.x, full.min.y), pos2(full.max.x, tl.min.y));
+    app.edit_layout.body = [full.min.x, full.min.y, full.max.x, full.max.y];
     app.edit_layout.timeline = [tl.min.x, tl.min.y, tl.max.x, tl.max.y];
     follow_zoom_toggle(app);
     ui.painter().rect_filled(full, 0.0, t.window_bg);
@@ -210,7 +223,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     overlay(app, ui, tl, Rect::from_min_max(pos2(tl.min.x, rulers_rect.min.y), tl.max));
     let _ = header;
     // Horizontal scrollbar.
-    let sb = Rect::from_min_max(pos2(tl.min.x, full.max.y - hscroll_h), pos2(tl.max.x, full.max.y));
+    let sb = Rect::from_min_max(pos2(tl.min.x, tl.max.y), pos2(tl.max.x, full.max.y));
     hscrollbar(app, ui, sb, tl);
     // Vertical scrollbar gutter.
     let vs = Rect::from_min_max(pos2(tl.max.x, tl.min.y), pos2(full.max.x, tl.max.y));

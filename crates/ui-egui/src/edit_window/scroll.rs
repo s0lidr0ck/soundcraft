@@ -1,4 +1,4 @@
-use super::layout::{GUTTER, gutters, track_height};
+use super::layout::{GUTTER, gutters, rect, track_height};
 use super::tracks::in_edit_window;
 use super::universe::content_end;
 use super::{Rect, Samples, Sense, SoundApp, Tokens, Track, TrackId, Ui, json, pos2, vec2};
@@ -96,9 +96,16 @@ pub fn zoom_toggle(app: &mut SoundApp) {
     zoom_toggle_to_track_area(app);
 }
 
-/// Zoom Toggle sized to the track area on screen, whatever modifiers are held (the menu item).
+/// Zoom Toggle sized to the track area on screen, whatever modifiers are held (the menu item). The track area is
+/// placed from the session as it is now, so rulers or columns a command changed since the last frame count.
 pub fn zoom_toggle_to_track_area(app: &mut SoundApp) {
-    let [x0, y0, x1, y1] = app.edit_layout.timeline;
+    let l = &app.edit_layout;
+    let [x0, y0, x1, y1] = if l.body == [0.0; 4] {
+        l.timeline
+    } else {
+        let tl = super::track_area(app.engine.session(), rect(l.body));
+        [tl.min.x, tl.min.y, tl.max.x, tl.max.y]
+    };
     let _ = app.run("view.zoom_toggle", json!({"width_px": x1 - x0, "height_px": y1 - y0}));
 }
 

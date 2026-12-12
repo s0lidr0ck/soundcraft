@@ -66,6 +66,9 @@ pub const RULER_H: f32 = 17.0;
 /// Geometry of the last frame, for hit testing and agents (`ui.inspect`).
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct EditLayout {
+    /// The Edit window's body the last frame laid out, from which [`super::track_area`] places the track area.
+    #[serde(skip)]
+    pub body: [f32; 4],
     pub timeline: [f32; 4],
     pub rows: Vec<(u64, [f32; 4])>,
     pub scroll_y: f32,

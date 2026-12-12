@@ -3119,6 +3119,30 @@ fn zoom_toggle_from_the_menu_fits_folders_inside_the_track_area() {
 }
 
 #[test]
+fn zoom_toggle_from_the_menu_fits_rulers_added_in_the_same_frame() {
+    let mut h = harness(4);
+    h.run_steps(2);
+    let rows = row_ids(&h);
+    h.state_mut().engine.session_mut().edit.selected_tracks = rows.to_vec();
+    let before = timeline(&h);
+    let ctx = h.ctx.clone();
+    // Both requests land before the next layout: the menu item must size to the track area under the new rulers.
+    for (method, params) in [
+        ("engine.execute", json!({"command": "view.ruler_all", "params": {}})),
+        ("ui.menu.invoke", json!({"id": "view.zoom_toggle", "path": "View > Zoom Toggle"})),
+    ] {
+        let (req, reply) = crate::control::ControlRequest::new(method, params);
+        crate::control::run_request(h.state_mut(), &ctx, &req);
+        assert_eq!(reply.try_recv().unwrap()["ok"], true, "{method}");
+    }
+    h.run_steps(3);
+    let tl = timeline(&h);
+    assert!(tl.min.y > before.min.y, "the rulers took room from the track area");
+    let last = row(&h, rows.len() - 1);
+    assert!(last.max.y <= tl.max.y + 0.5, "the last fitted row ends inside the smaller track area: {} vs {}", last.max.y, tl.max.y);
+}
+
+#[test]
 fn zoom_toggle_leaves_room_for_the_alternate_lanes_of_a_selected_track() {
     let mut h = harness(2);
     let s = h.state_mut().engine.session_mut();
