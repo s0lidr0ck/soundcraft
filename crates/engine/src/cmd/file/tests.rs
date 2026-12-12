@@ -539,7 +539,12 @@ fn a_compressed_import_too_long_for_memory_is_converted_to_a_file_played_from_di
     let flac = tone_flac(&dir, "long.flac");
     let rate = 48_000;
     let whole = crate::io::decode_import(&flac, rate).unwrap();
-    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), bit_depth: craft_audio::BitDepth::Float32, owner_only: false };
+    let large = crate::io::LargeImport {
+        dir: dir.join("Audio Files"),
+        bit_depth: craft_audio::BitDepth::Float32,
+        owner_only: false,
+        cancel: Default::default(),
+    };
     let _limit = crate::io::ImportLimit::set(whole.frames() * 2 / 4);
     // Refused as before when there is nowhere to convert it to.
     assert!(crate::io::decode_import(&flac, rate).is_err());
@@ -572,7 +577,12 @@ fn a_compressed_import_too_long_for_memory_is_converted_to_a_file_played_from_di
 fn a_short_compressed_import_stays_in_memory() {
     let dir = fresh_dir("import-short");
     let flac = tone_flac(&dir, "short.flac");
-    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), bit_depth: craft_audio::BitDepth::Int24, owner_only: false };
+    let large = crate::io::LargeImport {
+        dir: dir.join("Audio Files"),
+        bit_depth: craft_audio::BitDepth::Int24,
+        owner_only: false,
+        cancel: Default::default(),
+    };
     let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
     assert!(!large.dir.exists());
     assert!(soundcraft_mix::streamed(&d.audio).is_none());
@@ -600,5 +610,116 @@ fn import_audio_converts_a_long_file_into_the_saved_sessions_folder() {
     assert_eq!(files_in(&audio_dir), 1, "saving keeps the converted file");
     assert!(e.session().sources[0].path.starts_with("Audio Files/"), "{}", e.session().sources[0].path);
     drop(_limit);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `tone_flac` with its header's sample count cleared, as a stream written without knowing its
+/// length leaves it: the file no longer says how long it is.
+fn unknown_length_flac(dir: &std::path::Path, name: &str) -> String {
+    let path = tone_flac(dir, name);
+    let mut bytes = std::fs::read(&path).unwrap();
+    // "fLaC", the block header, then STREAMINFO: the 36-bit sample count ends at byte 26.
+    assert_eq!(&bytes[..4], b"fLaC");
+    bytes[21] &= 0xF0;
+    bytes[22..26].fill(0);
+    std::fs::write(&path, bytes).unwrap();
+    let dec = craft_audio::Decoder::open(std::sync::Arc::new(std::fs::File::open(&path).unwrap()), Some("flac"), &Default::default()).unwrap();
+    assert!(!dec.length_known(), "the test file still says how long it is");
+    path
+}
+
+fn large_in(dir: &std::path::Path) -> crate::io::LargeImport {
+    crate::io::LargeImport { dir: dir.join("Audio Files"), bit_depth: craft_audio::BitDepth::Float32, owner_only: false, cancel: Default::default() }
+}
+
+fn same_samples(a: &AudioBuffer, b: &AudioBuffer) -> bool {
+    a.channels.len() == b.channels.len()
+        && a.channels.iter().zip(&b.channels).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| (p - q).abs() <= 1e-6))
+}
+
+/// A file that does not say how long it is decodes into memory while it fits, giving what an
+/// in-memory import gives, and into a file played from disk once it outgrows the limit, instead
+/// of decoding up to the limit in memory first.
+#[test]
+fn a_compressed_import_of_unknown_length_moves_to_a_file_once_it_outgrows_memory() {
+    let dir = fresh_dir("import-unknown");
+    let flac = unknown_length_flac(&dir, "stream.flac");
+    let rate = 48_000;
+    let whole = crate::io::decode_import(&flac, rate).unwrap();
+    let large = large_in(&dir);
+
+    let held = crate::io::decode_import_into(&flac, rate, Some(&large)).unwrap();
+    assert!(!large.dir.exists(), "a file that fits is not written");
+    assert!(soundcraft_mix::streamed(&held.audio).is_none());
+    assert!(same_samples(&held.audio.buffer, &whole.audio.buffer), "held in memory as an in-memory import is");
+
+    let _limit = crate::io::ImportLimit::set(whole.frames() * 2 / 3);
+    let d = crate::io::decode_import_into(&flac, rate, Some(&large)).unwrap();
+    assert_eq!(files_in(&large.dir), 1);
+    assert!(soundcraft_mix::streamed(&d.audio).is_some(), "played from disk");
+    let played = soundcraft_mix::whole(&d.audio).unwrap();
+    assert!(same_samples(&played.buffer, &whole.audio.buffer), "the file holds the in-memory import's samples");
+    drop(_limit);
+    drop((d, played));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A converted file whose clip is never placed (the import was dropped, or decoded again for
+/// another session) is removed rather than left in the session's folder.
+#[test]
+fn a_converted_file_that_is_never_placed_is_removed() {
+    let dir = fresh_dir("import-dropped");
+    let flac = tone_flac(&dir, "long.flac");
+    let large = large_in(&dir);
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    assert_eq!(files_in(&large.dir), 1);
+    let copy = d.clone();
+    drop(d);
+    assert_eq!(files_in(&large.dir), 1, "a copy still holds it");
+    let mut e = Engine::default();
+    e.offer_import(copy);
+    e.drop_offered_imports();
+    assert_eq!(files_in(&large.dir), 0, "dropped unplaced, it is removed");
+
+    // Placed, it stays.
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    e.offer_import(d);
+    e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    e.drop_offered_imports();
+    assert_eq!(files_in(&large.dir), 1);
+    drop(_limit);
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cancelled conversion stops, fails as cancelled and leaves no part file behind.
+#[test]
+fn a_cancelled_conversion_leaves_nothing_behind() {
+    let dir = fresh_dir("import-cancel");
+    let large = large_in(&dir);
+    let _limit = crate::io::ImportLimit::set(10_000);
+    large.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    for flac in [tone_flac(&dir, "long.flac"), unknown_length_flac(&dir, "stream.flac")] {
+        let err = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap_err().to_string();
+        assert!(err.contains("cancelled"), "{err}");
+        assert_eq!(files_in(&large.dir), 0);
+    }
+    drop(_limit);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pipe named for import is refused without waiting for a writer, as before the conversion
+/// probe opened files (Linux: the coreutils tool makes it).
+#[cfg(target_os = "linux")]
+#[test]
+fn importing_a_pipe_is_refused_without_waiting() {
+    let dir = fresh_dir("import-pipe");
+    let pipe = dir.join("pipe.flac");
+    if !std::process::Command::new("mkfifo").arg(&pipe).status().is_ok_and(|s| s.success()) {
+        return;
+    }
+    let err = crate::io::decode_import_into(&pipe.to_string_lossy(), 48_000, Some(&large_in(&dir))).unwrap_err().to_string();
+    assert!(err.contains("not a regular file"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }

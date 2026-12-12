@@ -238,18 +238,29 @@ pub(crate) fn make_dir(dir: impl AsRef<Path>) -> Result<()> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// `path` with its links followed, inside the automation read root when there is one. The root is
-/// checked on the path as named (links followed, a missing tail resolved by its nearest folder)
-/// before anything is resolved, so a name that leads out of the root is refused the same way
-/// whether or not it exists there.
 /// A file [`open_read`] or [`create_new_file`] opened.
 pub(crate) type OpenFile = std::fs::File;
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Opens the file at `path` for reading, once the read roots allow it: for reading it a block at a time.
+/// Opens the file at `path` for reading, once the read roots allow it: for reading it a block at a
+/// time. Only a regular file qualifies, as for [`read_file`]: the type is checked before the open
+/// and again on the opened handle, which never waits for a pipe's writer.
 pub(crate) fn open_read(path: &Path) -> Result<std::fs::File> {
     crate::file_access::check_read(path).map_err(EngineError::Io)?;
-    std::fs::File::open(path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
+    let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
+    let not_regular = || EngineError::Io(format!("{}: not a regular file", path.display()));
+    if !std::fs::metadata(path).map_err(err)?.is_file() {
+        return Err(not_regular());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+    let file = options.open(path).map_err(err)?;
+    if !file.metadata().map_err(err)?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(file)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -279,6 +290,10 @@ pub(crate) fn remove_written(path: &Path) {
     }
 }
 
+/// `path` with its links followed, inside the automation read root when there is one. The root is
+/// checked on the path as named (links followed, a missing tail resolved by its nearest folder)
+/// before anything is resolved, so a name that leads out of the root is refused the same way
+/// whether or not it exists there.
 pub(crate) fn canonical_path(path: impl AsRef<Path>) -> Result<PathBuf> {
     let path = path.as_ref();
     let checked = if path.as_os_str().is_empty() { Path::new(".") } else { path };
