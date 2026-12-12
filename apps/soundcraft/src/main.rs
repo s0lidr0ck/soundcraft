@@ -417,7 +417,10 @@ fn main() -> eframe::Result {
     let finish_at_exit = {
         let shared = nightly_session.clone();
         let shown = unclean_notice_shown.clone();
-        move || nightly_session::finish_once(&shared, shown.load(std::sync::atomic::Ordering::Relaxed))
+        move || {
+            control_server::remove_token();
+            nightly_session::finish_once(&shared, shown.load(std::sync::atomic::Ordering::Relaxed));
+        }
     };
     let result = eframe::run_native(
         os_window::name_for(os_window::identity()),
@@ -485,6 +488,7 @@ fn main() -> eframe::Result {
     );
     // A controlled return, even for a handled start-up error. On macOS a window that was created
     // has already finished in its exit hook, so this is then a no-op.
+    control_server::remove_token();
     nightly_session::finish_once(&nightly_session, unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed));
     result
 }

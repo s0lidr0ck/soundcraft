@@ -53,6 +53,8 @@ your user account can read: `control-<port>.token` in the settings folder (see
 `SOUNDCRAFT_CONFIG_DIR` below), or `soundcraft-control-<port>.token` in the temp folder when the
 run has no settings folder. The app prints the file's path as `SOUNDCRAFT_CONTROL_TOKEN_FILE=…`;
 the token itself is never printed or logged. If the token can't be made, no control server starts.
+The file is removed when the app quits; one a crash left behind is replaced by the next run on that
+port.
 
 A connection must sign in before its first request. Either send the token in one line:
 
@@ -67,7 +69,12 @@ app holds it before revealing anything: `auth.challenge {clientNonce}` is answer
 channel; `soundcraft-cli app` and `mcp --connect` use it, reading the token file themselves).
 Anything else before signing in is answered `authentication required` and the connection closes.
 A connection has 10 seconds to sign in, with lines of at most 1 MiB until it has; after that, a
-connection that sends nothing for 10 minutes is closed.
+connection that sends nothing for 10 minutes is closed, without a reply line.
+
+Requests on this channel may open and save files anywhere your account can, except, on Windows,
+paths on another computer (`\\server\share\...`) and device paths, which are refused from their
+text before anything opens them (opening a network path connects to that computer). To use a
+network folder, map it to a drive letter.
 
 ## Methods
 

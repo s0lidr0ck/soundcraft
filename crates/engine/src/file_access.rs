@@ -44,6 +44,8 @@ pub struct AutomationRoots {
     write: Vec<Root>,
     /// Folders nothing may be written in, even inside a write root ([`AutomationRoots::denying_writes_in`]).
     no_write: Vec<PathBuf>,
+    /// [`AutomationRoots::local`]: no folders compared, only paths on another computer refused.
+    local: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -106,13 +108,21 @@ impl AutomationRoots {
             }
             Ok(roots)
         };
-        Ok(Some(Arc::new(Self { read: open(read, Access::Read)?, write: open(write, Access::Write)?, no_write: Vec::new() })))
+        Ok(Some(Arc::new(Self { read: open(read, Access::Read)?, write: open(write, Access::Write)?, no_write: Vec::new(), local: false })))
     }
 
     /// Roots that grant nothing: every read and every write is refused. An agent whose folders
     /// couldn't be opened gets these, never no roots at all (which would grant everything).
     pub fn none() -> Arc<Self> {
-        Arc::new(Self { read: Vec::new(), write: Vec::new(), no_write: Vec::new() })
+        Arc::new(Self { read: Vec::new(), write: Vec::new(), no_write: Vec::new(), local: false })
+    }
+
+    /// Every path on this computer, read and written alike; on Windows a path on another computer
+    /// or a device path is refused from its text, before anything looks it up (looking up a
+    /// network path connects to that computer). What a request on the person's own control
+    /// channel (`--control`) runs under: unconfined, but never reaching out to another computer.
+    pub fn local() -> Arc<Self> {
+        Arc::new(Self { read: Vec::new(), write: Vec::new(), no_write: Vec::new(), local: true })
     }
 
     /// These roots, with nothing writable inside `dir` (the app's settings folder: the agent
@@ -123,6 +133,12 @@ impl AutomationRoots {
         // A folder that doesn't exist yet is compared as it would be once made.
         next.no_write.push(resolve(dir).unwrap_or_else(|_| dir.to_path_buf()));
         Arc::new(next)
+    }
+
+    /// Whether these are [`AutomationRoots::local`]: no agent folders, only the person's own
+    /// channel's refusal of other computers.
+    pub fn is_local(&self) -> bool {
+        self.local
     }
 
     /// The folders files may be read from, as people read them (absolute, links followed).
@@ -137,6 +153,9 @@ impl AutomationRoots {
 
     /// The roots for people: `read A, B; write C` (`none` for a kind without any).
     pub fn describe(&self) -> String {
+        if self.local {
+            return "anywhere on this computer".to_string();
+        }
         let list = |roots: &[Root]| {
             if roots.is_empty() {
                 return "none".to_string();
@@ -151,6 +170,16 @@ impl AutomationRoots {
     pub fn check(&self, path: impl AsRef<Path>, access: Access) -> Result<(), String> {
         let path = path.as_ref();
         let shown_path = path.display();
+        if self.local {
+            if cfg!(windows) {
+                refuse_remote(path, path)?;
+                // Lexical on Windows, like the check in `resolve`.
+                if let Ok(absolute) = std::path::absolute(path) {
+                    refuse_remote(&absolute, path)?;
+                }
+            }
+            return Ok(());
+        }
         let roots = match access {
             Access::Read => &self.read,
             Access::Write => &self.write,
@@ -680,6 +709,20 @@ mod tests {
                 let e = AutomationRoots::new(read, write).unwrap_err().to_string();
                 assert!(e.contains("another computer") || e.contains("device paths"), "{root}: {e}");
             }
+        }
+    }
+
+    /// The local scope grants every path on this computer and, on Windows, refuses paths on
+    /// another computer from their text.
+    #[test]
+    fn the_local_scope_grants_local_paths_and_refuses_remote_ones() {
+        let local = AutomationRoots::local();
+        let here = std::env::temp_dir().join("anywhere.png");
+        for access in [Access::Read, Access::Write] {
+            assert_eq!(local.check(&here, access), Ok(()));
+            assert_eq!(local.check("relative.png", access), Ok(()));
+            let remote = local.check(r"\\127.0.0.1\share\shot.png", access);
+            assert_eq!(remote.is_err(), cfg!(windows), "{remote:?}");
         }
     }
 

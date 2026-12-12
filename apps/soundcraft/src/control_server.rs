@@ -13,16 +13,17 @@
 //! Lines are bounded ([`MAX_LINE`]): a longer one is refused and the connection closed, without
 //! buffering the rest. So is the number of connections served at once ([`MAX_CONNECTIONS`]).
 
-use craft_automation::security::{self, AuthDeadlineStream, AuthStep, ServerHandshake};
+use craft_automation::security::{self, AuthStep, ServerHandshake};
 use serde_json::{Value, json};
 use soundcraft_ui_egui::ControlRequest;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Longest accepted request line (bytes, without the newline). The largest payload a request
 /// carries is a plugin state for `mix.insert_state`: base64 of at most `b64::MAX_DECODED_BYTES`
@@ -45,6 +46,28 @@ const MAX_AUTH_LINE: usize = security::MAX_REQUEST_BYTES;
 /// because `mcp --connect` keeps its connection between an agent's tool calls.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
+/// How long a connection may take to sign in, and stay idle after.
+#[derive(Clone, Copy)]
+struct Limits {
+    auth_deadline: Duration,
+    idle: Duration,
+}
+
+const LIMITS: Limits = Limits { auth_deadline: AUTH_DEADLINE, idle: IDLE_TIMEOUT };
+
+/// The token file this run made, removed when the app quits ([`remove_token`]).
+static TOKEN_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Remove this run's token file, if it made one: a client started after the app quit finds no
+/// token rather than one nothing accepts. Called on every controlled exit; a crash leaves the file,
+/// which the next run on that port replaces and clients pass over for a newer one.
+pub fn remove_token() {
+    let taken = TOKEN_FILE.lock().map(|mut file| file.take()).unwrap_or_else(|poisoned| poisoned.into_inner().take());
+    if let Some(path) = taken {
+        soundcraft_automation::control_token::remove(&path);
+    }
+}
+
 /// Bind the loopback control listener and return the request receiver. Port 0 picks a free one and the actual port is
 /// printed, then the file holding this run's token (in the settings folder `settings`, or the temp folder without
 /// one). Bind, token or spawn failures are logged instead of panicking; without a token nothing is served.
@@ -65,11 +88,14 @@ pub fn start(port: u16, ctx: egui::Context, settings: Option<&Path>) -> Receiver
             return rx;
         }
     };
+    if let Ok(mut file) = TOKEN_FILE.lock() {
+        *file = Some(token_file.clone());
+    }
     log::info!("control server listening on 127.0.0.1:{actual}; token in {}", token_file.display());
     println!("SOUNDCRAFT_CONTROL_PORT={actual}");
     println!("SOUNDCRAFT_CONTROL_TOKEN_FILE={}", token_file.display());
     let token: Arc<str> = token.into();
-    let spawned = std::thread::Builder::new().name("soundcraft-control".into()).spawn(move || accept_loop(listener, tx, ctx, token, AUTH_DEADLINE));
+    let spawned = std::thread::Builder::new().name("soundcraft-control".into()).spawn(move || accept_loop(listener, tx, ctx, token, LIMITS));
     if let Err(e) = spawned {
         log::error!("control thread failed: {e}");
     }
@@ -88,7 +114,7 @@ impl Drop for Slot {
 
 /// Accept until the listener closes, admitting at most [`MAX_CONNECTIONS`] peers; excess peers get one error line.
 /// Each admitted connection is served on its own thread, releasing its slot on exit.
-fn accept_loop(listener: TcpListener, tx: SyncSender<ControlRequest>, ctx: egui::Context, token: Arc<str>, auth_deadline: Duration) {
+fn accept_loop(listener: TcpListener, tx: SyncSender<ControlRequest>, ctx: egui::Context, token: Arc<str>, limits: Limits) {
     let open = Arc::new(AtomicUsize::new(0));
     for mut stream in listener.incoming().flatten() {
         if open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
@@ -102,18 +128,65 @@ fn accept_loop(listener: TcpListener, tx: SyncSender<ControlRequest>, ctx: egui:
         let token = Arc::clone(&token);
         let _ = std::thread::Builder::new().name("soundcraft-control-conn".into()).spawn(move || {
             let _slot = slot;
-            serve(stream, tx, ctx, &token, auth_deadline);
+            serve(stream, tx, ctx, &token, limits);
         });
+    }
+}
+
+/// Why [`read_bounded_line`] read no line.
+#[derive(Debug, PartialEq)]
+enum LineError {
+    /// The line is longer than allowed: answered with this message, then the connection closes.
+    TooLong(String),
+    /// The read failed or timed out: the connection closes without a reply, so a client that sent
+    /// a request meanwhile sees it closed and may send it again on a new one.
+    Read,
+}
+
+/// The read side of a connection: reads fail once the sign-in deadline has passed unauthenticated,
+/// whatever the peer sends meanwhile, and after sign-in once it has been idle for its limit. The
+/// stream's own timeout is set here, on the handle that reads: a clone's timeout isn't shared on
+/// every platform.
+struct Deadlines {
+    stream: TcpStream,
+    /// Until sign-in, the moment it must have finished by.
+    sign_in_by: Option<Instant>,
+    idle: Duration,
+}
+
+impl Deadlines {
+    fn new(stream: TcpStream, limits: Limits) -> Self {
+        let now = Instant::now();
+        Self { stream, sign_in_by: Some(now.checked_add(limits.auth_deadline).unwrap_or(now)), idle: limits.idle }
+    }
+
+    /// Signed in: from now on only the idle limit applies.
+    fn signed_in(&mut self) -> std::io::Result<()> {
+        self.sign_in_by = None;
+        self.stream.set_read_timeout(Some(self.idle))
+    }
+}
+
+impl Read for Deadlines {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(by) = self.sign_in_by {
+            let left = by.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "not signed in in time"));
+            }
+            self.stream.set_read_timeout(Some(left))?;
+        }
+        self.stream.read(buf)
     }
 }
 
 /// Read one `\n`-terminated line of at most `max` bytes into `buf` (newline stripped).
 /// `Ok(false)` at end of stream; `Err` when the line is too long or the read fails.
-fn read_bounded_line(reader: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -> Result<bool, String> {
+fn read_bounded_line(reader: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -> Result<bool, LineError> {
     buf.clear();
     // `take` bounds the bytes buffered for one line: a peer can't make us allocate more than `max`.
     let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
-    let n = reader.take(limit).read_until(b'\n', buf).map_err(|e| e.to_string())?;
+    let n = reader.take(limit).read_until(b'\n', buf).map_err(|_| LineError::Read)?;
     if n == 0 {
         return Ok(false);
     }
@@ -125,7 +198,7 @@ fn read_bounded_line(reader: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -
         return Ok(true);
     }
     if buf.len() > max {
-        return Err(format!("request line longer than {max} bytes; closing the connection"));
+        return Err(LineError::TooLong(format!("request line longer than {max} bytes; closing the connection")));
     }
     // Last line without a newline, then end of stream.
     Ok(true)
@@ -133,27 +206,23 @@ fn read_bounded_line(reader: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -
 
 /// Sign the connection in with `token` ([`sign_in`]), then answer newline-delimited JSON requests: bound each line,
 /// forward it to the UI thread with a 90 s reply deadline, and stop at EOF, invalid UTF-8, a closed request queue, a
-/// connection idle for [`IDLE_TIMEOUT`] or a line that isn't a request (see [`parse_request`]). That line gets one
+/// connection idle for [`IDLE_TIMEOUT`] (closed without a reply) or a line that isn't a request (see [`parse_request`]). That line gets one
 /// error reply first.
-fn serve(stream: TcpStream, tx: SyncSender<ControlRequest>, ctx: egui::Context, token: &str, auth_deadline: Duration) {
+fn serve(stream: TcpStream, tx: SyncSender<ControlRequest>, ctx: egui::Context, token: &str, limits: Limits) {
     // A peer that stops reading (a large screenshot reply) can't hold the thread.
     let _ = stream.set_write_timeout(Some(security::IO_TIMEOUT));
     let Ok(read) = stream.try_clone() else { return };
     let mut out = stream;
-    let mut reader = BufReader::new(AuthDeadlineStream::new(read, auth_deadline));
+    let mut reader = BufReader::new(Deadlines::new(read, limits));
     let mut buf = Vec::new();
     if !sign_in(&mut reader, &mut out, &mut buf, token) {
-        return;
-    }
-    // The socket's read timeout, shared with the reader's clone; set after `authenticated`.
-    if out.set_read_timeout(Some(IDLE_TIMEOUT)).is_err() {
         return;
     }
     loop {
         match read_bounded_line(&mut reader, &mut buf, MAX_LINE) {
             Ok(true) => {}
-            Ok(false) => break,
-            Err(e) => {
+            Ok(false) | Err(LineError::Read) => break,
+            Err(LineError::TooLong(e)) => {
                 let _ = writeln!(out, "{}", json!({"ok": false, "error": e}));
                 break;
             }
@@ -201,13 +270,13 @@ fn serve(stream: TcpStream, tx: SyncSender<ControlRequest>, ctx: egui::Context, 
 
 /// Read sign-in frames until the connection is signed in with `token` (`true`) or refused, gone or out of time
 /// (`false`; a refusal is answered first). No request is answered before.
-fn sign_in(reader: &mut BufReader<AuthDeadlineStream>, out: &mut TcpStream, buf: &mut Vec<u8>, token: &str) -> bool {
+fn sign_in(reader: &mut BufReader<Deadlines>, out: &mut TcpStream, buf: &mut Vec<u8>, token: &str) -> bool {
     let mut handshake = ServerHandshake::new();
     loop {
         match read_bounded_line(reader, buf, MAX_AUTH_LINE) {
             Ok(true) => {}
-            Ok(false) => return false,
-            Err(e) => {
+            Ok(false) | Err(LineError::Read) => return false,
+            Err(LineError::TooLong(e)) => {
                 let _ = writeln!(out, "{}", json!({"ok": false, "error": e}));
                 return false;
             }
@@ -223,7 +292,7 @@ fn sign_in(reader: &mut BufReader<AuthDeadlineStream>, out: &mut TcpStream, buf:
         match step {
             AuthStep::Challenged => {}
             AuthStep::Rejected => return false,
-            AuthStep::Authenticated => return reader.get_mut().authenticated().is_ok(),
+            AuthStep::Authenticated => return reader.get_mut().signed_in().is_ok(),
         }
     }
 }
@@ -275,12 +344,12 @@ mod tests {
     const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     /// The control server on a loopback port, with a stand-in UI that echoes each method;
-    /// connections have `auth_deadline` to sign in with [`TOKEN`].
-    fn serve_echo_with(auth_deadline: Duration) -> std::net::SocketAddr {
+    /// connections sign in with [`TOKEN`] within `limits`.
+    fn serve_echo_with(limits: Limits) -> std::net::SocketAddr {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = sync_channel::<ControlRequest>(MAX_QUEUED_REQUESTS);
-        std::thread::spawn(move || accept_loop(listener, tx, egui::Context::default(), TOKEN.into(), auth_deadline));
+        std::thread::spawn(move || accept_loop(listener, tx, egui::Context::default(), TOKEN.into(), limits));
         std::thread::spawn(move || {
             for req in rx {
                 let _ = req.reply.send(json!({"ok": true, "method": req.method}));
@@ -290,7 +359,7 @@ mod tests {
     }
 
     fn serve_echo() -> std::net::SocketAddr {
-        serve_echo_with(AUTH_DEADLINE)
+        serve_echo_with(LIMITS)
     }
 
     /// A connection to `addr`, signed in with the one-frame `auth {token}`.
@@ -345,14 +414,23 @@ mod tests {
     /// A connection that doesn't sign in in time is closed, giving back its slot.
     #[test]
     fn a_silent_connection_is_closed_at_the_sign_in_deadline() {
-        let addr = serve_echo_with(Duration::from_millis(200));
+        let addr = serve_echo_with(Limits { auth_deadline: Duration::from_millis(200), ..LIMITS });
         let c = TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert!(closed(&mut BufReader::new(c)), "the unauthenticated connection stays open");
+    }
+
+    /// An idle connection is closed without a reply line: a reply with no id would be taken for
+    /// the answer to a request the client sends just then, which it would not send again.
+    #[test]
+    fn an_idle_connection_is_closed_without_a_reply() {
+        let addr = serve_echo_with(Limits { idle: Duration::from_millis(200), ..LIMITS });
+        let c = signed_in(addr);
+        std::thread::sleep(Duration::from_millis(500));
         let mut r = BufReader::new(c);
         let mut line = String::new();
-        r.read_line(&mut line).unwrap();
-        assert!(line.contains("\"ok\":false"), "{line}");
-        assert!(closed(&mut r), "the unauthenticated connection stays open");
+        let got = r.read_line(&mut line);
+        assert!(line.is_empty() && !got.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut), "{got:?}: {line}");
     }
 
     #[test]

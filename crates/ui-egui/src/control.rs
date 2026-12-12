@@ -503,16 +503,19 @@ fn next_agent_request(_: &mut SoundApp) -> Option<ControlRequest> {
 }
 
 /// Run one request and send its reply, unless it replies later. An agent's request runs inside its
-/// agent folders, and input it queues keeps them until a UI pass has applied it.
+/// agent folders, and input it queues keeps them until a UI pass has applied it. A request on the
+/// person's own channel (`--control`) may reach any file on this computer, but no path on another
+/// computer ([`AutomationRoots::local`]).
 pub(crate) fn run_request(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) {
-    let roots = req.agent.as_ref().map(|scope| scope.roots.clone());
+    let agent_roots = req.agent.as_ref().map(|scope| scope.roots.clone());
+    let roots = Some(agent_roots.clone().unwrap_or_else(AutomationRoots::local));
     // A handler that panics must not take the receiver with it: the UI pass catches the panic
     // one level up, and a dead control channel afterwards would be a second failure.
     app.remote_request = true;
     let outcome = file_access::confine(roots.as_ref(), || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(app, ctx, req))));
     app.remote_request = false;
-    if roots.is_some() && gesture_pending(app) {
-        app.agent_input_roots = roots;
+    if agent_roots.is_some() && gesture_pending(app) {
+        app.agent_input_roots = agent_roots;
     }
     match outcome {
         Ok(Some(v)) => {
