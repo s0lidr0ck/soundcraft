@@ -80,7 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scan Plugins",
             [],
             None,
-            "{mode?: new|all, plugin?} — new (default) reads only plugin files that are new or changed, all reads every file again, plugin reads that plugin's file again; switched-off formats are skipped; loads plugin binaries, so it can take a while → {scanned: count, failures: count}",
+            "{mode?: new|all, plugin?, file?} — new (default) reads only plugin files that are new or changed, all reads every file again, plugin reads that plugin's file again, file reads again a file a scan couldn't load (a path from plugins.list failures); switched-off formats are skipped; loads plugin binaries, so it can take a while → {scanned: count, failures: count}",
             always,
             scan
         ),
@@ -191,21 +191,22 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
     const ID: &str = "plugins.scan";
     let marks = marks_now(e);
     let (clap_on, vst3_on) = (marks.format_on(Format::Clap), marks.format_on(Format::Vst3));
+    if let Some(file) = str_param(p, "file") {
+        // Only a file a scan already tried: the command loads what it reads, so it takes no other path.
+        let (format, path) = [(Format::Clap, soundcraft_clap_host::scan_failures()), (Format::Vst3, soundcraft_vst3_host::scan_failures())]
+            .into_iter()
+            .filter(|(f, _)| marks.format_on(*f))
+            .find_map(|(f, list)| list.into_iter().find(|(path, _)| path.display().to_string() == file).map(|(path, _)| (f, path)))
+            .ok_or_else(|| bad(ID, format!("`{file}` isn't a file a scan couldn't load (plugins.list failures)")))?;
+        return Ok(rescan_one(format, &path));
+    }
     if let Some(plugin) = str_param(p, "plugin") {
         let entry = plugin_catalog::entries(false)
             .into_iter()
             .find(|x| x.id == plugin)
             .ok_or_else(|| bad(ID, format!("unknown plugin `{plugin}` (plugins.list)")))?;
         let path = entry.path.ok_or_else(|| bad(ID, format!("`{plugin}` has no file to scan (built-in plugins and Audio Units)")))?;
-        let path = std::path::Path::new(&path);
-        let read = match entry.format {
-            Format::Clap => soundcraft_clap_host::rescan_file(path).map_err(|e| e.to_string()),
-            _ => soundcraft_vst3_host::rescan_file(path).map_err(|e| e.to_string()),
-        };
-        return match read {
-            Ok(n) => Ok(json!({"scanned": n, "failures": 0})),
-            Err(why) => Ok(json!({"scanned": 0, "failures": 1, "reason": why})),
-        };
+        return Ok(rescan_one(entry.format, std::path::Path::new(&path)));
     }
     let all = match str_param(p, "mode").unwrap_or("new") {
         "new" => false,
@@ -243,6 +244,18 @@ fn mark_seen(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// The files the switched-on hosts couldn't load.
+/// Read one plugin file again: how many plugins it holds, or why it couldn't be loaded.
+fn rescan_one(format: Format, path: &std::path::Path) -> Value {
+    let read = match format {
+        Format::Clap => soundcraft_clap_host::rescan_file(path).map_err(|e| e.to_string()),
+        _ => soundcraft_vst3_host::rescan_file(path).map_err(|e| e.to_string()),
+    };
+    match read {
+        Ok(n) => json!({"scanned": n, "failures": 0}),
+        Err(why) => json!({"scanned": 0, "failures": 1, "reason": why}),
+    }
+}
+
 fn failures(marks: &plugin_catalog::SavedMarks) -> Vec<Value> {
     let mut out = Vec::new();
     for (format, list) in [(Format::Clap, soundcraft_clap_host::scan_failures()), (Format::Vst3, soundcraft_vst3_host::scan_failures())] {
