@@ -235,7 +235,6 @@ fn folder(e: &mut Engine, p: &Value, add: bool) -> Result<Value> {
 
 fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
     const ID: &str = "plugins.scan";
-    e.plugin_marks.touch();
     let marks = marks_now(e);
     let (clap_on, vst3_on) = (marks.format_on(Format::Clap), marks.format_on(Format::Vst3));
     if let Some(file) = str_param(p, "file") {
@@ -245,6 +244,8 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
             .filter(|(f, _)| marks.format_on(*f))
             .find_map(|(f, list)| list.into_iter().find(|(path, _)| path.display().to_string() == file).map(|(path, _)| (f, path)))
             .ok_or_else(|| bad(ID, format!("`{file}` isn't a file a scan couldn't load (plugins.list failures)")))?;
+        // Counted once the scan is going to run: a refused one changes nothing.
+        e.plugin_marks.touch();
         return Ok(rescan_one(format, &path));
     }
     if let Some(plugin) = str_param(p, "plugin") {
@@ -256,6 +257,7 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
             return Err(bad(ID, format!("`{plugin}` is a {} plugin, and that format is switched off (plugins.set_format)", entry.format.id())));
         }
         let path = entry.path.ok_or_else(|| bad(ID, format!("`{plugin}` has no file to scan (built-in plugins and Audio Units)")))?;
+        e.plugin_marks.touch();
         return Ok(rescan_one(entry.format, std::path::Path::new(&path)));
     }
     let all = match str_param(p, "mode").unwrap_or("new") {
@@ -263,6 +265,7 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
         "all" => true,
         m => return Err(bad(ID, format!("unknown mode `{m}` (new or all)"))),
     };
+    e.plugin_marks.touch();
     let mut scanned = 0;
     if clap_on {
         scanned += if all { soundcraft_clap_host::rescan() } else { soundcraft_clap_host::scan_new() }.len();
@@ -1040,21 +1043,24 @@ mod tests {
 
     #[test]
     fn a_view_change_is_one_save_never_a_file_without_the_setting() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let dir = settings_dir("view-one-save");
         let file = dir.join(crate::plugin_catalog::PREFS_FILE);
         let mut e = Engine::default();
         e.set_settings_dir(&dir);
         e.execute("plugins.set_view", &json!({"setting": "slot_group", "value": "maker"})).unwrap();
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let reads = std::sync::Arc::new(AtomicUsize::new(0));
         let watcher = {
-            let (file, done) = (file.clone(), done.clone());
+            let (file, done, reads) = (file.clone(), done.clone(), reads.clone());
             std::thread::spawn(move || {
                 let mut without = 0;
-                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                while !done.load(Ordering::Relaxed) {
                     let Ok(text) = std::fs::read_to_string(&file) else { continue };
                     let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
                     let set =
                         v["views"].as_array().map_or(0, |a| a.iter().filter(|x| x.as_str().is_some_and(|s| s.starts_with("slot_group="))).count());
+                    reads.fetch_add(1, Ordering::Relaxed);
                     if set != 1 {
                         without += 1;
                     }
@@ -1062,11 +1068,18 @@ mod tests {
                 without
             })
         };
+        // The changes start once the watcher is reading, so it can't miss them all.
+        while reads.load(Ordering::Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+        let before = reads.load(Ordering::Relaxed);
         for value in ["az", "maker"].iter().cycle().take(60) {
             e.execute("plugins.set_view", &json!({"setting": "slot_group", "value": value})).unwrap();
         }
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(watcher.join().unwrap(), 0, "a reader never sees the setting cleared or doubled between saves");
+        done.store(true, Ordering::Relaxed);
+        let without = watcher.join().unwrap();
+        assert!(reads.load(Ordering::Relaxed) > before, "the watcher read the file while the changes ran");
+        assert_eq!(without, 0, "a reader never sees the setting cleared or doubled between saves");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1086,6 +1099,8 @@ mod tests {
             e.execute("plugins.set_format", &json!({"format": format, "on": false})).unwrap();
         }
         let off = e.plugin_changes();
+        assert!(e.execute("plugins.scan", &json!({"mode": "bogus"})).is_err());
+        assert_eq!(e.plugin_changes(), off, "a refused scan changes nothing");
         e.execute("plugins.scan", &json!({"mode": "new"})).unwrap();
         assert!(e.plugin_changes() > off, "so is a scan");
     }
