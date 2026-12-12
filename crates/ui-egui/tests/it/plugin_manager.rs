@@ -146,3 +146,37 @@ fn a_narrow_window_still_reaches_the_last_columns() {
     let r = node.rect();
     assert!(r.min.x >= 10.0 && r.max.x <= 330.0, "and it is scrolled into view inside the panel, not clipped: {r:?}");
 }
+
+#[test]
+fn a_narrow_window_scrolls_to_a_focused_toolbar_button() {
+    let mut h = opened(soundcraft_engine::Engine::default());
+    h.state_mut().run("ui.dock", json!({"operation": "moveFloating", "panel": "plugins", "rect": [10.0, 60.0, 320.0, 700.0]})).unwrap();
+    h.run_steps(4);
+    for _ in 0..80 {
+        if h.query_by_label_contains("Rescan all").is_some_and(|n| n.is_focused()) {
+            break;
+        }
+        // Back from the search: the toolbar comes before it, Rescan all last.
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
+        h.run_steps(2);
+    }
+    h.run_steps(3);
+    let node = h.get_by_label_contains("Rescan all");
+    assert!(node.is_focused(), "Shift+Tab reaches Rescan all");
+    let r = node.rect();
+    assert!(r.min.x >= 10.0 && r.max.x <= 330.0, "and it is scrolled into view inside the panel: {r:?}");
+}
+
+#[test]
+fn an_outside_change_that_alters_the_rows_is_announced() {
+    let mut h = opened(soundcraft_engine::Engine::default());
+    let p = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    h.state_mut().plugin_manager.show = plugin_manager::Show::Hidden;
+    h.run_steps(2);
+    h.event(egui::Event::Text(p.name.into()));
+    h.run_steps(3);
+    assert!(h.state().plugin_manager.note.contains("No plugins match"), "{}", h.state().plugin_manager.note);
+    h.state_mut().engine.execute("plugins.set_hidden", &json!({"plugin": p.id, "value": true})).unwrap();
+    h.run_steps(4);
+    assert!(h.state().plugin_manager.note.contains("1 match"), "the live region follows the table: {}", h.state().plugin_manager.note);
+}
