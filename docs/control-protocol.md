@@ -71,6 +71,14 @@ Anything else before signing in is answered `authentication required` and the co
 A connection has 10 seconds to sign in, with lines of at most 1 MiB until it has; after that, a
 connection that sends nothing for 10 minutes is closed, without a reply line.
 
+`soundcraft-cli app` reads the file `--token-file` names, else `SOUNDCRAFT_CONTROL_TOKEN_FILE`'s.
+Without either it looks in its own settings folder and the temp folder, newest file first, and
+tries the other file if the app can't prove it holds the newest one's token (a file's time can be
+off after a clock change). Known limit: the CLI doesn't find the token of an app that keeps its
+settings elsewhere, such as a portable app (`portable.txt` beside it, settings in
+`SoundCraftData`) or one started with another `SOUNDCRAFT_CONFIG_DIR`. Pass the path the app
+printed, with `--token-file` or `SOUNDCRAFT_CONTROL_TOKEN_FILE`; the CLI's error says so.
+
 Requests on this channel may open and save files anywhere your account can, except, on Windows,
 paths on another computer (`\\server\share\...`) and device paths, which are refused from their
 text before anything opens them (opening a network path connects to that computer). To use a
@@ -116,7 +124,8 @@ Scripted input (`ui.click`, `ui.drag`, `ui.scroll`, `ui.zoom`, `ui.key`, `ui.tex
 
 ```sh
 P=$(soundcraft --demo --control 0 | sed -n 's/SOUNDCRAFT_CONTROL_PORT=//p')   # or read stderr
-# soundcraft-cli app finds the run's token file itself.
+# soundcraft-cli app finds the run's token file itself; for a portable app, add
+# --token-file <the SOUNDCRAFT_CONTROL_TOKEN_FILE path it printed>.
 soundcraft-cli app --port $P mix.solo '{"track":"Bass"}'
 soundcraft-cli app --port $P transport.play
 soundcraft-cli app --port $P ui.screenshot '{"path":"/tmp/shot.png"}'
