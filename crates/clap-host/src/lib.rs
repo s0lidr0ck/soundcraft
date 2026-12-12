@@ -101,6 +101,21 @@ mod api {
     pub fn rescan() -> Vec<ClapDescriptor> {
         registry::rescan()
     }
+    pub fn scan_new() -> Vec<ClapDescriptor> {
+        registry::scan_new()
+    }
+    pub fn rescan_file(path: &Path) -> Result<usize, ClapError> {
+        registry::rescan_file(path)
+    }
+    pub fn set_search_dirs(dirs: Vec<PathBuf>) {
+        registry::set_search_dirs(dirs);
+    }
+    pub fn search_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
+        registry::search_dirs()
+    }
+    pub fn scan_failures() -> Vec<(PathBuf, String)> {
+        registry::scan_failures()
+    }
     pub fn add_search_dir(dir: &Path) -> usize {
         registry::add_search_dir(dir)
     }
@@ -131,6 +146,19 @@ mod api {
     pub fn rescan() -> Vec<ClapDescriptor> {
         Vec::new()
     }
+    pub fn scan_new() -> Vec<ClapDescriptor> {
+        Vec::new()
+    }
+    pub fn rescan_file(_path: &Path) -> Result<usize, ClapError> {
+        Err(ClapError::Unsupported)
+    }
+    pub fn set_search_dirs(_dirs: Vec<PathBuf>) {}
+    pub fn search_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
+        (Vec::new(), Vec::new())
+    }
+    pub fn scan_failures() -> Vec<(PathBuf, String)> {
+        Vec::new()
+    }
     pub fn add_search_dir(_dir: &Path) -> usize {
         0
     }
@@ -158,6 +186,33 @@ pub fn scan() -> Vec<ClapDescriptor> {
 /// Forgets the cached scan (and remembered failures) and scans again.
 pub fn rescan() -> Vec<ClapDescriptor> {
     api::rescan()
+}
+
+/// Scans for new and changed plugin files only: a file already read whose modified time hasn't changed is not read
+/// again. The first scan reads everything.
+pub fn scan_new() -> Vec<ClapDescriptor> {
+    api::scan_new()
+}
+
+/// Reads one plugin file again, whatever its modified time: how many plugins it holds, or why it failed.
+pub fn rescan_file(path: &Path) -> Result<usize, ClapError> {
+    api::rescan_file(path)
+}
+
+/// Sets the folders searched on top of the standard ones (replacing [`add_search_dir`]'s). After a scan, new
+/// folders are scanned and plugins found only in removed ones leave the list.
+pub fn set_search_dirs(dirs: Vec<PathBuf>) {
+    api::set_search_dirs(dirs);
+}
+
+/// The standard folders searched, and the added ones.
+pub fn search_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    api::search_dirs()
+}
+
+/// The files the scans couldn't load, with the reason, sorted by path.
+pub fn scan_failures() -> Vec<(PathBuf, String)> {
+    api::scan_failures()
 }
 
 /// Adds a folder to the search path and merges its plugins into the cache. Returns how many

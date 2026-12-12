@@ -17,7 +17,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "List Plugin Catalog",
             [],
             None,
-            "{search?, format?: builtin|clap|vst3|au, kind?: effect|instrument, category?, vendor?, favorites?: bool, hidden?: bool, scan?: bool} → {plugins: [{id, name, vendor, format, kind, category, version, favorite, hidden}], saved: bool} — favorites first; hidden plugins only with hidden: true; scan: true scans hosts that haven't yet",
+            "{search?, format?: builtin|clap|vst3|au, kind?: effect|instrument, category?, vendor?, favorites?: bool, hidden?: bool, all?: bool, scan?: bool} → {plugins: [{id, name, vendor, format, kind, category, version, path?, status: new|scanned|disabled, favorite, hidden}], total, failures: [{format, path, reason}], saved: bool} — favorites first; hidden plugins only with hidden: true, every plugin (hidden and switched-off formats too) with all: true; total counts every plugin known; scan: true scans switched-on hosts that haven't yet",
             always,
             list
         ),
@@ -39,7 +39,218 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             |e, p| set_mark(e, p, Mark::Hidden)
         ),
+        cmd!(
+            query "plugins.settings",
+            "Plugin Settings",
+            [],
+            None,
+            "{} → {formats: [{format, on, standard: [path], folders: [path]}], saved} — the formats scanned and the folders searched; never scans",
+            always,
+            settings
+        ),
+        cmd!(
+            query "plugins.set_format",
+            "Switch Plugin Format",
+            [],
+            None,
+            "{format: clap|vst3|au, on?: bool} — toggles without on; a format switched off is not scanned and its plugins are not offered; kept per user → {format, on, saved}",
+            always,
+            set_format
+        ),
+        cmd!(
+            query "plugins.add_folder",
+            "Add Plugin Folder",
+            [],
+            None,
+            "{format: clap|vst3, path} — a folder to scan on top of the standard ones; scanned now if the format has scanned before; kept per user → {format, folders: [path], saved}",
+            always,
+            |e, p| folder(e, p, true)
+        ),
+        cmd!(
+            query "plugins.remove_folder",
+            "Remove Plugin Folder",
+            [],
+            None,
+            "{format: clap|vst3, path} — stop scanning an added folder; its plugins leave the list → {format, folders: [path], saved}",
+            always,
+            |e, p| folder(e, p, false)
+        ),
+        cmd!(
+            query "plugins.scan",
+            "Scan Plugins",
+            [],
+            None,
+            "{mode?: new|all, plugin?} — new (default) reads only plugin files that are new or changed, all reads every file again, plugin reads that plugin's file again; switched-off formats are skipped; loads plugin binaries, so it can take a while → {scanned: count, failures: count}",
+            always,
+            scan
+        ),
+        cmd!(
+            query "plugins.mark_seen",
+            "Mark Plugins Seen",
+            [],
+            None,
+            "{plugins?: [id]} — clears the new mark (every listed plugin without plugins); kept per user → {count, saved}",
+            always,
+            mark_seen
+        ),
     ]
+}
+
+const FORMATS: [Format; 3] = [Format::Clap, Format::Vst3, Format::Au];
+
+/// The settings marks in force, after taking the file's (and noting why it couldn't be read).
+fn marks_now(e: &mut Engine) -> plugin_catalog::SavedMarks {
+    if let Some(note) = e.plugin_marks.refresh(false) {
+        e.message(note);
+    }
+    let marks = e.plugin_marks.current();
+    plugin_catalog::sync_hosts(&marks);
+    marks
+}
+
+fn format_param(id: &str, p: &Value, allowed: &[Format]) -> Result<Format> {
+    let f = str_param(p, "format").ok_or_else(|| bad(id, "`format` required"))?;
+    Format::parse(f).filter(|f| allowed.contains(f)).ok_or_else(|| {
+        let names: Vec<&str> = allowed.iter().map(|f| f.id()).collect();
+        bad(id, format!("unknown format `{f}` ({})", names.join(", ")))
+    })
+}
+
+/// Reports a change that couldn't be saved, when there is a settings folder to save to.
+fn note_unsaved(e: &mut Engine, saved: &std::result::Result<(), String>) -> bool {
+    match saved {
+        Ok(()) => true,
+        Err(why) => {
+            if e.plugin_marks.has_dir() {
+                e.message(format!("plugin settings not saved: {why}"));
+            }
+            false
+        }
+    }
+}
+
+fn settings(e: &mut Engine, _p: &Value) -> Result<Value> {
+    let marks = marks_now(e);
+    let saved = e.plugin_marks.saved();
+    let formats: Vec<Value> = FORMATS
+        .into_iter()
+        .map(|f| {
+            let standard = match f {
+                Format::Clap => soundcraft_clap_host::search_dirs().0,
+                Format::Vst3 => soundcraft_vst3_host::search_dirs().0,
+                _ => Vec::new(),
+            };
+            let path = |p: &std::path::PathBuf| p.display().to_string();
+            json!({"format": f.id(), "on": marks.format_on(f), "standard": standard.iter().map(path).collect::<Vec<_>>(), "folders": marks.folders(f).iter().map(path).collect::<Vec<_>>()})
+        })
+        .collect();
+    Ok(json!({"formats": formats, "saved": saved}))
+}
+
+fn set_format(e: &mut Engine, p: &Value) -> Result<Value> {
+    const ID: &str = "plugins.set_format";
+    let format = format_param(ID, p, &FORMATS)?;
+    let on = match p.get("on") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_bool().ok_or_else(|| bad(ID, "`on` must be true or false"))?),
+    };
+    marks_now(e);
+    let (off, saved) = match e.plugin_marks.set(Mark::FormatOff, format.id(), on.map(|on| !on), true) {
+        SetOutcome::Done { value, saved } => (value, saved),
+        SetOutcome::Refused => return Err(bad(ID, "refused")),
+    };
+    let saved = note_unsaved(e, &saved);
+    Ok(json!({"format": format.id(), "on": !off, "saved": saved}))
+}
+
+fn folder(e: &mut Engine, p: &Value, add: bool) -> Result<Value> {
+    let id = if add { "plugins.add_folder" } else { "plugins.remove_folder" };
+    let format = format_param(id, p, &[Format::Clap, Format::Vst3])?;
+    let path = str_param(p, "path").filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(id, "`path` required"))?.trim().to_string();
+    if add {
+        // Scanning reads every file in the folder: the automation roots in force must allow it.
+        crate::file_access::check_read(std::path::Path::new(&path)).map_err(|e| bad(id, e.to_string()))?;
+        if !crate::io::folder_found(&path) {
+            return Err(bad(id, format!("`{path}` is not a folder")));
+        }
+    }
+    marks_now(e);
+    let key = format!("{}:{path}", format.id());
+    let saved = match e.plugin_marks.set(Mark::Folder, &key, Some(add), true) {
+        SetOutcome::Done { saved, .. } => saved,
+        SetOutcome::Refused => return Err(bad(id, "refused")),
+    };
+    let saved = note_unsaved(e, &saved);
+    let marks = e.plugin_marks.current();
+    plugin_catalog::sync_hosts(&marks);
+    let folders: Vec<String> = marks.folders(format).iter().map(|p| p.display().to_string()).collect();
+    Ok(json!({"format": format.id(), "folders": folders, "saved": saved}))
+}
+
+fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
+    const ID: &str = "plugins.scan";
+    let marks = marks_now(e);
+    let (clap_on, vst3_on) = (marks.format_on(Format::Clap), marks.format_on(Format::Vst3));
+    if let Some(plugin) = str_param(p, "plugin") {
+        let entry = plugin_catalog::entries(false)
+            .into_iter()
+            .find(|x| x.id == plugin)
+            .ok_or_else(|| bad(ID, format!("unknown plugin `{plugin}` (plugins.list)")))?;
+        let path = entry.path.ok_or_else(|| bad(ID, format!("`{plugin}` has no file to scan (built-in plugins and Audio Units)")))?;
+        let path = std::path::Path::new(&path);
+        let read = match entry.format {
+            Format::Clap => soundcraft_clap_host::rescan_file(path).map_err(|e| e.to_string()),
+            _ => soundcraft_vst3_host::rescan_file(path).map_err(|e| e.to_string()),
+        };
+        return match read {
+            Ok(n) => Ok(json!({"scanned": n, "failures": 0})),
+            Err(why) => Ok(json!({"scanned": 0, "failures": 1, "reason": why})),
+        };
+    }
+    let all = match str_param(p, "mode").unwrap_or("new") {
+        "new" => false,
+        "all" => true,
+        m => return Err(bad(ID, format!("unknown mode `{m}` (new or all)"))),
+    };
+    let mut scanned = 0;
+    if clap_on {
+        scanned += if all { soundcraft_clap_host::rescan() } else { soundcraft_clap_host::scan_new() }.len();
+    }
+    if vst3_on {
+        scanned += if all { soundcraft_vst3_host::rescan() } else { soundcraft_vst3_host::scan_new() }.len();
+    }
+    let failures = failures(&marks).len();
+    Ok(json!({"scanned": scanned, "failures": failures}))
+}
+
+fn mark_seen(e: &mut Engine, p: &Value) -> Result<Value> {
+    const ID: &str = "plugins.mark_seen";
+    let marks = marks_now(e);
+    let ids: Vec<String> = match p.get("plugins") {
+        None | Some(Value::Null) => plugin_catalog::entries(false)
+            .into_iter()
+            .filter(|x| matches!(x.format, Format::Clap | Format::Vst3 | Format::Au) && !marks.is_seen(&x.id))
+            .map(|x| x.id)
+            .collect(),
+        Some(Value::Array(a)) => {
+            a.iter().map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(ID, "`plugins` must list ids"))).collect::<Result<_>>()?
+        }
+        Some(_) => return Err(bad(ID, "`plugins` must list ids")),
+    };
+    let saved = e.plugin_marks.set_each(Mark::Seen, &ids, true);
+    let saved = note_unsaved(e, &saved);
+    Ok(json!({"count": ids.len(), "saved": saved}))
+}
+
+/// The files the switched-on hosts couldn't load.
+fn failures(marks: &plugin_catalog::SavedMarks) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (format, list) in [(Format::Clap, soundcraft_clap_host::scan_failures()), (Format::Vst3, soundcraft_vst3_host::scan_failures())] {
+        if marks.format_on(format) {
+            out.extend(list.into_iter().map(|(path, reason)| json!({"format": format.id(), "path": path.display().to_string(), "reason": reason})));
+        }
+    }
+    out
 }
 
 fn list(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -61,15 +272,15 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
     let (search, category, vendor) = (lower("search"), lower("category"), lower("vendor"));
     let favorites_only = p.get("favorites").and_then(Value::as_bool).unwrap_or(false);
     let hidden_only = p.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+    let every = p.get("all").and_then(Value::as_bool).unwrap_or(false);
     let scan = p.get("scan").and_then(Value::as_bool).unwrap_or(false);
-    if let Some(note) = e.plugin_marks.refresh(false) {
-        e.message(note);
-    }
+    let marks = &marks_now(e);
     let saved = e.plugin_marks.saved();
-    let marks = &e.plugin_marks.current();
-    let mut found: Vec<(bool, PluginEntry)> = plugin_catalog::entries(scan)
+    let entries = plugin_catalog::entries_with(scan, |f| marks.format_on(f));
+    let total = entries.len();
+    let mut found: Vec<(bool, PluginEntry)> = entries
         .into_iter()
-        .filter(|x| marks.is_hidden(&x.id) == hidden_only)
+        .filter(|x| every || (marks.format_on(x.format) && marks.is_hidden(&x.id) == hidden_only))
         .filter(|x| !favorites_only || marks.is_favorite(&x.id))
         .filter(|x| format.is_none_or(|f| x.format == f) && kind.is_none_or(|k| x.kind == k))
         .filter(|x| category.as_deref().is_none_or(|c| x.category == c))
@@ -83,30 +294,33 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
         .into_iter()
         .map(|(favorite, x)| {
             let hidden = marks.is_hidden(&x.id);
+            let status = if !marks.format_on(x.format) {
+                "disabled"
+            } else if x.format != Format::Builtin && !marks.is_seen(&x.id) {
+                "new"
+            } else {
+                "scanned"
+            };
             let mut v = json!(x);
+            v["status"] = json!(status);
             v["favorite"] = json!(favorite);
             v["hidden"] = json!(hidden);
             v
         })
         .collect();
-    Ok(json!({"plugins": plugins, "saved": saved}))
+    Ok(json!({"plugins": plugins, "total": total, "failures": failures(marks), "saved": saved}))
 }
 
 /// Sets or toggles one mark and saves the marks when there is a settings folder. Marking needs a
 /// plugin the engine knows; unmarking doesn't, so a plugin that has gone can still be cleared.
 fn set_mark(e: &mut Engine, p: &Value, mark: Mark) -> Result<Value> {
-    let (id, key) = match mark {
-        Mark::Favorite => ("plugins.set_favorite", "favorite"),
-        Mark::Hidden => ("plugins.set_hidden", "hidden"),
-    };
+    let (id, key) = if mark == Mark::Favorite { ("plugins.set_favorite", "favorite") } else { ("plugins.set_hidden", "hidden") };
     let plugin = str_param(p, "plugin").filter(|s| !s.is_empty()).ok_or_else(|| bad(id, "`plugin` required"))?.to_string();
     let value = match p.get("value") {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_bool().ok_or_else(|| bad(id, "`value` must be true or false"))?),
     };
-    if let Some(note) = e.plugin_marks.refresh(false) {
-        e.message(note);
-    }
+    marks_now(e);
     // Checked against the built-in plugins and the hosts' last scans only: marking never scans
     // or loads a plugin. A hosted plugin no scan has seen yet is taken by its id, and says so.
     let known = plugin_catalog::known(&plugin);
