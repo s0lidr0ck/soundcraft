@@ -1354,8 +1354,10 @@ fn in_menu(ctx: &egui::Context, layer: egui::LayerId, id: egui::Id) -> bool {
 /// A right-click menu on `resp` that the keyboard opens too: Shift+F10 while `resp` has the focus.
 /// Opened that way it sits below the control and its first item takes the focus, so Enter or Space
 /// chooses it and Tab walks on through the rest. When a menu that had the focus closes, by Escape or by
-/// choosing an item, the focus goes back to `resp` unless something else (a dialog) has taken it.
-pub fn context_menu(resp: &Response, add_contents: impl FnOnce(&mut Ui)) {
+/// choosing an item, the focus goes back to `resp` unless something else has taken it, or `give_back` is
+/// false: pass false while a dialog the menu opened is up, so the control behind it takes no keys; the
+/// dialog gives the focus back when it closes.
+pub fn context_menu(resp: &Response, give_back: bool, add_contents: impl FnOnce(&mut Ui)) {
     let ctx = &resp.ctx;
     let popup_id = egui::Popup::default_response_id(resp);
     let keyed = context_menu_by_key(resp);
@@ -1385,7 +1387,7 @@ pub fn context_menu(resp: &Response, add_contents: impl FnOnce(&mut Ui)) {
         // give it back to the control the menu belongs to.
         if let Some(item) = ctx.data(|d| d.get_temp::<egui::Id>(focus_inside)) {
             ctx.data_mut(|d| d.remove::<egui::Id>(focus_inside));
-            if ctx.memory(|m| m.focused()).is_none_or(|f| f == item) {
+            if give_back && ctx.memory(|m| m.focused()).is_none_or(|f| f == item) {
                 ctx.memory_mut(|m| m.request_focus(resp.id));
             }
         }

@@ -190,7 +190,7 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui) {
         if all.double_clicked() {
             let _ = app.run("edit.select_all", json!({}));
         }
-        crate::widgets::context_menu(&all, |ui| {
+        crate::widgets::context_menu(&all, app.dialogs.open.is_none(), |ui| {
             if ui.button(crate::localization::text("New Group…")).clicked() {
                 let _ = app.dialogs.open_for_command(&app.engine, "track.group");
                 app.dialogs.return_focus_to(all.id);
@@ -220,7 +220,7 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui) {
             if resp.double_clicked() {
                 let _ = app.run("edit.select", json!({"tracks": members, "exact": true}));
             }
-            crate::widgets::context_menu(&resp, |ui| {
+            crate::widgets::context_menu(&resp, app.dialogs.open.is_none(), |ui| {
                 if ui.button(crate::localization::text("Select Tracks in Group")).clicked() {
                     let _ = app.run("edit.select", json!({"tracks": members, "exact": true}));
                     ui.close();

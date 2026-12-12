@@ -367,3 +367,45 @@ fn choosing_a_track_from_the_tracks_submenu_by_keyboard_gives_the_focus_back_to_
     assert!(h.query_by_label("Select Tracks in Group").is_none(), "the menu closed");
     assert!(h.get_by_role_and_label(Role::CheckBox, "Pair").is_focused(), "the focus is back on the row");
 }
+
+#[test]
+fn undo_closes_an_open_duplicate_so_it_cannot_copy_a_group_that_took_its_id() {
+    let mut h = harness(session(5));
+    let pair = h.state().engine.session().groups[0].id;
+    group_menu(&mut h);
+    h.get_by_label("Duplicate…").click();
+    h.run_steps(3);
+    assert!(h.state().dialogs.open.is_some());
+    // Undo the group's creation, then make another group: it takes the freed id.
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.state_mut().run("track.group", json!({"tracks": ["T01", "T03"], "name": "Other"})).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().groups[0].id, pair, "the new group reuses the old id");
+    assert!(h.state().dialogs.open.is_none(), "the duplicate closed when history moved");
+    // So nothing is left to confirm: no copy of the other group can be made.
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().groups.len(), 1);
+}
+
+#[test]
+fn a_dialog_chosen_from_a_groups_menu_keeps_the_row_from_taking_keys_until_it_closes() {
+    let mut h = harness(session(5));
+    h.get_by_role_and_label(Role::CheckBox, "Pair").focus();
+    h.run_steps(1);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::F10);
+    h.run_steps(3);
+    h.get_by_label("Modify Group…").focus();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(4);
+    assert!(h.state().dialogs.open.is_some(), "Modify Group is open");
+    assert!(!h.get_by_role_and_label(Role::CheckBox, "Pair").is_focused(), "the row behind the dialog does not have the focus");
+    h.key_press(Key::Space);
+    h.run_steps(3);
+    assert!(h.state().engine.session().groups[0].active, "Space did not switch the group off behind the dialog");
+    h.key_press(Key::Escape);
+    h.run_steps(4);
+    assert!(h.state().dialogs.open.is_none());
+    assert!(h.get_by_role_and_label(Role::CheckBox, "Pair").is_focused(), "closing the dialog gives the focus back to the row");
+}

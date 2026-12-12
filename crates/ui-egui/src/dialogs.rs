@@ -214,11 +214,13 @@ impl Dialogs {
         true
     }
 
-    /// Undo or Redo ran. They roll the session's id counter back, so a track made afterwards can take the id of one
-    /// an open Delete Track question names: close the question rather than let it delete the wrong track.
+    /// Undo or Redo ran. They roll the session's id counter back, so a track or group made afterwards can take the id
+    /// an open Delete Track question or group dialog (Create, Modify or Duplicate) holds: close it rather than let it
+    /// act on the wrong track or group.
     pub(crate) fn history_moved(&mut self) {
-        if matches!(self.open, Some(Dialog::DeleteTracks { .. })) {
+        if matches!(self.open, Some(Dialog::DeleteTracks { .. } | Dialog::Group { .. })) {
             self.open = None;
+            self.duplicate_of = None;
         }
     }
 

@@ -616,13 +616,19 @@ fn hide_group_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
 fn folders_holding(s: &Session, tracks: &[TrackId]) -> Vec<TrackId> {
     let mut folders = Vec::new();
     for t in tracks {
+        // Each track walks its own whole chain: another walk may have stopped at the depth limit part way up a chain
+        // this one shares, so a folder already recorded doesn't mean the rest of the chain is.
+        let mut walked = Vec::new();
         let mut folder = s.track(*t).and_then(|t| t.folder);
         for _ in 0..64 {
             let Some(parent) = folder.and_then(|id| s.track(id)) else { break };
-            if folders.contains(&parent.id) {
+            if walked.contains(&parent.id) {
                 break;
             }
-            folders.push(parent.id);
+            walked.push(parent.id);
+            if !folders.contains(&parent.id) {
+                folders.push(parent.id);
+            }
             folder = parent.folder;
         }
     }
@@ -1613,6 +1619,25 @@ mod tests {
         assert_eq!(r["changed"], json!(false));
         assert_eq!(e.undo_label().map(str::to_string), before);
         assert!(e.execute("track.group_hide", &json!({"group": 9999})).is_err());
+    }
+
+    #[test]
+    fn group_show_only_opens_a_shallow_members_folders_whatever_the_member_order() {
+        // Kick in F1 in … in F65, so a walk up from Kick stops at the depth the model shows. F63 sits in
+        // F64 in F65, well within it: Show Only must open both, whichever member is walked first.
+        for kick_first in [true, false] {
+            let mut e = crate::demo::demo_engine();
+            e.execute("track.move_to_new_folder", &json!({"tracks": ["Kick"], "name": "F1"})).unwrap();
+            for i in 2..=65 {
+                e.execute("track.move_to_new_folder", &json!({"tracks": [format!("F{}", i - 1)], "name": format!("F{i}")})).unwrap();
+            }
+            e.execute("track.folder_toggle", &json!({"track": "F65", "open": false})).unwrap();
+            let members = if kick_first { ["Kick", "F63"] } else { ["F63", "Kick"] };
+            let g = e.execute("track.group", &json!({"tracks": members, "name": "Deep"})).unwrap()["group"].as_u64().unwrap();
+            e.execute("track.group_show_only", &json!({"group": g})).unwrap();
+            let s = e.session();
+            assert!(s.track_shown(s.track_by_name("F63").unwrap()), "kick first {kick_first}: F63 is shown, F64 and F65 open");
+        }
     }
 
     #[test]
