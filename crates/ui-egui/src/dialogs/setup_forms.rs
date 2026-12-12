@@ -16,6 +16,15 @@ use serde_json::{Value, json};
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Hosted(DialogId, &'static str, u64);
 
+/// Whether the hosted form has closed on the host, set by the form itself the moment a client answers it.
+pub(crate) type Closed = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+/// Whether `d`, set as the open dialog, is the form `hosted` while that form is still open on the host: it then stays
+/// as it is ([`show`]), and an answer given to it before the next pass is for it.
+pub(super) fn stays_open(hosted: Option<Hosted>, closed: &Closed, d: &Dialog) -> bool {
+    hosted.is_some_and(|Hosted(_, key, n)| handles(d) && command(d) == key && instance(d) == n) && !closed.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Which of its command's dialogs `d` is: each memory-location dialog is its own (a new location, or an edit of one),
 /// while a setup form is the one of its command.
 fn instance(d: &Dialog) -> u64 {
@@ -150,7 +159,7 @@ fn action(d: &Dialog) -> Option<(String, Value)> {
 }
 
 /// The hosted form for `d`, titled `title`.
-fn hosted(ctx: &egui::Context, d: &Dialog, title: &str) -> HostedParamDialog {
+fn hosted(ctx: &egui::Context, d: &Dialog, title: &str, closed: Closed) -> HostedParamDialog {
     let key = command(d);
     let title = crate::localization::text(title).to_owned();
     let params = params(d);
@@ -184,6 +193,7 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str) -> HostedParamDialog {
     // The memory-location dialog's OK files its values for `finish` to check, so a refused number or position keeps it
     // open with the reason, whichever pass or client pressed OK.
     // Each memory-location dialog is its own instance on the host, so one set in the place of another opens anew.
+    let form = form.on_close_values(move |_, _, _| closed.store(true, std::sync::atomic::Ordering::Relaxed));
     if held { form.held_ok().instance(n) } else { form }
 }
 
@@ -207,7 +217,9 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, titl
             if let Some(Hosted(old, ..)) = app.dialogs.hosted.take() {
                 app.framework_dialogs.close_by_id(old);
             }
-            app.dialogs.hosted = Some(Hosted(app.framework_dialogs.open(hosted(ctx, d, title)), key, instance(d)));
+            app.dialogs.hosted_closed = Closed::default();
+            let form = hosted(ctx, d, title, app.dialogs.hosted_closed.clone());
+            app.dialogs.hosted = Some(Hosted(app.framework_dialogs.open(form), key, instance(d)));
         }
     }
     if let (Dialog::MemoryLocation(l), Some(Hosted(id, ..))) = (d, app.dialogs.hosted)
@@ -240,7 +252,9 @@ pub(crate) fn finish(app: &mut SoundApp) {
         None => return,
     };
     app.dialogs.hosted = None;
-    if !app.dialogs.shown {
+    // A form set in its own place before the answer was given is not drawn yet and opens anew; one set there while it
+    // was open stayed as it was, so the answer is for it.
+    if !app.dialogs.shown && !app.dialogs.in_place {
         return;
     }
     let Some(mut d) = app.dialogs.open.take_if(|d| answered(d)) else { return };

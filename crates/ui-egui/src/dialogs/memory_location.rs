@@ -56,9 +56,9 @@ pub struct Location {
     /// Start, End and `filled` from before a switch to Selection took the timeline selection, put
     /// back when Type leaves Selection with the taken range untouched.
     before_take: Option<(String, String, [(String, Samples); 2])>,
-    /// The form's values when its OK was refused: the form shows the reason under its rows until a value changes, so
-    /// the dialog's own line about the values steps aside until then.
-    refused: Option<Value>,
+    /// The form's values when its OK was refused, and why: the form shows the reason under its rows until a value changes,
+    /// so the dialog's own line about the values steps aside until then, or until that reason no longer holds.
+    refused: Option<(Value, &'static str)>,
     /// Tells this dialog apart from every other memory-location dialog, so its form on the dialog host is its own.
     serial: u64,
     /// The form's Color is not a colour (a component outside 0 to 255, say, set through the dialog host): refused, as
@@ -430,14 +430,20 @@ impl Location {
     /// pressed only while the values can be sent, saying why not under the rows.
     pub(super) fn sync(&mut self, s: &Session, form: &mut HostedParamDialog) {
         let fields = form.fields().clone();
-        if self.refused.as_ref().is_some_and(|r| *r != snapshot(&fields)) {
+        if self.refused.as_ref().is_some_and(|r| r.0 != snapshot(&fields)) {
             self.refused = None;
         }
         if self.store(s, &fields) {
             form.set_field("start", FieldValue::Text(self.start.clone()));
             form.set_field("end", FieldValue::Text(self.end.clone()));
         }
-        let reason = self.problem(s).map(|p| crate::localization::text(p).to_owned());
+        let problem = self.problem(s);
+        // Another command can end what OK was refused for (freeing the number, say) without a value changing.
+        if self.refused.as_ref().is_some_and(|r| Some(r.1) != problem) {
+            self.refused = None;
+            form.refuse(None);
+        }
+        let reason = problem.map(|p| crate::localization::text(p).to_owned());
         form.set_notes(match &reason {
             Some(r) if self.refused.is_none() => vec![r.clone().into()],
             _ => Vec::new(),
@@ -469,7 +475,7 @@ impl Location {
             form.set_field("end", FieldValue::Text(self.end.clone()));
         }
         if let Some(p) = self.problem(s) {
-            self.refused = Some(snapshot(form.fields()));
+            self.refused = Some((snapshot(form.fields()), p));
             return Err(p);
         }
         Ok(self.command(s).filter(|(_, p)| p.as_object().is_none_or(|o| o.len() > 1)))

@@ -766,3 +766,22 @@ fn no_color_replaces_a_color_out_of_range_from_a_host_client() {
     assert_eq!(h.state().dialogs.open_name(), None, "OK closes the dialog once the colour is fixed");
     assert_eq!(named(&h, "Verse").color, None, "with no colour");
 }
+
+#[test]
+fn a_refusal_for_a_taken_number_ends_when_another_command_frees_the_number() {
+    let (mut h, id) = hosted_new(SoundApp::new(engine(), None, Services::default()));
+    let verse = named(&h, "Verse");
+    let ctx = h.ctx.clone();
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "number", json!(verse.number)).unwrap();
+    h.state_mut().framework_dialogs.confirm_by_id(&ctx, id);
+    h.run_steps(3);
+    let reason = "Another memory location already has this number.";
+    assert!(h.query_by_role_and_label(Role::Label, reason).is_some(), "the refused OK says why");
+    // Verse moves to another number: the form's values stay, but the number is free now.
+    h.state_mut().engine.execute("markers.edit", &json!({"id": verse.id.0, "renumber": verse.number + 7})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::Label, reason).is_none(), "the refusal no longer shows");
+    click(&mut h, Role::Button, "OK");
+    assert_eq!(h.state().dialogs.open_name(), None, "OK closes the dialog");
+    assert!(markers(&h).iter().any(|m| m.number == verse.number && m.name != "Verse"), "and adds the location");
+}
