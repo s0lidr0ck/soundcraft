@@ -14,6 +14,12 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
+    /// How many imports on this thread read their file whole before decoding it.
+    pub(crate) static WHOLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
     static TEST_RESAMPLE_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
@@ -291,6 +297,8 @@ pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) ->
             Length::Fits => {}
         }
     }
+    #[cfg(test)]
+    WHOLE_READS.with(|n| n.set(n.get() + 1));
     let bytes = read_file(path)?;
     match (decode_in_memory(name, &bytes, rate), large) {
         (Ok((info, audio)), _) => Ok(DecodedImport { key, rate, info, audio, converted: None }),
@@ -365,16 +373,26 @@ fn decode_streaming(_: &Path, name: &str, _: u32, _: &LargeImport, _: bool) -> R
 #[cfg(not(target_arch = "wasm32"))]
 fn length_at(path: &Path, rate: u32) -> Length {
     let Ok(file) = super::open_read(path) else { return Length::Fits };
+    let limit = import_limit();
+    // More bytes than the limit's samples would take: too big to read whole before decoding, so
+    // it is decoded a block at a time (and still held in memory if its audio turns out to fit).
+    let bytes = file.metadata().map_or(0, |m| m.len());
     let ext = path.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase);
     let Ok(dec) = craft_audio::Decoder::open(Arc::new(file), ext.as_deref(), &craft_audio::DecodeOptions::default()) else { return Length::Fits };
     let info = dec.info();
     if info.sample_rate == 0 {
         return Length::Fits;
     }
-    if !dec.length_known() {
+    let channels = f64::from(info.channels.max(1));
+    // The decoder holds the audio at the file's own rate before it is converted: past the limit
+    // there, it can't be decoded into memory whatever its length at the session rate.
+    if dec.length_known() && (info.frames as f64 * channels > limit as f64 || !holds(info.frames as f64, channels, info.sample_rate, rate, limit)) {
+        return Length::TooLong;
+    }
+    if !dec.length_known() || bytes as f64 > limit as f64 * 4.0 {
         return Length::Unknown;
     }
-    if holds(info.frames as f64, f64::from(info.channels.max(1)), info.sample_rate, rate, import_limit()) { Length::Fits } else { Length::TooLong }
+    Length::Fits
 }
 
 /// A new file in `dir` named after `stem`, never one that exists already.

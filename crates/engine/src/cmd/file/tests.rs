@@ -762,3 +762,23 @@ fn the_session_serial_changes_with_the_session_not_with_a_save() {
     assert_ne!(e.session_serial(), first, "another session kept it");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A file whose audio fits in memory at the session rate but not at its own (a high-rate file
+/// imported into a lower-rate session) is decoded a block at a time from the start: the decoder
+/// could not hold it, so the compressed file is never read into memory whole first.
+#[test]
+fn a_file_too_long_at_its_own_rate_is_never_read_whole() {
+    let dir = fresh_dir("import-high-rate");
+    let flac = tone_flac(&dir, "high.flac");
+    let large = large_in(&dir);
+    // 88,200 stereo frames: 176,400 samples at 44.1 kHz, 88,200 at 22.05 kHz.
+    let _limit = crate::io::ImportLimit::set(100_000);
+    let before = crate::io::WHOLE_READS.with(std::cell::Cell::get);
+    let d = crate::io::decode_import_into(&flac, 22_050, Some(&large)).unwrap();
+    assert_eq!(crate::io::WHOLE_READS.with(std::cell::Cell::get), before, "the file was read whole before decoding");
+    assert_eq!(d.frames(), 44_100);
+    assert!(soundcraft_mix::streamed(&d.audio).is_some());
+    drop(_limit);
+    drop(d);
+    let _ = std::fs::remove_dir_all(&dir);
+}
