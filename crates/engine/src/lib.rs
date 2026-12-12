@@ -298,6 +298,11 @@ impl Engine {
         self.plugin_marks = plugin_catalog::PluginMarks::new(dir);
     }
 
+    /// The settings folder given to [`Engine::set_settings_dir`], when there is one.
+    pub fn settings_dir(&self) -> Option<&std::path::Path> {
+        self.plugin_marks.dir()
+    }
+
     /// Changes `plugins.*` commands (and inserts, which note recent plugins) have made through this engine. A window
     /// that shows the catalog reads it again when this moves, whoever ran the command: a panel, a script or an agent.
     pub fn plugin_changes(&self) -> u64 {

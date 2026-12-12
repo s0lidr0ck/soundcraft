@@ -52,6 +52,8 @@ pub(crate) struct Plugin {
     pub(crate) hidden: bool,
     /// Lower-cased name, maker and category, for the search.
     pub(crate) haystack: String,
+    /// The picture kept for it (`plugins.set_thumbnail`), drawn on its tile.
+    pub(crate) thumbnail: Option<std::path::PathBuf>,
 }
 
 impl Plugin {
@@ -70,6 +72,7 @@ impl Plugin {
             favorite: v["favorite"] == true,
             hidden: v["hidden"] == true,
             haystack,
+            thumbnail: v["thumbnail"].as_str().map(std::path::PathBuf::from),
         })
     }
 
@@ -159,6 +162,10 @@ pub struct PluginBrowser {
     renaming: Option<String>,
     /// Opened while docked behind another tab: the dock brings it to the front.
     pub(crate) reveal: bool,
+    /// The plugins' kept pictures, read again with the list.
+    pub(crate) thumbs: crate::plugin_thumbnails::Thumbs,
+    /// `Engine::plugin_changes` when the list was last read.
+    changes_read: u64,
 }
 
 /// A slot the browser inserts into.
@@ -238,6 +245,10 @@ fn run_noted(app: &mut SoundApp, id: &str, params: Value) -> (Result<Value, Stri
 
 /// Read the plugins, the recent list and the user's preset names when the list went stale.
 pub(crate) fn refresh(app: &mut SoundApp) {
+    // A command from elsewhere (an agent, a capture, the Manager) changed the catalog or its pictures.
+    if app.engine.plugin_changes() != app.plugin_browser.changes_read {
+        app.plugin_browser.stale = true;
+    }
     if !app.plugin_browser.stale {
         return;
     }
@@ -267,7 +278,10 @@ pub(crate) fn refresh(app: &mut SoundApp) {
             presets.insert(p.id.clone(), names);
         }
     }
+    let changes = app.engine.plugin_changes();
     let b = &mut app.plugin_browser;
+    b.changes_read = changes;
+    b.thumbs.clear();
     b.plugins = Arc::new(plugins);
     b.recent = Arc::new(recent);
     b.presets = Arc::new(presets);
@@ -770,12 +784,18 @@ fn details(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         ui.label(egui::RichText::new(crate::localization::text("Select a plugin to see its details and presets.")).color(t.text_dim));
         return;
     };
-    // The picture: a placeholder coloured by category, with the category named on it.
     let (tile, _) = ui.allocate_exact_size(vec2(ui.available_width(), 110.0), Sense::hover());
     let fill = tint(t, &p.category);
-    ui.painter().rect_filled(tile, 6.0, fill);
-    let label = crate::localization::text(category_label(&p.category));
-    ui.painter().text(tile.center(), egui::Align2::CENTER_CENTER, label, bold(18.0), t.text_on(fill));
+    // The plugin's own window, when a thumbnail was captured; else the category's colour and name.
+    let picture = p.thumbnail.as_deref().and_then(|path| app.plugin_browser.thumbs.get(ui.ctx(), path));
+    match picture {
+        Some(tex) => crate::plugin_thumbnails::paint(ui.painter(), tile, &tex, 6.0),
+        None => {
+            ui.painter().rect_filled(tile, 6.0, fill);
+            let label = crate::localization::text(category_label(&p.category));
+            ui.painter().text(tile.center(), egui::Align2::CENTER_CENTER, label, bold(18.0), t.text_on(fill));
+        }
+    }
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(egui::RichText::new(&p.name).font(bold(15.0)).color(t.text));

@@ -541,6 +541,17 @@ impl Player {
         self.side().editors.values().any(|e| e.is_open())
     }
 
+    /// The pixels of the plugin's open editor window, for its thumbnail. Main thread only. An
+    /// error says why not (no editor open, a window SoundCraft can't read, an unsupported system).
+    pub fn capture_editor(&self, track: TrackId, slot: usize) -> Result<soundcraft_dsp::EditorImage, String> {
+        let mut side = self.side();
+        let e = side.editors.get_mut(&(track, slot)).ok_or_else(|| "this plugin has no window of its own (or it is not loaded)".to_string())?;
+        if !e.is_open() {
+            return Err("open the plugin's window first".into());
+        }
+        e.capture()
+    }
+
     /// Shows a parameter change made elsewhere in the plugin's open editor.
     pub fn editor_set_param(&self, track: TrackId, slot: usize, id: &str, value: f32) {
         if let Some(e) = self.side().editors.get_mut(&(track, slot)) {

@@ -374,7 +374,8 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     app.plugin_slot.item_focused = focused.is_some();
     let s = &app.plugin_slot;
     let want = want.map(|w| item_id(&plugins[order[w].0].id, order[w].1.as_deref()));
-    let mut cx = Cx { t, s, want, asks };
+    let thumbs = &mut app.plugin_browser.thumbs;
+    let mut cx = Cx { t, s, want, asks, thumbs };
     egui::ScrollArea::vertical().id_salt("soundcraft-plugin-slot-list").auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         for g in &groups {
@@ -471,6 +472,8 @@ struct Cx<'a> {
     s: &'a SlotPanel,
     want: Option<egui::Id>,
     asks: &'a mut Vec<Ask>,
+    /// The plugins' kept pictures, for grid tiles.
+    thumbs: &'a mut crate::plugin_thumbnails::Thumbs,
 }
 
 /// A list row: the category swatch, the name and `sub` (the maker or category). A preset line names the preset, and
@@ -537,9 +540,16 @@ fn tile(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, width: f32) {
     }
     let on = s.selected.as_ref() == Some(&p.id) && s.selected_preset.is_none();
     let block = Rect::from_min_size(r.min, vec2(width, 72.0));
+    let picture = p.thumbnail.as_deref().and_then(|path| cx.thumbs.get(ui.ctx(), path));
     let painter = ui.painter();
     let fill = tint(t, &p.category);
-    painter.rect_filled(block, 6.0, fill);
+    // The plugin's own window when a thumbnail was captured, else the category's colour.
+    match &picture {
+        Some(tex) => crate::plugin_thumbnails::paint(painter, block, tex, 6.0),
+        None => {
+            painter.rect_filled(block, 6.0, fill);
+        }
+    }
     if on {
         painter.rect_stroke(block, 6.0, egui::Stroke::new(2.5, t.accent), egui::StrokeKind::Outside);
     } else if resp.hovered() {
@@ -549,8 +559,15 @@ fn tile(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, width: f32) {
         painter.rect_stroke(block.expand(3.0), 8.0, egui::Stroke::new(1.5, t.text), egui::StrokeKind::Outside);
     }
     let star = Rect::from_center_size(pos2(block.max.x - 12.0, block.min.y + 12.0), vec2(22.0, 22.0));
-    // Filled or hollow says whether it is a favorite; the colour only has to read on the tile.
-    painter.text(star.center(), egui::Align2::CENTER_CENTER, if p.favorite { "★" } else { "☆" }, regular(15.0), t.text_on(fill));
+    // Filled or hollow says whether it is a favorite; the colour only has to read on the tile. Over a
+    // picture it sits on a chip of the panel's colour, as the format badge does.
+    let star_on = if picture.is_some() {
+        painter.circle_filled(star.center(), 10.0, t.panel_bg);
+        t.text
+    } else {
+        t.text_on(fill)
+    };
+    painter.text(star.center(), egui::Align2::CENTER_CENTER, if p.favorite { "★" } else { "☆" }, regular(15.0), star_on);
     let badge_text = crate::localization::text(format_label(&p.format)).to_uppercase();
     let g = painter.layout_no_wrap(badge_text, bold(10.0), t.text);
     let badge = Rect::from_min_size(pos2(block.min.x + 6.0, block.max.y - 6.0 - g.size().y - 2.0), g.size() + vec2(10.0, 2.0));
