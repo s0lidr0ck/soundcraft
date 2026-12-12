@@ -183,6 +183,10 @@ pub struct PluginManager {
     /// The engine's count of catalog changes when the list was last read: when it moves, a command from elsewhere
     /// (an agent, a script) changed something, and the list is read again.
     changes_read: u64,
+    /// The last read was started by a change from elsewhere: the live region says how many rows match now.
+    recount: bool,
+    /// The control that had the keyboard last frame, to scroll a newly focused one into view.
+    last_focus: Option<egui::Id>,
 }
 
 impl PluginManager {
@@ -312,6 +316,7 @@ pub(crate) fn match_count(n: usize) -> String {
 /// Read the list and the settings when something changed.
 fn refresh(app: &mut SoundApp) {
     if app.engine.plugin_changes() != app.plugin_manager.changes_read {
+        app.plugin_manager.recount |= !app.plugin_manager.stale;
         app.plugin_manager.stale = true;
     }
     if !app.plugin_manager.stale {
@@ -360,6 +365,15 @@ pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
     egui::ScrollArea::horizontal().id_salt("soundcraft-plugin-manager-across").auto_shrink([false, false]).show(ui, |ui| {
         ui.set_min_width(MIN_WIDTH);
         egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| body(app, ui));
+        // A control the keyboard just reached (a toolbar button, a row's box) is scrolled into view sideways. Done
+        // here, outside the table: the table's own scroll area takes every scroll request made inside it.
+        let focus = ui.ctx().memory(|m| m.focused());
+        if focus != app.plugin_manager.last_focus {
+            app.plugin_manager.last_focus = focus;
+            if let Some(rect) = focus.and_then(|id| ui.ctx().read_response(id)).map(|r| r.rect) {
+                ui.scroll_to_rect(rect, None);
+            }
+        }
     });
 }
 
@@ -405,6 +419,10 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
         shown.reverse();
     }
     let asked = Some((show, needle));
+    if std::mem::take(&mut app.plugin_manager.recount) && asked == app.plugin_manager.announced {
+        // An agent or script changed the catalog: the rows may have changed under the same search.
+        app.plugin_manager.note = match_count(shown.len());
+    }
     if asked != app.plugin_manager.announced {
         // The table changes away from the control that has the keyboard (the search, a chip): say how many match.
         // Not on the first frame, which keeps what opening the window said.
@@ -446,14 +464,8 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
     }
 
     let height = ui.available_height() - 30.0;
-    let mut reveal = None;
-    table(ui, &t, &TableView { shown: &shown, new_here: &new_here, sort, descending }, height, &mut asks, &mut reveal);
+    table(ui, &t, &TableView { shown: &shown, new_here: &new_here, sort, descending }, height, &mut asks);
 
-    if let Some(rect) = reveal {
-        // From outside the table: its own scroll area takes every scroll request made inside it, sideways ones
-        // too, though it only scrolls up and down.
-        ui.scroll_to_rect(rect, None);
-    }
     for ask in asks {
         act(app, ask);
     }
@@ -542,19 +554,18 @@ struct TableView<'a> {
 
 /// The sortable table: a header of sort buttons, then one row per plugin or failed file, only the rows in view
 /// built.
-/// A row control the keyboard reached is scrolled into view, sideways too when the table is wider than the window.
-fn into_view(resp: &egui::Response, reveal: &mut Option<egui::Rect>) {
+/// A row control the keyboard reached is scrolled into view up or down in the table (sideways is done for the whole
+/// window, in `show`).
+fn into_view(resp: &egui::Response) {
     if resp.gained_focus() {
         resp.scroll_to_me(None);
-        *reveal = Some(resp.rect);
     }
 }
 
 /// The toolbar's groups and the table's columns at their narrowest, with spacing and margins.
 const MIN_WIDTH: f32 = 880.0;
 
-/// `reveal` gets the row control the keyboard reached this frame.
-fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut Vec<Ask>, reveal: &mut Option<egui::Rect>) {
+fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut Vec<Ask>) {
     let TableView { shown, new_here, sort, descending } = *view;
     let builder = egui_extras::TableBuilder::new(ui)
         .id_salt("soundcraft-plugin-manager-table")
@@ -645,7 +656,7 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                     let name = crate::localized_format!("Hide {plugin}", plugin = r.name);
                     let resp = ui.checkbox(&mut hidden, "");
                     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, hidden, &name));
-                    into_view(&resp, reveal);
+                    into_view(&resp);
                     if resp.changed() {
                         asks.push(Ask::Hide(r.id.clone(), hidden));
                     }
@@ -664,7 +675,7 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                     let name = crate::localized_format!("{action} {plugin}", action = crate::localization::text(label), plugin = r.name);
                     let resp = ui.small_button(crate::localization::text(label));
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
-                    into_view(&resp, reveal);
+                    into_view(&resp);
                     if resp.clicked() {
                         asks.push(Ask::Scan(params));
                     }
