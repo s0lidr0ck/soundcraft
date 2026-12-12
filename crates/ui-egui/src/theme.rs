@@ -6,8 +6,8 @@ use craft_theme::{
 };
 use egui::{Color32, FontFamily, FontId};
 use soundcraft_model::EditMode;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 /// Whether the Light palette is active. Dark is the default (the incumbent is dark-only).
 static LIGHT_THEME: AtomicBool = AtomicBool::new(false);
@@ -411,9 +411,9 @@ impl Tokens {
         slot_mark: Color32::from_rgb(92, 95, 102),
     };
 
-    /// The active palette, resolved from SoundCraft's built-in craft-theme definition.
+    /// The active palette, resolved from SoundCraft's craft-theme definition with the user's custom look on top.
     pub fn current() -> Tokens {
-        RESOLVED[usize::from(is_light())]
+        active().resolved[usize::from(is_light())]
     }
 
     /// Fill of the edit-mode key while `mode` is the active one.
@@ -433,7 +433,7 @@ impl Tokens {
 /// The `Tokens` fields that are craft-theme semantic tokens. [`builtin_theme`] pins each token to the field's value
 /// in `Tokens::DARK` / `Tokens::LIGHT`, and [`Tokens::current`] reads the field back from the resolved theme. The
 /// other fields are SoundCraft's own colours, which a theme cannot carry yet, so they keep the tables' values.
-const SEMANTIC: [(ColorToken, fn(&mut Tokens) -> &mut Color32); 16] = [
+pub(crate) const SEMANTIC: [(ColorToken, fn(&mut Tokens) -> &mut Color32); 16] = [
     (ColorToken::SurfaceBackground, |t| &mut t.window_bg),
     (ColorToken::SurfacePanel, |t| &mut t.panel_bg),
     (ColorToken::SurfaceRaised, |t| &mut t.panel_bg2),
@@ -452,20 +452,56 @@ const SEMANTIC: [(ColorToken, fn(&mut Tokens) -> &mut Color32); 16] = [
     (ColorToken::OverlayCaret, |t| &mut t.insertion),
 ];
 
-/// SoundCraft's theme, built once: [`RESOLVED`] reads it, and the craft-ui runtime is handed this one allocation
-/// ([`shared_theme`]), which its token cache finds by pointer.
-static THEME: LazyLock<Arc<ThemeDef>> = LazyLock::new(|| Arc::new(builtin_theme()));
-
-/// Both palettes, resolved once: `Tokens::current` runs many times a frame and resolving derives ramps.
-static RESOLVED: LazyLock<[Tokens; 2]> = LazyLock::new(|| [resolve_tokens(&THEME, Mode::Dark), resolve_tokens(&THEME, Mode::Light)]);
-
-/// SoundCraft's theme for the craft-ui runtime's root (`RootEnv::library_theme`), so craft-ui's own widgets draw with
-/// the colours [`Tokens::current`] gives SoundCraft's, in both modes.
-pub(crate) fn shared_theme() -> Arc<ThemeDef> {
-    Arc::clone(&THEME)
+/// The theme in force and both palettes resolved from it: SoundCraft's built-in theme with a custom look's colours
+/// pinned on top. Rebuilt only when the look changes ([`set_custom_look`]), never per frame: `Tokens::current` runs
+/// many times a frame and resolving derives ramps.
+struct Active {
+    look: crate::look::CustomLook,
+    /// One allocation per look: the craft-ui runtime is handed it ([`shared_theme`]) and its token cache finds the
+    /// theme by pointer, so a new look is a new `Arc` and craft-ui resolves again.
+    theme: Arc<ThemeDef>,
+    resolved: [Tokens; 2],
 }
 
-fn to_rgba(c: Color32) -> Rgba {
+impl Active {
+    fn of(look: crate::look::CustomLook) -> Self {
+        let theme = Arc::new(crate::look::theme_with(builtin_theme(), &look));
+        let resolved = [resolve_tokens(&theme, Mode::Dark), resolve_tokens(&theme, Mode::Light)];
+        Active { look, theme, resolved }
+    }
+}
+
+static ACTIVE: LazyLock<RwLock<Arc<Active>>> = LazyLock::new(|| RwLock::new(Arc::new(Active::of(crate::look::CustomLook::default()))));
+
+/// Counts look changes, so the app re-applies egui's visuals (built from the tokens) after one.
+static LOOK_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn active() -> Arc<Active> {
+    Arc::clone(&ACTIVE.read().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Make `look` the custom look in force. Does nothing when it already is.
+pub(crate) fn set_custom_look(look: &crate::look::CustomLook) {
+    if active().look == *look {
+        return;
+    }
+    let next = Arc::new(Active::of(look.clone()));
+    *ACTIVE.write().unwrap_or_else(PoisonError::into_inner) = next;
+    LOOK_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Changes on every new custom look; see [`LOOK_GENERATION`].
+pub(crate) fn look_generation() -> u64 {
+    LOOK_GENERATION.load(Ordering::Relaxed)
+}
+
+/// SoundCraft's theme for the craft-ui runtime's root (`RootEnv::library_theme`), so craft-ui's own widgets draw with
+/// the colours [`Tokens::current`] gives SoundCraft's, in both modes and with the custom look.
+pub(crate) fn shared_theme() -> Arc<ThemeDef> {
+    Arc::clone(&active().theme)
+}
+
+pub(crate) fn to_rgba(c: Color32) -> Rgba {
     Rgba(c.to_srgba_unmultiplied())
 }
 
@@ -505,7 +541,7 @@ pub(crate) fn builtin_theme() -> ThemeDef {
 }
 
 /// `theme` resolved for `mode`: the table's values with each [`SEMANTIC`] field taken from the resolved tokens.
-fn resolve_tokens(theme: &ThemeDef, mode: Mode) -> Tokens {
+pub(crate) fn resolve_tokens(theme: &ThemeDef, mode: Mode) -> Tokens {
     // Only colours are read, so size and text size do not matter.
     let appearance = Appearance { mode, contrast: Contrast::Standard, size: Size::Compact, text_size: TextSize::Small, reduced_motion: false };
     let colors: ColorTokens = craft_theme::resolve(theme, appearance, None).tokens.color;

@@ -116,6 +116,7 @@ impl SoundApp {
             fonts_installed: false,
             system_fonts: true,
             theme_applied: None,
+            look_applied: crate::look::CustomLook::default(),
             docking_context: None,
             docks: crate::docking::LiveDocks::default(),
             framework_dialogs: craft_ui::dialog::DialogHost::new(),
@@ -203,10 +204,12 @@ impl SoundApp {
                 ctx.request_repaint();
             }
         }
+        self.sync_look();
         let light = theme::wants_light(ctx, self.ui.theme);
-        if self.theme_applied != Some(light) || theme::is_light() != light {
+        let want = (light, theme::look_generation());
+        if self.theme_applied != Some(want) || theme::is_light() != light {
             theme::apply(ctx, light);
-            self.theme_applied = Some(light);
+            self.theme_applied = Some(want);
         }
         // A logic-only tick while hidden gets no fresh events: `ctx.input` still says what the last
         // completed pass saw. Do not let that stale pointer/keyboard state keep writing automation

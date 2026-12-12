@@ -103,6 +103,8 @@ impl SoundApp {
         // The palette `logic` applies after this hook, decided as it decides it: `is_light()` still names the last
         // frame's, so a switch would reach craft-ui's chrome one frame after SoundCraft's own painting.
         let light = crate::theme::wants_light(ctx, self.ui.theme);
+        // The same goes for the custom look: put it in force before the root takes the theme.
+        self.sync_look();
         embed::before_input(ctx, |output| self.frame_input(output, mac, light));
     }
 

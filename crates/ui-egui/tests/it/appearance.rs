@@ -49,3 +49,41 @@ fn interface_scale_slider_follows_the_pointer() {
     assert_eq!(h.state().extra.ui_scale, 1.5);
     assert_eq!(h.ctx.zoom_factor(), 1.5);
 }
+
+#[test]
+fn a_color_typed_in_the_customization_window_changes_the_look() {
+    use craft_theme::{ColorToken, Mode};
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.extra.show_ui_customization = true;
+    let mut h = Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(WINDOW_PX)
+        .with_pixels_per_point(1.0)
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    // The sidebar picks the section by keyboard as by pointer.
+    h.get_by_label("Edit window").focus();
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    let field = h.get_by_label("Track lanes, hex color");
+    field.focus();
+    h.run_steps(1);
+    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+    h.get_by_label("Track lanes, hex color").type_text("#203040");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    let lanes = h.state().ui.custom_look.color(Mode::Dark, ColorToken::SurfaceLane);
+    assert_eq!(lanes, Some(egui::Color32::from_rgb(0x20, 0x30, 0x40)));
+    // Custom is said in words, not by color alone.
+    h.get_by_label("Custom");
+    h.get_by_role_and_label(Role::Button, "Reset section").click();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.custom_look, Default::default(), "Reset section clears the section's colors");
+}
