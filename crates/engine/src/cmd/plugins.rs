@@ -76,6 +76,15 @@ pub fn specs() -> Vec<CommandSpec> {
             |e, p| folder(e, p, false)
         ),
         cmd!(
+            query "plugins.set_view",
+            "Set Plugin List View",
+            [],
+            None,
+            "{setting: slot_group|slot_view, value} — how the slot panel lists plugins: slot_group category (default), maker or az; slot_view list (default) or grid; kept per user → {setting, value, saved}",
+            always,
+            set_view
+        ),
+        cmd!(
             query "plugins.scan",
             "Scan Plugins",
             [],
@@ -144,7 +153,31 @@ fn settings(e: &mut Engine, _p: &Value) -> Result<Value> {
             json!({"format": f.id(), "on": marks.format_on(f), "standard": standard.iter().map(path).collect::<Vec<_>>(), "folders": marks.folders(f).iter().map(path).collect::<Vec<_>>()})
         })
         .collect();
-    Ok(json!({"formats": formats, "saved": saved}))
+    let views: serde_json::Map<String, Value> =
+        plugin_catalog::VIEW_SETTINGS.iter().filter_map(|(s, _)| marks.view(s).map(|v| ((*s).to_string(), json!(v)))).collect();
+    Ok(json!({"formats": formats, "views": views, "saved": saved}))
+}
+
+fn set_view(e: &mut Engine, p: &Value) -> Result<Value> {
+    const ID: &str = "plugins.set_view";
+    let setting = str_param(p, "setting").ok_or_else(|| bad(ID, "`setting` required (slot_group or slot_view)"))?;
+    let (setting, values) = plugin_catalog::VIEW_SETTINGS
+        .iter()
+        .find(|(s, _)| *s == setting)
+        .ok_or_else(|| bad(ID, format!("unknown setting `{setting}` (slot_group or slot_view)")))?;
+    let value = str_param(p, "value").ok_or_else(|| bad(ID, "`value` required"))?;
+    if !values.contains(&value) {
+        return Err(bad(ID, format!("`{setting}` takes {}", values.join(", "))));
+    }
+    marks_now(e);
+    // One value per setting: the others are cleared in the same save.
+    let others: Vec<String> = values.iter().filter(|v| **v != value).map(|v| format!("{setting}={v}")).collect();
+    let mut warning = e.plugin_marks.set_each(Mark::View, &others, false).err();
+    if let Err(why) = e.plugin_marks.set_each(Mark::View, &[format!("{setting}={value}")], true) {
+        warning = Some(why);
+    }
+    let saved = note_unsaved(e, &warning.filter(|w| !w.is_empty()).map_or(Ok(()), Err));
+    Ok(json!({"setting": setting, "value": e.plugin_marks.current().view(setting), "saved": saved}))
 }
 
 fn set_format(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -481,6 +514,23 @@ mod tests {
         b.set_settings_dir(&dir);
         assert_eq!(list(&mut b, json!({"favorites": true})), vec!["compressor".to_string()]);
         assert_eq!(list(&mut b, json!({"hidden": true})), vec!["room_reverb".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_list_view_is_kept_per_user_and_holds_one_value() {
+        let dir = settings_dir("views");
+        let mut a = Engine::default();
+        a.set_settings_dir(&dir);
+        a.execute("plugins.set_view", &json!({"setting": "slot_group", "value": "maker"})).unwrap();
+        a.execute("plugins.set_view", &json!({"setting": "slot_group", "value": "az"})).unwrap();
+        a.execute("plugins.set_view", &json!({"setting": "slot_view", "value": "grid"})).unwrap();
+        let mut b = Engine::default();
+        b.set_settings_dir(&dir);
+        let views = b.execute("plugins.settings", &json!({})).unwrap()["views"].clone();
+        assert_eq!(views, json!({"slot_group": "az", "slot_view": "grid"}), "the last choice wins and survives a new run");
+        assert!(b.execute("plugins.set_view", &json!({"setting": "slot_view", "value": "tiles"})).is_err());
+        assert!(b.execute("plugins.set_view", &json!({"setting": "colour", "value": "grid"})).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
