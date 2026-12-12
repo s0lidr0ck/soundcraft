@@ -130,8 +130,12 @@ impl AutomationRoots {
     /// app's own writes there run [`unconfined`].
     pub fn denying_writes_in(roots: &Arc<Self>, dir: &Path) -> Arc<Self> {
         let mut next = Self::clone(roots);
-        // A folder that doesn't exist yet is compared as it would be once made.
-        next.no_write.push(resolve(dir).unwrap_or_else(|_| dir.to_path_buf()));
+        // A folder that doesn't exist yet is compared as it would be once made. The app's own
+        // folder, not a path an agent gave, so it is looked up even on another computer (a
+        // roaming profile on a share, which the app reads its settings from anyway): its real
+        // path then matches the same folder reached through a mapped drive inside a write root.
+        let resolved = std::path::absolute(dir).ok().and_then(|absolute| nearest_canonical(dir, &absolute).ok());
+        next.no_write.push(resolved.unwrap_or_else(|| dir.to_path_buf()));
         Arc::new(next)
     }
 
@@ -168,7 +172,18 @@ impl AutomationRoots {
     /// May the file or folder at `path` be read (or written)? It must lie inside one of the roots
     /// of that kind. `Err` says why not.
     pub fn check(&self, path: impl AsRef<Path>, access: Access) -> Result<(), String> {
-        let path = path.as_ref();
+        self.check_as(path.as_ref(), access, Given::Text)
+    }
+
+    /// [`AutomationRoots::check`] for a path `std::fs::canonicalize` returned for a path that
+    /// passed it: on Windows a file on a mapped drive comes back as `\\?\UNC\host\share\…`, which
+    /// isn't refused from its text here (the person's mapped drive led there). It must still lie
+    /// inside a root, as the mapped drive's root does.
+    pub fn check_canonical(&self, path: impl AsRef<Path>, access: Access) -> Result<(), String> {
+        self.check_as(path.as_ref(), access, Given::Canonical)
+    }
+
+    fn check_as(&self, path: &Path, access: Access, given: Given) -> Result<(), String> {
         let shown_path = path.display();
         if self.local {
             if cfg!(windows) {
@@ -190,7 +205,7 @@ impl AutomationRoots {
                 Access::Write => Err(format!("automation filesystem access is not granted: write authority is absent: {shown_path}")),
             };
         }
-        let resolved = resolve(path)?;
+        let resolved = resolve_as(path, given)?;
         if access == Access::Write && self.no_write.iter().any(|dir| inside(&resolved, dir)) {
             return Err(format!("automation path rejected: inside the app's settings folder, which holds the agent settings: {shown_path}"));
         }
@@ -286,14 +301,30 @@ pub fn check_read(path: impl AsRef<Path>) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check(path.as_ref(), Access::Read))
 }
 
+/// May `path`, which `std::fs::canonicalize` returned for a path that passed [`check_read`], be
+/// read here? Its mapped drive's share prefix isn't refused from its text
+/// ([`AutomationRoots::check_canonical`]). Always, without roots in force.
+pub fn check_read_canonical(path: impl AsRef<Path>) -> Result<(), String> {
+    current().map_or(Ok(()), |r| r.check_canonical(path.as_ref(), Access::Read))
+}
+
 /// May `path` be written here? Always, without roots in force.
 pub fn check_write(path: impl AsRef<Path>) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check(path.as_ref(), Access::Write))
 }
 
+/// Where a path to check came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Given {
+    /// Text from a request: a path on another computer is refused from it.
+    Text,
+    /// What `std::fs::canonicalize` returned for a checked path: `\\?\UNC\…` is a mapped drive.
+    Canonical,
+}
+
 /// `path` made absolute with its links followed; for a path that doesn't exist (yet), its nearest
 /// existing folder's links followed and the rest appended.
-fn resolve(path: &Path) -> Result<PathBuf, String> {
+fn resolve_as(path: &Path, given: Given) -> Result<PathBuf, String> {
     if path.as_os_str().is_empty() {
         return Err("automation path rejected: path is empty".into());
     }
@@ -301,20 +332,27 @@ fn resolve(path: &Path) -> Result<PathBuf, String> {
     if cfg!(windows) && path.components().any(|c| matches!(c, Component::Normal(n) if is_device_name(&n.to_string_lossy()))) {
         return Err(format!("automation path rejected: reserved device names are not allowed: {}", path.display()));
     }
+    let mapped = given == Given::Canonical && path.to_string_lossy().starts_with(r"\\?\UNC\");
     // Before anything below touches the file system: on Windows, looking up a path on another
     // computer opens a connection to it, which sends the user's sign-in response there.
-    if cfg!(windows) {
+    if cfg!(windows) && !mapped {
         refuse_remote(path, path)?;
     }
     // Lexical on Windows (no file system call), so the result is checked the same way: a relative
     // path made absolute against a working directory on a share lands on that share.
     let absolute = std::path::absolute(path).map_err(|e| format!("automation path rejected: cannot resolve {}: {e}", path.display()))?;
-    if cfg!(windows) {
+    if cfg!(windows) && !mapped {
         refuse_remote(&absolute, path)?;
     }
+    nearest_canonical(path, &absolute)
+}
+
+/// `absolute` with its links followed; for a path that doesn't exist (yet), its nearest existing
+/// folder's links followed and the rest appended. `path` is the path as given, for messages.
+fn nearest_canonical(path: &Path, absolute: &Path) -> Result<PathBuf, String> {
     // The names below the nearest existing folder, last first.
     let mut missing: Vec<OsString> = vec![];
-    let mut at = absolute.as_path();
+    let mut at = absolute;
     loop {
         match std::fs::canonicalize(at) {
             Ok(mut found) => {
@@ -696,6 +734,60 @@ mod tests {
             let e = roots.check(r"\\?\GLOBALROOT\Device\Mup\127.0.0.1\no-such-share\a.wav", access).unwrap_err();
             assert!(e.contains("device paths"), "{e}");
         }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A path that names another computer as text stays refused when it is checked as a real path:
+    /// only the `\\?\UNC\` form `canonicalize` gives a mapped drive skips the text check.
+    #[cfg(windows)]
+    #[test]
+    fn windows_checks_a_real_path_on_another_computer_against_the_roots() {
+        let (base, roots) = folders("canonical-text");
+        for path in [r"\\127.0.0.1\no-such-share\a.wav", "//127.0.0.1/no-such-share/a.wav", r"\\127.0.0.1\no-such-share\a.wav:s"] {
+            let e = roots.check_canonical(path, Access::Read).unwrap_err();
+            assert!(e.contains("another computer"), "{path}: {e}");
+        }
+        let e = roots.check_canonical(r"\\?\GLOBALROOT\Device\Mup\127.0.0.1\no-such-share\a.wav", Access::Read).unwrap_err();
+        assert!(e.contains("device paths"), "{e}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Roots on a mapped drive resolve to `\\?\UNC\host\share\…`, so do the files inside them and
+    /// a settings folder on that share (a roaming profile). Played here with this computer's own
+    /// administrative share, the same folder a mapped drive would name; skipped where that share
+    /// isn't there.
+    #[cfg(windows)]
+    #[test]
+    fn windows_roots_on_a_mapped_drive_allow_their_real_paths_and_keep_the_settings_folder() {
+        let (base, _) = folders("mapped");
+        std::fs::create_dir_all(base.join("out/settings")).unwrap();
+        let text = base.to_string_lossy().into_owned();
+        let (drive, rest) = (&text[..1], &text[3..]);
+        let share = PathBuf::from(format!(r"\\localhost\{drive}$\{rest}"));
+        let Ok(real_base) = std::fs::canonicalize(&share) else {
+            eprintln!("skipped: no administrative share at {}", share.display());
+            let _ = std::fs::remove_dir_all(base);
+            return;
+        };
+        let root = |dir: &str| {
+            let resolved = real_base.join(dir);
+            Root { shown: plain(resolved.clone()), resolved }
+        };
+        let roots = Arc::new(AutomationRoots { read: vec![root("in")], write: vec![root("out")], no_write: Vec::new(), local: false });
+        let roots = AutomationRoots::denying_writes_in(&roots, &share.join("out/settings"));
+
+        let file = std::fs::canonicalize(base.join("in/a.scraft")).unwrap();
+        let real = real_base.join("in").join("a.scraft");
+        assert!(real.to_string_lossy().starts_with(r"\\?\UNC\"), "{}", real.display());
+        assert_ne!(real, file);
+        assert!(roots.check(&real, Access::Read).unwrap_err().contains("another computer"));
+        assert_eq!(roots.check_canonical(&real, Access::Read), Ok(()));
+        let e = roots.check_canonical(real_base.join("outside").join("secret.scraft"), Access::Read).unwrap_err();
+        assert!(e.contains("outside the read root"), "{e}");
+
+        assert_eq!(roots.check_canonical(real_base.join("out").join("new.wav"), Access::Write), Ok(()));
+        let e = roots.check_canonical(real_base.join("out").join("settings").join("agents.toml"), Access::Write).unwrap_err();
+        assert!(e.contains("settings folder"), "{e}");
         let _ = std::fs::remove_dir_all(base);
     }
 
