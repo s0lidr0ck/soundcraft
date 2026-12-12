@@ -6,7 +6,7 @@ input), and every command is reachable from:
 
 | Surface | How |
 |---|---|
-| Desktop app control channel | `soundcraft --control <port>` (`0` = pick a free port; printed as `SOUNDCRAFT_CONTROL_PORT=…`) |
+| Desktop app control channel | `soundcraft --control <port>` (`0` = pick a free port; printed as `SOUNDCRAFT_CONTROL_PORT=…`, then the run's token file as `SOUNDCRAFT_CONTROL_TOKEN_FILE=…`; see [Signing in](#signing-in)) |
 | CLI against a running app | `soundcraft-cli app --port <port> <method or command id> [JSON]` (see [cli.md](cli.md)) |
 | Headless CLI | `soundcraft-cli run --demo --cmd 'mix.volume={"track":"Kick","db":-6}' --bounce out.wav` |
 | MCP (open window) | Let agents in (without the suite's `AI-MCP` flag, *Let AI agents use this window* and *Allow Agent Control* on *Preferences › AI Agents*; with it, the ArtCraft Launcher's *Settings › AI agents* switch), then your MCP client starts plain `soundcraft-cli mcp` by absolute path: the open window, files kept to the agent folders. With agents not let in, plain `mcp` works headless without file confinement ([mcp.md](mcp.md)) |
@@ -46,6 +46,29 @@ Newline-delimited JSON over TCP on `127.0.0.1`. One request per line, one reply 
 
 Errors: `{"id": 1, "ok": false, "error": "bad parameters for `mix.volume`: no track named `Nope`"}`. A line that is not a JSON object with a string `method` gets one error reply, and the connection is closed.
 
+### Signing in
+
+Each run of `soundcraft --control <port>` makes a new random token and keeps it in a file only
+your user account can read: `control-<port>.token` in the settings folder (see
+`SOUNDCRAFT_CONFIG_DIR` below), or `soundcraft-control-<port>.token` in the temp folder when the
+run has no settings folder. The app prints the file's path as `SOUNDCRAFT_CONTROL_TOKEN_FILE=…`;
+the token itself is never printed or logged. If the token can't be made, no control server starts.
+
+A connection must sign in before its first request. Either send the token in one line:
+
+```json
+{"id": 0, "method": "auth", "params": {"token": "<the file's content>"}}
+{"id": 0, "ok": true, "result": {"authenticated": true}}
+```
+
+or use the challenge handshake, which never sends the token and lets the client check that the
+app holds it before revealing anything: `auth.challenge {clientNonce}` is answered with
+`{serverNonce, serverProof}`, then `auth {proof}` signs in (the same handshake as the agents
+channel; `soundcraft-cli app` and `mcp --connect` use it, reading the token file themselves).
+Anything else before signing in is answered `authentication required` and the connection closes.
+A connection has 10 seconds to sign in, with lines of at most 1 MiB until it has; after that, a
+connection that sends nothing for 10 minutes is closed.
+
 ## Methods
 
 | Method | Params | What it does |
@@ -66,7 +89,7 @@ Errors: `{"id": 1, "ok": false, "error": "bad parameters for `mix.volume`: no tr
 | `ui.move` | `{x, y}` | Move the pointer. |
 | `ui.key` | `{key, cmd?, shift?, alt?, ctrl?}` | Key press (`Space`, `Enter`, `A`, `F7`, `=`…). |
 | `ui.text` | `{text}` | Type text into the focused field. At most 64 KiB of UTF-8 text per request. |
-| `ui.screenshot` | `{path?}` | PNG of the window (base64 in `png_base64` when no path). Exactly one reply per request. A request is bound to the window geometry, focus state and open session it was admitted for. A geometry or DPI change is retried within its 8 s deadline, then fails `screenshot stale`; a change of focused window or of the open document cancels it (`screenshot canceled: focus changed` / `... the session changed`) because those pixels must not be reported as a capture of the new state. It can also fail `screenshot queue full` (8 pending, 4 in flight), `screenshot too large` (64 MiB per image, 192 MiB aggregate **encoding peak**), `screenshot path longer than 4096 bytes`, or `screenshot unavailable: the window has no capturable size yet` (a first request before any window geometry is known, e.g. minimised before the first paint). Each request reserves its own worst-case encode peak — the captured RGBA image plus the raw copy, PNG buffer and base64 text built during encoding — so several small captures cannot retain or encode full-size images past the aggregate. The callback never writes a file: encoding and writing happen after collection, and a result arriving after the deadline returns `screenshot timed out` without creating the file. A native hidden/minimised window is asked for an explicit paint; browser hidden tabs cannot paint on request and time out. |
+| `ui.screenshot` | `{path?}` | PNG of the window (base64 in `png_base64` when no path). The file is written as exports are: checked against the agent folders on the agents channel, and never through a link that leads nowhere, into something that isn't a regular file, or into a hard-linked file. Exactly one reply per request. A request is bound to the window geometry, focus state and open session it was admitted for. A geometry or DPI change is retried within its 8 s deadline, then fails `screenshot stale`; a change of focused window or of the open document cancels it (`screenshot canceled: focus changed` / `... the session changed`) because those pixels must not be reported as a capture of the new state. It can also fail `screenshot queue full` (8 pending, 4 in flight), `screenshot too large` (64 MiB per image, 192 MiB aggregate **encoding peak**), `screenshot path longer than 4096 bytes`, or `screenshot unavailable: the window has no capturable size yet` (a first request before any window geometry is known, e.g. minimised before the first paint). Each request reserves its own worst-case encode peak — the captured RGBA image plus the raw copy, PNG buffer and base64 text built during encoding — so several small captures cannot retain or encode full-size images past the aggregate. The callback never writes a file: encoding and writing happen after collection, and a result arriving after the deadline returns `screenshot timed out` without creating the file. A native hidden/minimised window is asked for an explicit paint; browser hidden tabs cannot paint on request and time out. |
 | `app.quit` | `{}` | Quit. |
 | `agent.folders` | `{}` | The folders an agent request may open (`read_folder`) and save (`write_folder`) files in; on `--control`, `unrestricted: true`. |
 | `engine.execute {command: "ui.agent_settings"}` | `{controlPort?, readRoot?, writeRoot?, whenAppClosed?}` | The agent settings of Preferences › AI Agents and where the agents channel stands; with params, saves them. Refused for agents. |
@@ -86,6 +109,7 @@ Scripted input (`ui.click`, `ui.drag`, `ui.scroll`, `ui.zoom`, `ui.key`, `ui.tex
 
 ```sh
 P=$(soundcraft --demo --control 0 | sed -n 's/SOUNDCRAFT_CONTROL_PORT=//p')   # or read stderr
+# soundcraft-cli app finds the run's token file itself.
 soundcraft-cli app --port $P mix.solo '{"track":"Bass"}'
 soundcraft-cli app --port $P transport.play
 soundcraft-cli app --port $P ui.screenshot '{"path":"/tmp/shot.png"}'

@@ -16,7 +16,8 @@
 //! An agent's request (through the shared agent link, `crate::agents`) runs inside its
 //! agent folders: every file its commands read or write goes through the engine's folder checks
 //! (`soundcraft_engine::file_access`), and so does what the input it queues runs until a UI pass
-//! has applied it. A screenshot path is checked before the capture, which writes it later.
+//! has applied it. A screenshot path is checked before the capture, and again when the capture writes it
+//! after the frame, under the same folders.
 //!
 //! Scripted-input methods reply only after a UI pass applied their events, and later requests wait
 //! behind that gesture. The connection's one-request-at-a-time reply order therefore also orders an
@@ -102,6 +103,9 @@ pub(crate) struct PendingShot {
     /// Taken once the single reply (success, timeout, cancellation or failure) was sent.
     reply: Option<Sender<Value>>,
     path: Option<String>,
+    /// The roots the request ran under (an agent's folders), in force again when the file is
+    /// written after the frame.
+    roots: Option<Arc<AutomationRoots>>,
     /// Geometry the request was admitted with; a change before completion cancels and retries.
     geometry: CaptureGeometry,
     /// Session identity at admission. A different document never receives these pixels.
@@ -761,6 +765,7 @@ fn admit(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Resul
         token,
         reply: Some(req.reply.clone()),
         path: path.map(str::to_string),
+        roots: file_access::current(),
         geometry,
         document: app.doc_epoch,
         deadline: app.clock_now() + SHOT_TIMEOUT,
@@ -924,7 +929,8 @@ pub fn drain_screenshots(app: &mut SoundApp, ctx: &egui::Context) {
             shot.fail(why);
             continue;
         }
-        shot.reply(encode(&image, shot.path.as_deref(), shot.token));
+        let reply = file_access::confine(shot.roots.as_ref(), || encode(&image, shot.path.as_deref(), shot.token));
+        shot.reply(reply);
     }
     app.pending_shots = keep;
     if !app.pending_shots.is_empty() {
@@ -965,16 +971,17 @@ pub fn png_bytes(img: &egui::ColorImage) -> Result<Vec<u8>, String> {
 }
 
 /// Encode a completed screenshot, writing it to `path` or returning base64, and report the image size and request
-/// token.
+/// token. The file is written as every export is (`soundcraft_engine::io::write_file`): checked against the roots in
+/// force, and never through a dangling link, into a file that isn't a regular one, or a hard link.
 fn encode(img: &egui::ColorImage, path: Option<&str>, token: u64) -> Value {
     let bytes = match png_bytes(img) {
         Ok(b) => b,
         Err(e) => return err(e),
     };
     match path {
-        Some(p) => match std::fs::write(p, &bytes) {
+        Some(p) => match soundcraft_engine::io::write_file(p, &bytes) {
             Ok(()) => ok(json!({"request": token, "path": p, "width": img.size[0], "height": img.size[1]})),
-            Err(e) => err(format!("{p}: {e}")),
+            Err(e) => err(e),
         },
         None => ok(json!({"request": token, "png_base64": base64(&bytes), "width": img.size[0], "height": img.size[1]})),
     }

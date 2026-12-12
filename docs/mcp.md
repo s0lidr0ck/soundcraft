@@ -98,7 +98,7 @@ soundcraft-cli mcp --demo             # headless, starting from the demo session
 ```
 
 `mcp --connect PORT` still works for one release and prints that it is deprecated: it talks to a
-`soundcraft --control` channel, which has no token and isn't confined. Use the open-window setup
+`soundcraft --control` channel, which signs in with that run's token but isn't confined. Use the open-window setup
 above instead.
 
 ## Confining file access

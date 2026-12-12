@@ -2,7 +2,7 @@
 //!
 //! - [`Backend`]: something that answers control-protocol methods (`engine.execute`,
 //!   `session.inspect`, `ui.*`…). [`Headless`] runs an in-process engine; [`Remote`] talks to a
-//!   running app's `--control` port, or the agents channel of the open window ([`Remote::agents`]).
+//!   running app's `--control` port ([`Remote::control`], signed in with the run's token), or the agents channel of the open window ([`Remote::agents`]).
 //! - [`agents::Live`]: plain `soundcraft-cli mcp`. Before every call it looks for the open window
 //!   that lets agents in (its own Let AI agents use this window setting, or the ArtCraft Launcher's switch with the suite's
 //!   `AI-MCP` flag), and otherwise uses a [`Headless`] engine.
@@ -16,6 +16,8 @@
 pub mod agents;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod args;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod control_token;
 pub mod mcp;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod profile;
@@ -173,7 +175,7 @@ pub enum RemoteError {
     /// The request is longer than the agents channel accepts; it wasn't sent.
     #[error("the request is larger than the {max} bytes the SoundCraft window accepts from agents; nothing was sent: split it into smaller calls")]
     TooLarge { max: usize },
-    /// The challenge sign-in on the agents channel failed; the request wasn't sent.
+    /// The challenge sign-in failed, or there is no token to sign in with; the request wasn't sent.
     #[error("{0}")]
     SignIn(String),
 }
@@ -210,10 +212,14 @@ pub struct Remote {
     next_id: u64,
     /// How long a request waits for its reply.
     read_timeout: Duration,
-    /// The agent token of the window's agents channel; `None` for `--control`, which has none.
+    /// The token the connection signs in with: the agents channel's, or a `--control` run's
+    /// ([`control_token`]).
     token: Option<String>,
     /// The longest request line the app accepts; `None`: the app's own limit decides.
     max_request: Option<usize>,
+    /// The `--control` port whose run's token each new connection signs in with ([`Self::control`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    control_port: Option<u16>,
 }
 
 /// The app answers within 90 s (it replies `timeout` itself after that), so a longer silence
@@ -223,7 +229,24 @@ const READ_TIMEOUT: Duration = Duration::from_secs(120);
 impl Remote {
     /// A client for the app at `target`; it connects on the first request.
     pub fn new(target: &ControlTarget) -> Self {
-        Remote { addr: target.to_string(), conn: None, next_id: 1, read_timeout: READ_TIMEOUT, token: None, max_request: None }
+        Remote {
+            addr: target.to_string(),
+            conn: None,
+            next_id: 1,
+            read_timeout: READ_TIMEOUT,
+            token: None,
+            max_request: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            control_port: None,
+        }
+    }
+
+    /// A running app's `--control` channel at `target`. Each connection signs in through the
+    /// challenge handshake with the token the app's current run keeps ([`control_token::find`],
+    /// read when connecting, so a restarted app's new token is picked up).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn control(target: &ControlTarget) -> Self {
+        Remote { control_port: Some(target.port), ..Remote::new(target) }
     }
 
     /// The open window's agents channel on `127.0.0.1:port`, signed in with `token` (from the
@@ -237,20 +260,28 @@ impl Remote {
             read_timeout: READ_TIMEOUT,
             token: Some(token),
             max_request: Some(craft_automation::security::MAX_REQUEST_BYTES),
+            control_port: None,
         };
         r.connection()?;
         Ok(r)
     }
 
-    /// The open connection, connecting (and on the agents channel signing in) first when there is
-    /// none.
+    /// The open connection, connecting (and signing in, on a channel with a token) first when
+    /// there is none.
     fn connection(&mut self) -> Result<&mut Connection, RemoteError> {
         if self.conn.is_none() {
             #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
             let mut conn = connect(&self.addr, self.read_timeout)?;
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(token) = &self.token {
-                sign_in(&mut conn, &self.addr, token)?;
+            {
+                let token = match (&self.token, self.control_port) {
+                    (Some(token), _) => Some(token.clone()),
+                    (None, Some(port)) => Some(control_token::find(profile::config_dir().as_deref(), port).map_err(RemoteError::SignIn)?),
+                    (None, None) => None,
+                };
+                if let Some(token) = token {
+                    sign_in(&mut conn, &self.addr, &token)?;
+                }
             }
             self.conn = Some(conn);
         }
@@ -349,17 +380,17 @@ fn sign_in(conn: &mut Connection, addr: &str, token: &str) -> Result<(), RemoteE
     let failed = |e: security::AutomationError| RemoteError::SignIn(e.to_string());
     let client_nonce = security::generate_nonce().map_err(failed)?;
     let challenge = handshake_step(conn, security::CHALLENGE_METHOD, json!({"clientNonce": client_nonce}))?
-        .map_err(|e| RemoteError::SignIn(format!("{addr} refused challenge authentication ({e}); the agent token was not used")))?;
+        .map_err(|e| RemoteError::SignIn(format!("{addr} refused challenge authentication ({e}); the token was not used")))?;
     let field = |key: &str| challenge.get(key).and_then(Value::as_str).filter(|v| security::is_hex256(v)).map(str::to_owned);
     let (Some(server_nonce), Some(server_proof)) = (field("serverNonce"), field("serverProof")) else {
-        return Err(RemoteError::SignIn(format!("{addr} answered the challenge without a proof; the agent token was not used")));
+        return Err(RemoteError::SignIn(format!("{addr} answered the challenge without a proof; the token was not used")));
     };
     if !security::proof_matches(token, ProofRole::Server, &client_nonce, &server_nonce, &server_proof) {
-        return Err(RemoteError::SignIn(format!("{addr} could not prove it holds SoundCraft's agent token; nothing was sent to it")));
+        return Err(RemoteError::SignIn(format!("{addr} could not prove it holds SoundCraft's token; nothing was sent to it")));
     }
     let proof = security::handshake_proof(token, ProofRole::Client, &client_nonce, &server_nonce).map_err(failed)?;
     handshake_step(conn, security::AUTH_METHOD, json!({"proof": proof}))?
-        .map_err(|e| RemoteError::SignIn(format!("SoundCraft refused the agent token: {e}")))?;
+        .map_err(|e| RemoteError::SignIn(format!("SoundCraft refused the token: {e}")))?;
     Ok(())
 }
 
