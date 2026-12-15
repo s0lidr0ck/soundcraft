@@ -163,3 +163,18 @@ fn double_clicking_the_edit_window_name_plate_opens_rename() {
 fn double_clicking_the_mix_strip_name_plate_opens_rename() {
     assert_double_click_renames(true, "narrow Mix strip");
 }
+
+/// A folder's name plate is named as a folder track by its full name, even when the plate shows it shortened.
+#[test]
+fn a_shortened_folder_name_keeps_its_full_accessible_name() {
+    const FOLDER: &str = "Background Vocal Group 12";
+    let mut h = harness();
+    h.state_mut().engine.execute("track.move_to_new_folder", &serde_json::json!({"tracks": [NAME], "name": FOLDER})).unwrap();
+    h.run_steps(4);
+    let plate = h.get_by_label(&format!("{FOLDER}, folder track")).rect();
+    let shortened = h.output().shapes.iter().any(|s| match &s.shape {
+        Shape::Text(t) => plate.contains(t.visual_bounding_rect().center()) && t.galley.job.text.ends_with(" 12") && t.galley.job.text != FOLDER,
+        _ => false,
+    });
+    assert!(shortened, "the folder plate shows {FOLDER:?} shortened");
+}
