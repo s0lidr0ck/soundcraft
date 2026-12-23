@@ -404,7 +404,7 @@ fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
     }
     let _ = app.run(id, json!({}));
     // In Shuffle the next clip moves into the gap: the next Delete must not take it as well.
-    if app.engine.session().find_clip(open).is_none() && target_clip(app).is_some_and(|next| selected_part(app, next).is_some()) {
+    if target_clip(app).is_some_and(|next| selected_part(app, next).is_some()) {
         let _ = app.run("edit.select", json!({"start": part.start}));
     }
     true

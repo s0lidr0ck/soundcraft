@@ -2517,6 +2517,23 @@ mod tests {
         assert_eq!(s.find_clip(second).map(|(_, c)| c.start), Some(0), "it moved into the gap and stays");
     }
 
+    /// Deleting only the end of the open clip in Shuffle also moves the next clip into the gap.
+    #[test]
+    fn delete_twice_at_the_end_of_the_open_clip_in_shuffle_leaves_the_next_clip_whole() {
+        let (mut rig, second) = second_clip_in("step_grid", &[60]);
+        let first = ClipId(rig.clip);
+        rig.app.run("edit.mode", json!({"mode": "shuffle"})).unwrap();
+        rig.app.run("edit.select", json!({"clips": [first]})).unwrap();
+        rig.frame(vec![]);
+        rig.app.run("edit.select", json!({"tracks": ["Keys"], "start": 48_000, "end": 96_000})).unwrap();
+        for _ in 0..2 {
+            press(&mut rig, egui::Key::Backspace, Modifiers::NONE);
+        }
+        let s = rig.app.engine.session();
+        assert_eq!(s.find_clip(first).map(|(_, c)| c.length), Some(48_000), "its end is gone");
+        assert_eq!(s.find_clip(second).map(|(_, c)| (c.start, c.length)), Some((48_000, 96_000)), "it moved into the gap, whole");
+    }
+
     /// A clip opened in another view first is still scrolled to when the piano roll shows it.
     #[test]
     fn the_piano_roll_scrolls_to_the_notes_of_a_clip_opened_in_another_view() {
