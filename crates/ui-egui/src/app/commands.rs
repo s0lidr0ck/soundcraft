@@ -125,6 +125,11 @@ impl SoundApp {
         }
     }
 
+    /// Whether the save asked for now is the person's own before quitting.
+    pub(crate) fn saves_before_quit(&self) -> bool {
+        self.dialogs.saves_to_quit() && !self.remote_request
+    }
+
     /// Why `id` can't run while a session is being opened, if it can't.
     fn refused_while_opening(&mut self, id: &str) -> Option<String> {
         if !self.opening.busy() {
@@ -132,8 +137,7 @@ impl SoundApp {
         }
         // The new session would cut a take short, and a save could replace the file being read.
         // (the save before quitting goes ahead: the other session isn't opened after it)
-        let quitting = self.dialogs.saves_to_quit() && !self.remote_request;
-        if id == "transport.record" || (id.starts_with("session.save") && !quitting) {
+        if id == "transport.record" || (id.starts_with("session.save") && !self.saves_before_quit() && !self.saves.finishing) {
             self.ui.say(crate::opening::wait_for_it().into());
             return Some(self.ui.status.clone());
         }

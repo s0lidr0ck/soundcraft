@@ -117,7 +117,7 @@ pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, 
     let Some(path) = path.filter(|_| !cfg!(target_arch = "wasm32") && !app.engine.transport.recording) else {
         return app.run(id, params);
     };
-    if crate::bounce::refuses_session_switch(app) {
+    if crate::bounce::refuses_session_switch(app) || crate::save::refuses_session_switch(app) {
         return Err(app.ui.status.clone());
     }
     let asked = app.opening.asked.take_if(|a| a.id == id && a.path == path);
@@ -161,8 +161,9 @@ fn asking(app: &SoundApp) -> bool {
 /// Starts a waiting read and opens a finished one. Called every frame from `logic`.
 pub fn step(app: &mut SoundApp) {
     // The new session waits for the answer: a question (to save before quitting, say) is about the
-    // one that is open, and would be answered for the other.
-    if asking(app) {
+    // one that is open, and would be answered for the other. So does a save of the open one: it may be the
+    // one before quitting, or the answer to that question.
+    if asking(app) || app.saves.busy() {
         return;
     }
     // What went wrong is on the status line. The files that waited were for the session that didn't
@@ -641,6 +642,60 @@ mod tests {
                 assert_eq!(on_disk(), answer == "Save", "{case}: what was saved");
             }
         }
+    }
+
+    /// Only one of the two runs at a time, or a save would find another session open when its audio is written.
+    #[test]
+    fn a_save_in_the_background_and_a_session_being_read_keep_apart() {
+        let saved = Saved::new("save-apart");
+        let demo = || {
+            let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+            app.saves.at_least = 0;
+            app
+        };
+        let mine = json!({"path": saved.0.join("Mine").join("Mine.scraft")});
+        let mut app = demo();
+        assert!(crate::save::start(&mut app, "session.save_as", &mine));
+        assert!(run(&mut app, "session.open", json!({"path": saved.song()})).is_err());
+        assert!(!app.opening.busy(), "a session is read while a save is at it");
+
+        let mut app = demo();
+        let _tx = start(&mut app, &saved.song());
+        assert!(!crate::save::start(&mut app, "session.save_as", &mine), "a save starts while a session is read");
+        assert!(app.run("session.save_as", mine).is_err());
+    }
+
+    /// The save before quitting is the one that goes ahead, however long its audio takes: the session that was read
+    /// doesn't come in under it.
+    #[test]
+    fn a_long_save_before_quitting_is_not_cut_off_by_the_session_being_read() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let saved = Saved::new("quit-long");
+        let wav = extra(&saved);
+        let mine = saved.0.join("Mine").join("Mine.scraft");
+        let mut app = app();
+        app.run("session.save_as", json!({"path": mine})).unwrap();
+        app.run("file.import_audio", json!({"path": wav})).unwrap();
+        app.saves.at_least = 0;
+        let tx = start(&mut app, &saved.song());
+        let mut h = harness(app);
+        h.run_steps(2);
+        crate::dialogs::run_or_ask(h.state_mut(), "app.quit", json!({})).unwrap();
+        tx.send(saved.read()).unwrap();
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::Button, "Save").click();
+        for _ in 0..2_000 {
+            h.run_steps(1);
+            if h.state().quit_requested || h.state().engine.session().track_by_name("Kick").is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let app = h.state();
+        assert!(app.quit_requested && !app.engine.is_dirty(), "{}", app.ui.status);
+        let back = Session::from_json(&std::fs::read_to_string(&mine).unwrap()).unwrap();
+        assert_eq!(back.sources.len(), 1, "the imported audio is saved");
     }
 
     /// A short audio file beside the saved session.

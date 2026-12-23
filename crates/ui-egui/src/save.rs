@@ -33,13 +33,23 @@ pub struct Saves {
     failed: Vec<String>,
     /// Saves run at once: for a caller that takes the end of the call for the end of the save.
     at_once: bool,
+    /// The command of a save whose audio is written is running: it was let in when it was asked for.
+    pub(crate) finishing: bool,
     /// Saves with less audio than this to write run at once ([`LONG`]).
     pub at_least: u64,
 }
 
 impl Default for Saves {
     fn default() -> Self {
-        Saves { running: None, stopping: Vec::new(), queue: std::collections::VecDeque::new(), failed: Vec::new(), at_once: false, at_least: LONG }
+        Saves {
+            running: None,
+            stopping: Vec::new(),
+            queue: std::collections::VecDeque::new(),
+            failed: Vec::new(),
+            at_once: false,
+            finishing: false,
+            at_least: LONG,
+        }
     }
 }
 
@@ -142,6 +152,10 @@ impl Saves {
 /// command. The action waiting for a save dialog's answer then waits for this save.
 pub(crate) fn start(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     if app.saves.at_once || !matches!(id, "session.save" | "session.save_as" | "session.save_copy") {
+        return false;
+    }
+    // While another session is read only the save before quitting goes ahead: the command says so.
+    if app.opening.busy() && !app.saves_before_quit() {
         return false;
     }
     let mut job = Job::new(app, id, params);
@@ -296,7 +310,9 @@ fn finish(app: &mut SoundApp, job: Job) {
     if job.file.is_some() && job.file != app.engine.path {
         return failed(app, &job, "the session was saved as another file meanwhile");
     }
+    app.saves.finishing = true;
     let saved = file_access::confine(job.roots.as_ref(), || app.run(&job.id, job.params.clone()));
+    app.saves.finishing = false;
     app.engine.drop_offered_saves();
     match saved {
         // The command has put the warning on the status line.
