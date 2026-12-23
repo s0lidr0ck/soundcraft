@@ -1,6 +1,6 @@
 # Where SoundCraft falls short of Pro Tools
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-23 · **Change:** minor (G-03: AAF stereo tracks stored as two mono channels come in as stereo; previously minor: G-03: AAFs bring in track volume and pan; previously minor: G-03: AAFs with external media bring in clip gain, fades and markers; previously trivial: G-19: what of the shared craft-libs UI layer is done, and the hours left per phase; previously trivial: G-01: record-enable no longer forces input monitoring; Options > Monitor Input on Record-Enabled Tracks turns it back on, #42; previously minor: G-05: AU editors (#501); previously minor: G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-01: latency reporting; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-23 · **Change:** minor (G-03: AAF stereo tracks stored as two mono channels come in as stereo; previously minor: G-03: AAFs bring in track volume and pan; previously minor: G-03: AAFs with external media bring in clip gain, fades and markers; previously minor: G-06: long imports play from disk at once; previously trivial: G-01: the open input says when it does not run at the chosen buffer; previously trivial: G-01: Window › System Usage also shows the dropouts the audio device reported (xruns); previously trivial: G-19: what of the shared craft-libs UI layer is done, and the hours left per phase; previously trivial: G-01: record-enable no longer forces input monitoring; Options > Monitor Input on Record-Enabled Tracks turns it back on, #42; previously minor: G-05: AU editors (#501); previously minor: G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-01: latency reporting; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Every known shortfall, one entry each, ranked by how much it stops a Pro Tools user from doing
 real work in SoundCraft. This is the work list: pick from the top. Rows marked **alpha blocker**
@@ -20,7 +20,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 | G-03 | **Alpha blocker.** Session exchange remains incomplete (AAF import only, of external WAV and MXF or embedded PCM; no AAF/OMF export, OMF import or `.ptx`) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
 | G-04 | Open correctness bugs in features counted as done (~25 issues) | Stability | this file | 25–40 |
 | G-05 | (Entitlement part: alpha blocker for the mix row) Third-party VST3s blocked in the signed macOS build | Ecosystem | [plugin-parity.md](plugin-parity.md) | 5–10 |
-| G-06 | Sources decoded whole into RAM (recording to disk is done: #84, #888) | Performance | [hardware-parity.md](hardware-parity.md) | 15–25 |
+| G-06 | Compressed, converted and short sources decoded whole into RAM (recording to disk is done: #84, #888; long WAV and AIFF files play from disk) | Performance | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-07 | Nothing is compared against Pro Tools' output (no fidelity harness) | Features | this file | 20–30 |
 | G-08 | Built-in plugin catalogue thin and unverified | Features | [plugin-parity.md](plugin-parity.md) | 80–120 |
 | G-09 | English-first UI with pt-BR and zh-Hans catalogs (neither native-reviewed); all fixed UI strings covered, CJK fallback ships, no other Pro Tools languages and no RTL/complex-script shaping | Localization | [localization-parity.md](localization-parity.md) | 55–90 |
@@ -53,7 +53,9 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   and returns `applied: false`, with `buffer_size` null when unset; playback does not read those
   session values.
 - **Done (2026-10-25):** Window › System Usage shows the audio callback's load (render time over
-  buffer duration, average and peak) and counts late callbacks (dropouts); `ui.audio_load` for agents.
+  buffer duration, average and peak) and counts late callbacks (dropouts) and the
+  dropouts the device reported (xruns), or says that the audio system does not report them (WASAPI
+  playback); `ui.audio_load` for agents.
 - **Done (2026-11-25):** the Playback Engine shows the current choice when `ui.audio_device` or
   `setup.playback_engine` changed it while the window was closed or open, and Apply no longer puts
   an earlier choice back. Closing the window from the menu discards unapplied edits, as its close
@@ -67,7 +69,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   buffer. The note says the size the device runs at (`device.buffer_running`, from the open
   stream), and a device that reports one size (shared-mode WASAPI reports its period, 480 frames at
   48 kHz) is said to run only at that size. A size the driver takes while the stream runs at
-  another (a host may round it) is said too.
+  another (a host may round it) is said too. The open input has the same note, under Input and as
+  `input_buffer_note`.
 - **Done (2026-12-08):** latency reporting: the Playback Engine, `ui.audio_device` and
   `setup.playback_engine` show the input and output latency cpal reports per stream. ASIO reports
   the driver's figures; WASAPI shared under-reports (an RME UFX reported 49 ms for a measured 79 ms
@@ -194,8 +197,13 @@ launch #142; Linux #45, #107.
 - **Done:** recording to disk: takes are written to disk as they record (#84), and a take that
   reaches the readable file size goes on in a new file and is placed whole, crash recovery included
   (#888).
-- **Missing:** streaming sources from disk. Every source is decoded whole into the `SourcePool`.
-- **Impact:** hour-long multitrack sessions exhaust memory.
+- **Done:** long PCM WAV and AIFF files at the session's rate play from disk, when a session opens
+  and as soon as they are imported. An import into a saved session is copied into it at once; one
+  into a session never saved (or whose folder can't be written) plays the original until a save
+  copies it. If the original can't be read by then, the session is saved with a link to it.
+- **Missing:** playing compressed files, and files at another sample rate, from disk before the
+  session has been saved and opened again. A copy into a Media Folder is still decoded whole.
+- **Impact:** a session of many long compressed or converted imports can exhaust memory.
 - **Estimate:** ≈ 15–25 h.
 
 ### G-07. Fidelity harness against Pro Tools
@@ -326,6 +334,8 @@ missing. Out of scope unless the owner decides otherwise.
 | 2026-12-23 | minor | G-03 shrunk: a stereo track stored as two joined mono channels comes in from an AAF as one stereo track (#2598); its pan remains; estimates unchanged |
 | 2026-12-23 | minor | G-03 shrunk: a track's volume and pan come in from an AAF as fader, pan or automation (#2598); estimates unchanged |
 | 2026-12-23 | minor | G-03 shrunk: AAFs with external media bring in clip gain, gain lines, transitions as fades and markers, as embedded ones do (#2598); track volume and pan remain; estimates unchanged |
+| 2026-12-23 | minor | G-06: long WAV and AIFF imports play from disk at once; compressed and converted files remain. Estimate not remeasured |
+| 2026-12-23 | trivial | G-01: Window › System Usage also shows the dropouts the audio device reported (xruns), or says the audio system does not report them (WASAPI playback); `ui.audio_load` returns them as `xruns`; estimates unchanged |
 | 2026-12-21 | trivial | G-19: the shared UI layer's state: palette, sixteen theme colours, close buttons, Undo History and four dialog groups are shared; menu bar (#2860), shortcuts, toolbar, the other dialogs and most widgets are still own; ≈ 65–100 h left; G-19 estimate unchanged |
 | 2026-12-15 | trivial | G-01: record-enable no longer turns on input monitoring (only I does, or Options > Monitor Input on Record-Enabled Tracks), so the #42 evidence no longer cites forced monitoring; estimates unchanged |
 | 2026-12-11 | minor | G-02: `setup.midi_input_devices` switches the devices in the app (#1753); estimates unchanged |

@@ -70,8 +70,15 @@ type View = RwLock<Vec<(u64, Block)>>;
 type SpanRead = Box<dyn Fn(u64, usize) -> Result<Vec<Vec<f32>>, String> + Send + Sync>;
 
 enum Backing {
-    Audio { file: Arc<dyn craft_audio::ByteSource + Send + Sync>, ext: Option<String> },
-    Spans(SpanRead),
+    Audio {
+        file: Arc<dyn craft_audio::ByteSource + Send + Sync>,
+        ext: Option<String>,
+    },
+    /// `others` are the files it reads besides the stream's path.
+    Spans {
+        read: SpanRead,
+        others: Vec<PathBuf>,
+    },
 }
 
 /// A span of exactly `channels` channels of `len` frames, or an error.
@@ -156,6 +163,12 @@ impl StreamedAudio {
         &self.path
     }
 
+    /// Every file the audio is read from: one, unless it was put together from several.
+    pub fn files(&self) -> impl Iterator<Item = &Path> {
+        let others = if let Backing::Spans { others, .. } = &self.backing { others.as_slice() } else { &[] };
+        std::iter::once(&self.path).chain(others).map(PathBuf::as_path)
+    }
+
     /// Per channel, the (min, max) of each run of [`OVERVIEW_FRAMES`] frames.
     pub fn overview(&self) -> &[Vec<(f32, f32)>] {
         &self.overview
@@ -215,7 +228,7 @@ impl StreamedAudio {
     fn read_block(&self, idx: u64) -> Option<Block> {
         let start = idx.checked_mul(STREAM_BLOCK as u64).filter(|&s| s < self.frames)?;
         let len = usize::try_from((self.frames - start).min(STREAM_BLOCK as u64)).ok()?;
-        if let Backing::Spans(read) = &self.backing {
+        if let Backing::Spans { read, .. } = &self.backing {
             return checked_span(read, start, len, self.channels).ok().map(Arc::new);
         }
         let mut reader = lock(&self.reader);
@@ -424,7 +437,7 @@ impl StreamedAudio {
     /// The whole file from the start, a block at a time: `f` gets each block (every channel) in
     /// turn, so no more than a block is held at once. Stops at the first error `f` gives.
     pub fn for_each_block(&self, f: &mut dyn FnMut(&[Vec<f32>]) -> Result<(), String>) -> Result<(), String> {
-        if let Backing::Spans(read) = &self.backing {
+        if let Backing::Spans { read, .. } = &self.backing {
             let mut at = 0u64;
             while at < self.frames {
                 let n = (self.frames - at).min(STREAM_BLOCK as u64) as usize;
@@ -459,7 +472,7 @@ impl StreamedAudio {
     pub fn decode_span(&self, start: u64, len: usize) -> Result<Vec<Vec<f32>>, String> {
         let start = start.min(self.frames);
         let len = len.min(usize::try_from(self.frames - start).unwrap_or(usize::MAX));
-        if let Backing::Spans(read) = &self.backing {
+        if let Backing::Spans { read, .. } = &self.backing {
             return checked_span(read, start, len, self.channels);
         }
         let mut dec = self.open_decoder()?;
@@ -771,6 +784,15 @@ fn worker() {
     }
 }
 
+/// Whether the file `dec` reads can be played from disk in a session at `rate`: PCM WAV or AIFF at
+/// that rate, of a known length and at least `min_samples` samples (frames × channels).
+pub fn can_stream(dec: &Decoder<'_>, rate: u32, min_samples: u64) -> bool {
+    let info = dec.info();
+    let pcm = matches!(info.container, Container::Wav | Container::Aiff) && info.codec == CodecId::Pcm;
+    let big = info.frames.saturating_mul(u64::from(info.channels)) >= min_samples;
+    pcm && big && dec.length_known() && info.sample_rate == rate && (1..=MAX_STREAM_CHANNELS).contains(&info.channels)
+}
+
 /// Opens the PCM WAV or AIFF file at `path` to be played from disk, when it holds at least
 /// `min_samples` samples (frames × channels) at `rate`. `Ok(None)` for any other file: decode
 /// it whole instead. The returned audio holds no samples; its waveform overview is built here,
@@ -788,23 +810,12 @@ pub fn open_streamed_until(path: &Path, rate: u32, min_samples: u64, stop: &dyn 
     }
     let file = Arc::new(std::fs::File::open(path).map_err(|e| e.to_string())?);
     let dec = Decoder::open(Arc::clone(&file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())?;
-    open_streamed_audio_until(path, rate, min_samples, file, ext, dec, stop)
+    open_streamed_audio(path, rate, min_samples, file, ext, dec, stop)
 }
 
 /// Continue from the decoder used to check a recording's metadata, retaining the same bytes for later reads.
+/// Gives up when `stop` says to, as [`open_streamed_until`] does.
 pub fn open_streamed_audio(
-    path: &Path,
-    rate: u32,
-    min_samples: u64,
-    file: Arc<dyn craft_audio::ByteSource + Send + Sync>,
-    ext: Option<String>,
-    dec: Decoder<'static>,
-) -> Result<Option<Arc<SourceAudio>>, String> {
-    open_streamed_audio_until(path, rate, min_samples, file, ext, dec, &|| false)
-}
-
-/// [`open_streamed_audio`], giving up as [`open_streamed_until`] does.
-fn open_streamed_audio_until(
     path: &Path,
     rate: u32,
     min_samples: u64,
@@ -814,9 +825,7 @@ fn open_streamed_audio_until(
     stop: &dyn Fn() -> bool,
 ) -> Result<Option<Arc<SourceAudio>>, String> {
     let info = dec.info().clone();
-    let pcm = matches!(info.container, Container::Wav | Container::Aiff) && info.codec == CodecId::Pcm;
-    let big = info.frames.saturating_mul(u64::from(info.channels)) >= min_samples;
-    if !pcm || !big || !dec.length_known() || info.sample_rate != rate || info.channels == 0 || info.channels > MAX_STREAM_CHANNELS {
+    if !can_stream(&dec, rate, min_samples) {
         return Ok(None);
     }
     register(path, rate, usize::from(info.channels), Backing::Audio { file, ext }, Some(dec), info.frames, stop)
@@ -830,7 +839,8 @@ pub fn open_streamed_mono(
     read: impl Fn(u64, usize) -> Result<Vec<f32>, String> + Send + Sync + 'static,
 ) -> Result<Arc<SourceAudio>, String> {
     let read = move |start, len| read(start, len).map(|samples| vec![samples]);
-    register(path, rate, 1, Backing::Spans(Box::new(read)), None, frames, &|| false)?.ok_or_else(|| "could not start playback from disk".to_string())
+    register(path, rate, 1, Backing::Spans { read: Box::new(read), others: Vec::new() }, None, frames, &|| false)?
+        .ok_or_else(|| "could not start playback from disk".to_string())
 }
 
 /// Plays mono recordings as the channels of one of `frames` frames, each after some frames of silence
@@ -840,6 +850,8 @@ pub fn open_streamed_channels(rate: u32, frames: u64, channels: Vec<Option<(Arc<
     let width = channels.len();
     let first = channels.iter().flatten().find_map(|(audio, _)| streamed(audio));
     let path = first.map(|st| st.path.clone()).unwrap_or_default();
+    let files = channels.iter().flatten().filter_map(|(audio, _)| streamed(audio));
+    let others: Vec<_> = files.flat_map(|st| st.files().map(Path::to_path_buf).collect::<Vec<_>>()).filter(|file| *file != path).collect();
     // Whole recordings side by side have their waveforms already: they needn't be read again.
     let whole = channels.iter().map(|c| c.as_ref().filter(|(_, delay)| *delay == 0).and_then(|(audio, _)| streamed(audio)));
     let whole: Option<Vec<_>> = whole.map(|st| st.filter(|st| st.frames == frames && st.channels == 1)).collect();
@@ -860,7 +872,7 @@ pub fn open_streamed_channels(rate: u32, frames: u64, channels: Vec<Option<(Arc<
         };
         channels.iter().map(channel).collect()
     };
-    let backing = Backing::Spans(Box::new(read));
+    let backing = Backing::Spans { read: Box::new(read), others };
     let started = match whole.filter(|w| !w.is_empty()) {
         Some(whole) => {
             let overview = whole.iter().flat_map(|st| st.overview.clone()).collect();
@@ -894,7 +906,7 @@ fn register(
             return Err("stopped".into());
         }
         let b = match &backing {
-            Backing::Spans(read) => {
+            Backing::Spans { read, .. } => {
                 if frames >= length {
                     break;
                 }
@@ -1533,7 +1545,9 @@ mod tests {
     }
 
     /// The audio thread reads a stream's views while a publisher writes them back to back: a
-    /// cached block is found whichever view is being written.
+    /// cached block is found whichever view is being written. The reads start once the publisher
+    /// runs and go on until it has published many times beside them, so a busy machine cannot run
+    /// them without a race.
     #[test]
     fn a_reader_racing_publications_always_finds_a_cached_block() {
         let dir = Scratch::new("race");
@@ -1544,23 +1558,33 @@ mod tests {
         assert!(st.load(1).is_some());
         let x = STREAM_BLOCK as i64 + 5;
         let want = decoded.buffer.channels[0][x as usize];
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let published = Arc::new(AtomicU64::new(0));
         let publisher = {
-            let (st, stop) = (Arc::clone(&st), Arc::clone(&stop));
+            let (st, stop, published) = (Arc::clone(&st), Arc::clone(&stop), Arc::clone(&published));
             std::thread::spawn(move || {
-                let mut published = 0u64;
                 while !stop.load(Ordering::Relaxed) {
                     let cache = lock(&st.cache);
                     st.publish(&cache);
-                    published += 1;
+                    published.fetch_add(1, Ordering::Relaxed);
                 }
-                published
             })
         };
+        // A publisher that panicked is finished: both loops end, and `join` reports it.
+        while published.load(Ordering::Relaxed) == 0 && !publisher.is_finished() {
+            std::thread::yield_now();
+        }
+        let first = published.load(Ordering::Relaxed);
         let before = st.misses();
-        let wrong = (0..200_000).filter(|_| st.reader(true).at(0, x) != want).count();
+        let (mut reads, mut wrong, mut raced) = (0, 0, 0);
+        while (reads < 200_000 || raced < 1_000) && !publisher.is_finished() {
+            wrong += (0..1_000).filter(|_| st.reader(true).at(0, x) != want).count();
+            reads += 1_000;
+            raced = published.load(Ordering::Relaxed) - first;
+        }
         stop.store(true, Ordering::Relaxed);
-        assert!(publisher.join().unwrap() > 0);
+        publisher.join().unwrap();
+        assert!(reads >= 200_000 && raced >= 1_000, "{reads} reads raced {raced} publications");
         assert_eq!((wrong, st.misses() - before), (0, 0), "every read found the block");
     }
 

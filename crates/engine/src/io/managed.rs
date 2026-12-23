@@ -191,20 +191,27 @@ impl Finder {
             src.media_identity.as_ref(),
             src.reference.digest.or(selected),
             rate,
-            false,
-            Some((src.sample_rate, src.channels, src.frames)),
+            How { described: Some((src.sample_rate, src.channels, src.frames)), ..How::default() },
         )?;
         check_source(src, path, rate, loaded)
     }
 
     pub(crate) fn load_candidate(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, rate: u32, whole: bool) -> Result<Loaded> {
         let file = self.open_candidate(path)?;
-        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), rate, whole, None)?;
+        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), rate, How { whole, ..How::default() })?;
         check_source(src, path, rate, loaded)
     }
 
     pub(crate) fn enabled(&self) -> bool {
         self.settings.enabled
+    }
+
+    /// Whether the Media Folders hold a verified copy of the identified recording `src`: the lookup
+    /// that opening a session makes when the saved path fails. Unlike [`Finder::new`], it isn't put
+    /// off for a host that searches in the background after opening.
+    pub(crate) fn holds(e: &Engine, src: &Source) -> bool {
+        let mut finder = Self::base(e);
+        finder.enabled() && src.media_identity.as_ref().is_some_and(|identity| finder.find(identity, src.reference.digest).is_ok())
     }
 
     /// A verified copy of the recording, and its digest. With `expected`, only those exact bytes
@@ -385,7 +392,30 @@ pub(crate) fn linked_cost(frames: u64, channels: u16) -> Option<u64> {
 /// even when there is no embedded identity to check or look up in the catalog.
 pub(crate) fn load(path: &Path, identity: Option<&MediaIdentity>, expected: Option<[u8; 32]>, rate: u32, whole: bool) -> Result<Loaded> {
     file_access::check_read(path).map_err(error)?;
-    load_open(super::open_regular(path)?, path, identity, expected, rate, whole, None)
+    load_open(super::open_regular(path)?, path, identity, expected, rate, How { whole, ..How::default() })
+}
+
+/// [`load`] for a file being imported, giving up (with an error) as soon as `stop` says to: a long
+/// file is read twice, for its digest and for its waveform.
+pub(crate) fn load_until(path: &Path, rate: u32, stop: &dyn Fn() -> bool) -> Result<Loaded> {
+    file_access::check_read(path).map_err(error)?;
+    load_open(super::open_regular(path)?, path, None, None, rate, How { stop, ..How::default() })
+}
+
+/// How [`load_open`] reads a file.
+struct How<'a> {
+    /// Into memory, however long it is.
+    whole: bool,
+    /// The sample rate, channels and frames an AAF gives for it.
+    described: Option<(u32, u16, u64)>,
+    /// Asked between blocks: whether to give up.
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl Default for How<'_> {
+    fn default() -> Self {
+        How { whole: false, described: None, stop: &|| false }
+    }
 }
 
 fn load_open(
@@ -394,10 +424,9 @@ fn load_open(
     identity: Option<&MediaIdentity>,
     expected: Option<[u8; 32]>,
     rate: u32,
-    whole: bool,
-    // The sample rate, channels and frames an AAF import expects of the file.
-    described: Option<(u32, u16, u64)>,
+    how: How<'_>,
 ) -> Result<Loaded> {
+    let How { whole, described, stop } = how;
     let fail = |why: &dyn std::fmt::Display| error(format!("{}: {why}", path.display()));
     let (again, roots) = (path.to_path_buf(), file_access::current());
     let reopen = move || {
@@ -411,7 +440,7 @@ fn load_open(
             None => file_access::unconfined(open),
         }
     };
-    let (verified, digest) = verified::Verified::new(file, Box::new(reopen)).map_err(|e| fail(&e))?;
+    let (verified, digest) = verified::Verified::new(file, Box::new(reopen), stop).map_err(|e| fail(&e))?;
     if expected.is_some_and(|d| d != digest) {
         return Err(fail(&"its audio changed since the session was saved"));
     }
@@ -474,7 +503,7 @@ fn load_open(
                 && matches!(info.container, craft_audio::Container::Wav | craft_audio::Container::Aiff)
                 && info.codec == craft_audio::CodecId::Pcm
             {
-                let audio = soundcraft_mix::open_streamed_audio(path, rate, threshold, bytes, ext, dec)
+                let audio = soundcraft_mix::open_streamed_audio(path, rate, threshold, bytes, ext, dec, stop)
                     .map_err(|e| fail(&e))?
                     .ok_or_else(|| fail(&"cannot stream recording"))?;
                 return Ok(Loaded { audio, digest, metadata });
@@ -511,7 +540,7 @@ pub(crate) fn load_source(src: &Source, path: &Path, rate: u32, whole: bool) -> 
 /// length in frames.
 pub(crate) fn load_described(src: &Source, path: &Path, rate: u32, described: (u32, u16, u64)) -> Result<Loaded> {
     file_access::check_read(path).map_err(error)?;
-    let loaded = load_open(super::open_regular(path)?, path, None, None, rate, false, Some(described))?;
+    let loaded = load_open(super::open_regular(path)?, path, None, None, rate, How { described: Some(described), ..How::default() })?;
     check_source(src, path, rate, loaded)
 }
 

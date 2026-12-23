@@ -307,6 +307,32 @@ mod tests {
         assert!(heard(&e) == joined && heard(&reopened) == joined);
     }
 
+    /// Until a save copies it, a joined track plays from two files: a bounce can't replace either.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_bounce_replaces_neither_file_of_a_joined_track() {
+        use serde_json::json;
+        let _long = crate::io::StreamThreshold::set(1);
+        let dir = tempfile::tempdir().unwrap();
+        for (name, step) in [("Keys.L", 1i16), ("Keys.R", -1), ("Bass", 0)] {
+            let mut wav = craft_audio::pcm_wav_header(24_000, 1, 48_000, 16);
+            wav.extend((0..12_000i16).flat_map(|n| (n * step).to_le_bytes()));
+            std::fs::write(dir.path().join(format!("{name}.wav")), wav).unwrap();
+        }
+        let song = dir.path().join("Song.aaf");
+        std::fs::write(&song, include_bytes!("../../tests/fixtures/stereo-linked.aaf")).unwrap();
+        let mut e = crate::Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": song, "media_dir": dir.path()})).unwrap();
+        e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": dir.path(), "selected": [0]})).unwrap();
+        for name in ["Keys.L.wav", "Keys.R.wav"] {
+            let path = dir.path().join(name);
+            let original = std::fs::read(&path).unwrap();
+            let bounced = e.execute("file.bounce_mix", &json!({"path": path, "start": 0, "end": 1024, "replace": true}));
+            assert!(bounced.unwrap_err().to_string().contains("not used by session media"), "{name}");
+            assert!(std::fs::read(&path).unwrap() == original, "{name}");
+        }
+    }
+
     #[test]
     fn a_joined_file_is_named_after_both_channels() {
         for (left, right, want) in [

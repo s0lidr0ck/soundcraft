@@ -24,13 +24,17 @@ pub(super) struct Verified<S> {
 }
 
 impl<S: ByteSource> Verified<S> {
+    /// Reads all of `file` for its digest, giving up (with an error) between blocks when `stop` says to.
     /// `reopen` opens the file again, once `file` can't be read any more.
-    pub(super) fn new(file: S, reopen: Reopen<S>) -> io::Result<(Self, [u8; 32])> {
+    pub(super) fn new(file: S, reopen: Reopen<S>, stop: &dyn Fn() -> bool) -> io::Result<(Self, [u8; 32])> {
         let size = file.len();
         let mut hashes = Vec::new();
         let mut hash = blake3::Hasher::new();
         let mut buf = vec![0; BLOCK];
         for start in (0..size).step_by(BLOCK) {
+            if stop() {
+                return Err(io::Error::other("stopped"));
+            }
             let bytes = &mut buf[..(size - start).min(BLOCK as u64) as usize];
             file.read_at(start, bytes)?;
             hash.update(bytes);

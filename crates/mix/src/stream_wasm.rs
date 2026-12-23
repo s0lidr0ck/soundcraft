@@ -23,6 +23,10 @@ impl StreamedAudio {
         match self.0 {}
     }
 
+    pub fn files(&self) -> std::iter::Empty<&Path> {
+        match self.0 {}
+    }
+
     pub fn overview(&self) -> &[Vec<(f32, f32)>] {
         match self.0 {}
     }
