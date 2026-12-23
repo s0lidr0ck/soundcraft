@@ -299,6 +299,7 @@ impl SoundApp {
         if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
         }
+        self.autosave_midi_take(pass);
     }
 
     /// Arm the input for the record-enabled tracks. The takes go into the Media Folder set to
@@ -1395,6 +1396,54 @@ mod tests {
         assert!(plan_left.is_none(), "{plan_left:?}");
         assert!(status.contains("no autosave folder"), "{status}");
         assert!(!after_record.contains("still waiting to be placed"), "{after_record}");
+    }
+
+    /// What is played in a pass only becomes a clip at Stop: a crash before that must not lose it.
+    #[test]
+    fn midi_played_before_a_crash_comes_back_on_recovery() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-midi-crash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+        app.autosave_dir = Some(dir.clone());
+        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+        app.attach_midi(app.player.as_ref().unwrap());
+        let track = app.engine.execute("track.new", &json!({"name": "Keys", "kind": "instrument", "format": "stereo"})).unwrap()["tracks"][0].clone();
+        app.engine.execute("mix.record_arm", &json!({"tracks": [track], "value": true})).unwrap();
+        // Not through `handle_transport`: it also reads the transport back, which can catch the audio
+        // thread before it has read the Play, and then ends the pass at once (#3061).
+        app.start_recording();
+        assert!(app.engine.transport.recording, "{}", app.ui.status);
+        // The note is played once the audio thread runs the pass, and waited for until it is written down.
+        let started = std::time::Instant::now();
+        let waiting = || started.elapsed() < std::time::Duration::from_secs(10);
+        while app.player.as_ref().unwrap().position() <= app.record_start && waiting() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+        feed.receive(0, &[0x90, 60, 100]);
+        while app.midi_take.is_empty() && waiting() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.service_midi(0.0);
+        }
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+
+        // What a launch after a crash now would find (this one still holds the folder's lock).
+        let folder = std::fs::read_dir(&dir).unwrap().flatten().map(|d| d.path()).find(|d| d.join("recording.json").is_file()).unwrap();
+        let left = soundcraft_engine::autosave::Leftover {
+            dir: folder,
+            name: "Untitled".into(),
+            origin: None,
+            saved: std::time::SystemTime::now(),
+            recording: true,
+        };
+        let mut next = soundcraft_engine::Engine::default();
+        soundcraft_engine::autosave::recover(&mut next, &left).unwrap();
+        let clips = |e: &soundcraft_engine::Engine| e.session().tracks.iter().map(|t| t.clips().len()).sum::<usize>();
+        assert_eq!((clips(&app.engine), clips(&next)), (0, 1), "the note is only in the recovery");
+        app.stop_play();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// While a take Stop couldn't read waits to be recovered, Record refuses a new pass, and says
