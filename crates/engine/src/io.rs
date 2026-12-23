@@ -4501,6 +4501,18 @@ pub(crate) fn check_in_media_dir(path: &Path, media_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether the WAV at `path` in the media folder is there. A name that can't be a file, or a link that
+/// leads off this computer, isn't looked up.
+pub(crate) fn is_there(path: &Path) -> bool {
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return false };
+    #[cfg(not(target_arch = "wasm32"))]
+    if !may_look_up_in(path, &[folder]) {
+        return false;
+    }
+    let _ = folder;
+    !crate::file_access::names_no_file(name) && path.is_file()
+}
+
 /// The media folder of an AAF import, checked and resolved once for all the plan's sources: on a
 /// network folder each lookup is a round trip.
 pub(crate) struct MediaFolder {
