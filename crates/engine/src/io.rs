@@ -20,6 +20,8 @@ mod midi_take;
 mod open;
 mod record;
 mod render;
+#[cfg(not(target_arch = "wasm32"))]
+mod save_ahead;
 mod session;
 mod strip;
 
@@ -48,9 +50,18 @@ pub use record::{
 pub(crate) use record::{place_recording_reporting, take_file, take_names};
 pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, merge_to_stereo, refuse_longer, render_clip_gain, render_limit, sanitize_name};
+#[cfg(not(target_arch = "wasm32"))]
+use save_ahead::Follow;
+/// Nothing is written ahead of a save in the browser.
+#[cfg(target_arch = "wasm32")]
+enum Follow {}
+#[cfg(not(target_arch = "wasm32"))]
+pub use save_ahead::{SaveAhead, SavedAudio};
+#[cfg(test)]
+pub(crate) use session::STREAMS_OPENED;
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
-pub(crate) use session::{SourceReader, cut_short, frames_to_save, linked, open_session_linked};
+pub(crate) use session::{SourceReader, cut_short, frames_to_save, linked, open_session_linked, save_session_warned};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
 
@@ -1511,9 +1522,31 @@ fn clip_file(dir: &str, stem: &str, names: &mut ClipNames, on_disk: impl Fn(&Pat
     Ok(path)
 }
 
-/// Write `session` to `path`; returns the session with updated media paths, the number of audio
-/// files written and the final path.
-fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Session, usize, PathBuf)> {
+/// The imports a save could not copy, because their originals can't be read any more.
+#[derive(Default)]
+struct LeftOut {
+    /// Index in the session's sources, and the link saved in place of that source.
+    links: Vec<(usize, Source)>,
+    /// What to tell the person: one line per file.
+    why: Vec<String>,
+}
+
+/// Audio a save has to write: the stem of its file name, the audio and the index of each source playing it.
+type PendingAudio = (String, Arc<SourceAudio>, Vec<usize>);
+
+/// What a save will write, worked out before it writes anything.
+struct SavePlan {
+    /// The session as it will be saved; the sources in `pending` get their file names once written.
+    session: Session,
+    file: PathBuf,
+    audio_dir: PathBuf,
+    pending: Vec<PendingAudio>,
+    /// The text to save, when there is no audio to write first.
+    text: Option<String>,
+}
+
+/// Works out what saving `session` to `path` writes. Writes nothing itself.
+fn plan_save(session: &Session, path: &str, overwrite: bool) -> Result<SavePlan> {
     use std::collections::{HashMap, HashSet};
     let p = session_file(path);
     // Before any audio is written: a session saved outside the write root changes nothing.
@@ -1535,7 +1568,7 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
     // write (their stem, audio and the sources naming them) are written once the size is checked.
     let mut files: HashMap<*const SourceAudio, String> = HashMap::new();
     let mut queued: HashMap<*const SourceAudio, usize> = HashMap::new();
-    let mut pending: Vec<(String, Arc<SourceAudio>, Vec<usize>)> = Vec::new();
+    let mut pending: Vec<PendingAudio> = Vec::new();
     for (i, src) in s.sources.iter_mut().enumerate() {
         if linked(src) {
             // Its file stays where it is. A path from the session's old folder still names it.
@@ -1624,19 +1657,27 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
         session_size(p.display(), size, true)?;
         None
     };
+    Ok(SavePlan { session: s, file: p, audio_dir, pending, text: checked })
+}
+
+/// Write `session` to `path`; returns the session with updated media paths, the number of audio
+/// files written and the final path.
+/// An import whose original can no longer be read fails the save, unless `left_out` is given: then
+/// the file saved links to the original, and that is noted there.
+fn write_session(session: &Session, path: &str, overwrite: bool, mut left_out: Option<&mut LeftOut>) -> Result<(Session, usize, PathBuf)> {
+    let SavePlan { session: mut s, file: p, audio_dir, pending, text } = plan_save(session, path, overwrite)?;
+    let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut written = 0;
     for (stem, audio, sources) in &pending {
-        make_dir(&audio_dir)?;
-        let (name, new) = match soundcraft_mix::streamed(audio) {
-            // A take played from disk (a long import, a long recording) can be larger than memory:
-            // it is copied a block at a time instead of decoded whole.
-            #[cfg(not(target_arch = "wasm32"))]
-            Some(st) => store_streamed(&audio_dir, stem, &st, s.sample_rate.hz())?,
-            _ => {
-                let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
-                let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
-                let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
-                store_wav(&audio_dir, stem, &bytes)?
+        let (name, new) = match store_audio(&audio_dir, stem, session, sources, audio, left_out.as_deref_mut(), None)? {
+            Ok(stored) => stored,
+            Err(links) => {
+                for (i, link) in links {
+                    if let Some(src) = s.sources.get_mut(i) {
+                        *src = link;
+                    }
+                }
+                continue;
             }
         };
         for &i in sources {
@@ -1646,10 +1687,11 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
         }
         written += usize::from(new);
     }
-    if written > 0 {
+    if !pending.is_empty() {
+        // Also for files found there: whoever wrote them may not have come to this.
         sync_dir(&audio_dir);
     }
-    let text = match checked {
+    let text = match text {
         Some(text) => text,
         None => {
             let label = p.display().to_string();
@@ -1983,7 +2025,7 @@ pub(crate) fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String,
 /// free name, through the write roots' check and never over an existing one; a failure removes the
 /// part written. Returns the file's name and whether it is new.
 #[cfg(not(target_arch = "wasm32"))]
-fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, rate: u32) -> Result<(String, bool)> {
+fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, rate: u32, follow: Option<&Follow>) -> Result<(String, bool)> {
     let name = |k: u32| if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
     // A copy already there is reused under the spelling it has on disk, which the session then
     // records, so the folder still opens on a volume that tells names apart by case. The listing
@@ -2008,7 +2050,7 @@ fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, ra
                 })
                 .collect();
             found.sort_unstable();
-            if let Some((_, file)) = found.into_iter().find(|(_, file)| holds_streamed(&dir.join(file), st, rate)) {
+            if let Some((_, file)) = found.into_iter().find(|(_, file)| holds_streamed(&dir.join(file), st, rate, follow)) {
                 return Ok((file, false));
             }
         }
@@ -2024,7 +2066,7 @@ fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, ra
                     continue;
                 }
                 let spelt = std::fs::canonicalize(&path).is_ok_and(|c| c.file_name() == Some(std::ffi::OsStr::new(&name(k))));
-                if spelt && holds_streamed(&path, st, rate) {
+                if spelt && holds_streamed(&path, st, rate, follow) {
                     return Ok((name(k), false));
                 }
             }
@@ -2038,7 +2080,7 @@ fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, ra
         let Some(f) = create_new_file(&path)? else { continue };
         #[cfg(test)]
         STREAMED_OUTPUTS.with(|n| n.set(n.get() + 1));
-        if let Err(err) = write_streamed(f, st, rate) {
+        if let Err(err) = write_streamed(f, st, rate, follow) {
             remove_written(&path);
             return Err(EngineError::Io(format!("{}: {err}", path.display())));
         }
@@ -2096,6 +2138,8 @@ fn one_file(_: &Path, _: &Path) -> bool {
 thread_local! {
     /// New files [`store_streamed`] has made on this thread.
     static STREAMED_OUTPUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Files compared with a take played from disk on this thread.
+    pub(crate) static STREAMED_COMPARES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Whether [`store_streamed`] on this thread treats every folder as one it may not list.
     static UNLISTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Names [`store_streamed`] on this thread leaves out of a folder's listing.
@@ -2165,15 +2209,17 @@ pub(crate) fn streamed_outputs() -> usize {
 /// Whether the file at `path` is a regular file (not a link) that may be read and holds exactly
 /// the bytes [`write_streamed`] would write for `st`. The comparison stops at the first difference.
 #[cfg(not(target_arch = "wasm32"))]
-fn holds_streamed(path: &Path, st: &soundcraft_mix::StreamedAudio, rate: u32) -> bool {
+fn holds_streamed(path: &Path, st: &soundcraft_mix::StreamedAudio, rate: u32, follow: Option<&Follow>) -> bool {
     if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
         return false;
     }
+    #[cfg(test)]
+    STREAMED_COMPARES.with(|n| n.set(n.get() + 1));
     let Ok(file) = open_read(path) else { return false };
     let Ok(meta) = file.metadata() else { return false };
     let (len, modified) = (meta.len(), meta.modified().ok());
     let mut same = SameBytes { file, len, modified, head: Vec::new(), pos: 0, end: 0, next: SAME_HEAD, chunk: Vec::new(), differs: false };
-    encode_streamed(&mut same, st, rate).is_ok() && same.matches()
+    encode_streamed(&mut same, st, rate, follow).is_ok() && same.matches()
 }
 
 /// How much of the start of a file [`SameBytes`] holds back: the encoder writes its header there
@@ -2284,20 +2330,253 @@ impl std::io::Seek for SameBytes {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn write_streamed(f: OpenFile, st: &soundcraft_mix::StreamedAudio, rate: u32) -> std::result::Result<(), String> {
-    let w = encode_streamed(std::io::BufWriter::new(f), st, rate)?;
+pub(crate) fn write_streamed(f: OpenFile, st: &soundcraft_mix::StreamedAudio, rate: u32, follow: Option<&Follow>) -> std::result::Result<(), String> {
+    let w = encode_streamed(std::io::BufWriter::new(f), st, rate, follow)?;
     w.get_ref().sync_all().map_err(|e| e.to_string())
+}
+
+/// Copies the autosave made of audio that plays from disk, by that audio.
+#[cfg(not(target_arch = "wasm32"))]
+static AUTOSAVED: std::sync::Mutex<Vec<Autosaved>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(not(target_arch = "wasm32"))]
+struct Autosaved {
+    audio: std::sync::Weak<SourceAudio>,
+    path: PathBuf,
+    stamp: Stamp,
+}
+
+/// A file's length and the time it was last written: another file written later under the same
+/// name (the autosave can use a name again) doesn't have the same.
+#[cfg(not(target_arch = "wasm32"))]
+type Stamp = (u64, std::time::SystemTime);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn stamp(path: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// Notes that the autosave copied `audio` to `path`, for a save that can't read its file any more.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn note_autosaved(audio: &Arc<SourceAudio>, path: PathBuf) {
+    let mut copies = AUTOSAVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    copies.retain(|c| c.audio.strong_count() > 0 && c.path != path);
+    if let Some(stamp) = stamp(&path) {
+        copies.push(Autosaved { audio: Arc::downgrade(audio), path, stamp });
+    }
+}
+
+/// A file a saved session names, at `rate`, and the audio that has played from it since.
+#[cfg(not(target_arch = "wasm32"))]
+struct SavedCopy {
+    audio: std::sync::Weak<SourceAudio>,
+    path: PathBuf,
+    rate: u32,
+    stamp: Stamp,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static SAVED: std::sync::Mutex<Vec<SavedCopy>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes that `audio` plays from `path`, the copy a save just made of it at `rate`. Undo brings
+/// back a session that still names the original, and the next save would have to read all of the
+/// copy to know it again. `before` is the file's stamp before it was opened: one replaced since
+/// isn't what plays, and isn't noted.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn note_saved(audio: &Arc<SourceAudio>, path: PathBuf, rate: u32, before: Option<Stamp>) {
+    let mut saved = SAVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    saved.retain(|c| c.audio.strong_count() > 0 && !std::ptr::eq(c.audio.as_ptr(), Arc::as_ptr(audio)));
+    if let Some(stamp) = stamp(&path).filter(|now| before == Some(*now)) {
+        saved.push(SavedCopy { audio: Arc::downgrade(audio), path, rate, stamp });
+    }
+}
+
+/// Notes that `path` holds `audio` as a save at `rate` writes it, while it still plays from where it
+/// was: the save that follows ([`SaveAhead`]) names this file instead of writing it again.
+#[cfg(not(target_arch = "wasm32"))]
+fn note_copied(audio: &Arc<SourceAudio>, path: PathBuf, rate: u32) {
+    let mut saved = SAVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    saved.retain(|c| c.audio.strong_count() > 0 && !(std::ptr::eq(c.audio.as_ptr(), Arc::as_ptr(audio)) && c.path == path));
+    if let Some(stamp) = stamp(&path) {
+        saved.push(SavedCopy { audio: Arc::downgrade(audio), path, rate, stamp });
+    }
+}
+
+/// The name of a copy in `dir` of `audio` that a save made and noted, written at `rate`, unless the file
+/// changed since the save that wrote it, or is spelt another way on disk now (its case, say):
+/// [`store_streamed`] finds the spelling.
+#[cfg(not(target_arch = "wasm32"))]
+fn saved_copy(dir: &Path, audio: &Arc<SourceAudio>, rate: u32) -> Option<String> {
+    // The lock is let go before the folder is asked about: that can take a while on a network drive.
+    let copies: Vec<(PathBuf, Stamp)> = {
+        let saved = SAVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let of_it = saved.iter().rev().filter(|c| std::ptr::eq(c.audio.as_ptr(), Arc::as_ptr(audio)) && c.rate == rate);
+        of_it.map(|c| (c.path.clone(), c.stamp)).collect()
+    };
+    copies.into_iter().find_map(|(path, was)| {
+        let name = path.file_name()?.to_str()?;
+        let there = path.parent().is_some_and(|p| same_path(p, dir))
+            && file_found(&path)
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+            && stamp(&path) == Some(was)
+            && list_folder(dir)?.iter().any(|file| file == name);
+        there.then(|| name.to_owned())
+    })
+}
+
+/// What became of audio in a save: the file it is in and whether that is new, or, with its
+/// original gone, links to it by the index of the source.
+type Stored = std::result::Result<(String, bool), Vec<(usize, Source)>>;
+
+/// Writes `audio`, played by the `sources` of `session`, into `dir`, unless a copy noted there
+/// holds it already.
+fn store_audio(
+    dir: &Path,
+    stem: &str,
+    session: &Session,
+    sources: &[usize],
+    audio: &Arc<SourceAudio>,
+    left_out: Option<&mut LeftOut>,
+    follow: Option<&Follow>,
+) -> Result<Stored> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(name) = saved_copy(dir, audio, session.sample_rate.hz()) {
+        return Ok(Ok((name, false)));
+    }
+    if let Some(stored) = store_long(dir, stem, session, sources, audio, left_out, follow)? {
+        return Ok(stored);
+    }
+    make_dir(dir)?;
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+    let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
+    let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
+    store_wav(dir, stem, &bytes).map(Ok)
+}
+
+/// Writes `audio`, played from disk by the `sources` of `session`, into `dir`. It can be larger
+/// than memory, so it is copied a block at a time. `None` for audio held in memory. With
+/// `left_out`, an import that can't be read any more is linked and noted there instead of failing.
+#[cfg(not(target_arch = "wasm32"))]
+fn store_long(
+    dir: &Path,
+    stem: &str,
+    session: &Session,
+    sources: &[usize],
+    audio: &Arc<SourceAudio>,
+    left_out: Option<&mut LeftOut>,
+    follow: Option<&Follow>,
+) -> Result<Option<Stored>> {
+    let Some(st) = soundcraft_mix::streamed(audio) else { return Ok(None) };
+    let rate = session.sample_rate.hz();
+    let err = match make_dir(dir).and_then(|()| store_streamed(dir, stem, &st, rate, follow)) {
+        Ok(stored) => return Ok(Some(Ok(stored))),
+        Err(err) => err,
+    };
+    if follow.is_some_and(Follow::cancelled) {
+        return Err(err);
+    }
+    let used: Vec<&Source> = sources.iter().filter_map(|&i| session.sources.get(i)).collect();
+    let Some(links) = links_to_unreadable(&used, &st) else { return Err(err) };
+    if let Some(stored) = links.first().and_then(|link| store_stand_in(dir, stem, link, audio, rate, follow)) {
+        return stored.map(|stored| Some(Ok(stored)));
+    }
+    let Some(left_out) = left_out else { return Err(err) };
+    if let Some(link) = links.first() {
+        left_out.why.push(format!("{}: this file can't be read any more, so the session was saved without a copy of it. Reconnect its drive or put the file back, then save again.", link.path));
+    }
+    let links: Vec<_> = sources.iter().copied().zip(links).collect();
+    left_out.links.extend(links.iter().cloned());
+    Ok(Some(Err(links)))
+}
+
+/// The browser holds all audio in memory.
+#[cfg(target_arch = "wasm32")]
+fn store_long(
+    _: &Path,
+    _: &str,
+    _: &Session,
+    _: &[usize],
+    _: &Arc<SourceAudio>,
+    _: Option<&mut LeftOut>,
+    _: Option<&Follow>,
+) -> Result<Option<Stored>> {
+    Ok(None)
+}
+
+/// [`store_streamed`] for `src`, an import whose `audio` can't be read from its original any more:
+/// from the file now at the original's path, when it is the very same one (a drive that was
+/// unplugged and is back), or from the autosave's copy. `None` when neither can be read, and an
+/// error when one can but its copy can't be written.
+#[cfg(not(target_arch = "wasm32"))]
+fn store_stand_in(
+    dir: &Path,
+    stem: &str,
+    src: &Source,
+    audio: &Arc<SourceAudio>,
+    rate: u32,
+    follow: Option<&Follow>,
+) -> Option<Result<(String, bool)>> {
+    let store = |stand_in: Arc<SourceAudio>| {
+        let same = soundcraft_mix::source_frames(&stand_in) == soundcraft_mix::source_frames(audio)
+            && stand_in.buffer.num_channels() == audio.buffer.num_channels();
+        let st = soundcraft_mix::streamed(&stand_in).filter(|_| same)?;
+        match make_dir(dir).and_then(|()| store_streamed(dir, stem, &st, rate, follow)) {
+            Err(err) if follow.is_some_and(Follow::cancelled) => Some(Err(err)),
+            Err(_) if st.for_each_block(&mut |_| Ok(())).is_err() => None,
+            stored => Some(stored),
+        }
+    };
+    #[cfg(any(unix, windows))]
+    if let Some(stored) = managed::load(Path::new(&src.path), None, src.reference.digest, rate, false).ok().and_then(|l| store(l.audio)) {
+        return Some(stored);
+    }
+    let copies: Vec<PathBuf> = {
+        let known = AUTOSAVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let here = |c: &&Autosaved| std::ptr::eq(c.audio.as_ptr(), Arc::as_ptr(audio)) && stamp(&c.path) == Some(c.stamp);
+        known.iter().filter(here).map(|c| c.path.clone()).collect()
+    };
+    copies.iter().rev().find_map(|path| store(soundcraft_mix::open_streamed(path, rate, 0).ok()??))
+}
+
+/// `sources`, imports that all still play their original from `st`, as links to that original, once
+/// the file can no longer be read: opening the session then finds the very same audio there or says
+/// it is offline. `None` when one is any other source, and when the file reads well.
+pub(crate) fn links_to_unreadable(sources: &[&Source], st: &soundcraft_mix::StreamedAudio) -> Option<Vec<Source>> {
+    let imported = |src: &&Source| src.unsaved && !linked(src) && src.reference.digest.is_some();
+    // (the file is read last, and once: it can be many gigabytes)
+    if !sources.iter().all(imported) || st.for_each_block(&mut |_| Ok(())).is_ok() {
+        return None;
+    }
+    let link = |src: &&Source| {
+        let mut link = (*src).clone();
+        link.unsaved = false;
+        link.reference.external = true;
+        link
+    };
+    Some(sources.iter().map(link).collect())
 }
 
 /// Encodes `st` at `rate` into `out` as a 32-bit float WAV, a block at a time.
 #[cfg(not(target_arch = "wasm32"))]
-fn encode_streamed<W: std::io::Write + std::io::Seek>(out: W, st: &soundcraft_mix::StreamedAudio, rate: u32) -> std::result::Result<W, String> {
+fn encode_streamed<W: std::io::Write + std::io::Seek>(
+    out: W,
+    st: &soundcraft_mix::StreamedAudio,
+    rate: u32,
+    follow: Option<&Follow>,
+) -> std::result::Result<W, String> {
     let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
     let width = u16::try_from(st.channels()).map_err(|_| "too many channels".to_string())?;
     let mut enc = craft_audio::FileEncoder::new(out, &opts, rate, width).map_err(|e| e.to_string())?;
-    st.for_each_block(&mut |block| match block.first().map_or(0, Vec::len) {
-        0 => Ok(()),
-        n => enc.write(block, n).map_err(|e| e.to_string()),
+    if let Some(follow) = follow {
+        follow.restart();
+    }
+    st.for_each_block(&mut |block| {
+        let n = block.first().map_or(0, Vec::len);
+        if let Some(follow) = follow {
+            follow.step(n)?;
+        }
+        if n == 0 { Ok(()) } else { enc.write(block, n).map_err(|e| e.to_string()) }
     })?;
     let mut w = enc.finish().map_err(|e| e.to_string())?;
     w.flush().map_err(|e| e.to_string())?;

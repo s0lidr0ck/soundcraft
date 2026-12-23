@@ -564,6 +564,9 @@ pub struct Engine {
     imports: Vec<io::DecodedImport>,
     /// A session read off the UI thread, waiting for its `session.open` (see `offer_session`).
     offered_session: Option<io::LoadedSession>,
+    /// Audio a save wrote off the UI thread, open to play, waiting for that save (see `offer_saved`).
+    #[cfg(not(target_arch = "wasm32"))]
+    saved_audio: Vec<io::SavedAudio>,
     /// Live plugin instances of the desktop player, when one is running. Empty for the CLI and MCP.
     live_plugins: Option<Box<dyn LivePlugins>>,
     /// Whether a command may load a temporary plugin instance to read parameter text (see
@@ -723,6 +726,8 @@ impl Engine {
             last_selection: None,
             imports: Vec::new(),
             offered_session: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            saved_audio: Vec::new(),
             live_plugins: None,
             temporary_plugins: true,
             serial: next_session_serial(),
@@ -805,6 +810,19 @@ impl Engine {
         self.refreshed.take()
     }
 
+    /// Hands over the files [`io::SaveAhead::run`] wrote and opened off the UI thread: the save
+    /// that follows plays them without reading them again. Without this it reads them itself.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn offer_saved(&mut self, ahead: &io::SaveAhead) {
+        self.saved_audio.append(&mut ahead.take_opened());
+    }
+
+    /// Drops audio offered for a save that didn't use it (it failed or was cancelled).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn drop_offered_saves(&mut self) {
+        self.saved_audio.clear();
+    }
+
     /// Drops audio offered for imports that never ran (the command failed or was not sent).
     pub fn drop_offered_imports(&mut self) {
         self.imports.clear();
@@ -863,10 +881,16 @@ impl Engine {
         Arc::make_mut(&mut self.doc)
     }
 
+    /// The versions of the session Undo and Redo can bring back.
+    pub(crate) fn past_sessions(&mut self) -> impl Iterator<Item = &mut Arc<Session>> {
+        let displaced =
+            self.merge_start.iter_mut().flat_map(|m| m.redo.iter_mut().chain(&mut m.evicted).chain(m.undo_before_zoom_cancel.iter_mut().flatten()));
+        self.undo.iter_mut().chain(&mut self.redo).chain(displaced).map(|entry| &mut entry.doc)
+    }
+
     /// Changes what media is online, in the session and in every version of it Undo, Redo and the
     /// saved state hold: a recording found after the fact is not an edit, and undoing one must not
     /// lose it again.
-    #[cfg(any(unix, windows))]
     pub(crate) fn update_media(&mut self, waiting: impl Fn(&Session) -> bool, mut change: impl FnMut(&mut Session)) {
         let mut update = |doc: &mut Arc<Session>| {
             if !waiting(doc) {
@@ -876,10 +900,8 @@ impl Engine {
             true
         };
         let clean = Arc::ptr_eq(&self.saved, &self.doc);
-        let displaced =
-            self.merge_start.iter_mut().flat_map(|m| m.redo.iter_mut().chain(&mut m.evicted).chain(m.undo_before_zoom_cancel.iter_mut().flatten()));
-        for entry in self.undo.iter_mut().chain(&mut self.redo).chain(displaced) {
-            update(&mut entry.doc);
+        for doc in self.past_sessions() {
+            update(doc);
         }
         let changed = update(&mut self.doc);
         if clean {

@@ -170,6 +170,7 @@ impl SoundApp {
             bounce: None,
             imports: import::Imports::default(),
             opening: opening::Opening::default(),
+            saves: crate::save::Saves::default(),
             #[cfg(any(unix, windows))]
             media: Default::default(),
             #[cfg(test)]
@@ -328,6 +329,7 @@ impl SoundApp {
             bounce::step(self, ctx);
             opening::step(self);
             import::step(self, ctx);
+            crate::save::step(self, ctx);
             #[cfg(any(unix, windows))]
             crate::media_catalog::step(self, ctx);
             updates_ui::tick(self, ctx);

@@ -37,6 +37,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.narrow_mix", "Narrow Mix", "View > Narrow Mix", Some("Cmd+Alt+M")),
     ("file.import_audio.cancel", "Cancel Import", "", None),
     ("session.open.cancel", "Cancel Opening Session", "", None),
+    ("session.save.cancel", "Cancel Save", "", None),
     ("window.session_info", "Session Info", "", None),
     ("window.audio_health", "Session Audio Health", "", None),
     ("window.about", "About SoundCraft", "", None),
@@ -860,7 +861,7 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = invoke_clip_gain_dialog(app);
         return;
     }
-    if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
+    if crate::save::already_saving(app, id) || (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) {
         return;
     }
     if id == "track.playlist_delete_unused" {
@@ -882,6 +883,9 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         return;
     }
     let params = params_for(path, id);
+    if crate::save::start(app, id, &params) {
+        return;
+    }
     let _ = crate::dialogs::run_or_ask(app, id, params);
 }
 
@@ -897,14 +901,14 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
     if app.engine.blocked_while_recording(id) {
         return false;
     }
-    if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
+    if crate::save::already_saving(app, id) || (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) {
         return true;
     }
     if id == "track.playlist_delete_unused" {
         crate::dialogs::delete_playlists::say_none(app);
         return true;
     }
-    crate::dialogs::ask_to_save(app, id, &json!({}))
+    crate::save::start(app, id, &json!({})) || crate::dialogs::ask_to_save(app, id, &json!({}))
 }
 
 /// Commands that open a dialog first: the listed ones, Score Setup, and anything that needs a path.
@@ -1062,6 +1066,11 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             json!({"cancelled": busy})
         }
         "session.open.cancel" => json!({"cancelled": crate::opening::cancel(app)}),
+        "session.save.cancel" => {
+            let busy = app.saves.busy();
+            crate::save::cancel_saves(app);
+            json!({"cancelled": busy})
+        }
         "window.session_info" => toggle(&mut app.ui.show_session_info),
         "window.audio_health" => {
             app.audio_health_report = None;

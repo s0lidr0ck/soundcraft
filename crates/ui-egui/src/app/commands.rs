@@ -103,6 +103,15 @@ impl SoundApp {
         }
     }
 
+    /// Says what an import or a save that went through could not do.
+    fn say_warning(&mut self, id: &str, result: &Value) {
+        let says =
+            matches!(id, "file.import_audio" | "session.save" | "session.save_as" | "session.save_copy" | "file.export_selected_tracks_as_session");
+        if let Some(why) = result["warning"].as_str().filter(|_| says) {
+            self.ui.say(crate::localization::error_text(why));
+        }
+    }
+
     /// Puts a command's error on the status line, and keeps its text when a session replacement should clear it.
     pub(crate) fn show_command_error(&mut self, id: &str, e: &soundcraft_engine::EngineError) {
         self.ui.status = crate::localization::error_text(&e.to_string());
@@ -187,8 +196,13 @@ impl SoundApp {
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
         self.add_timeline_width(id, &mut params);
-        if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
+        if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert")
+            && (bounce::refuses_session_switch(self) || crate::save::refuses_session_switch(self))
+        {
             return Err(self.ui.status.clone());
+        }
+        if id == "app.quit" && crate::save::quit_waits(self) {
+            return Ok(serde_json::json!({"waiting": "save"}));
         }
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             if id == "ui.set" && r.is_ok() && params.get("status").is_some() {
@@ -278,6 +292,7 @@ impl SoundApp {
                     midi_editor::reconcile_note_history(self, &before);
                 }
                 self.release_autosave_after(id, replacing, keep_take);
+                self.say_warning(id, &v);
                 if id == "app.quit" {
                     self.quit_requested = true;
                 }
