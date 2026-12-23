@@ -1,4 +1,4 @@
-//! Commands that render a lot of audio (Consolidate, AudioSuite) run on a worker thread behind a
+//! Commands that go through a lot of audio (Consolidate, AudioSuite, Commit) run on a worker thread behind a
 //! progress window, so the app keeps drawing and playing and the command can be cancelled. The worker
 //! works on its own copy of the session, which shares the audio. When it is done the command runs as
 //! it always does ([`soundcraft_engine::Engine::offer_work`]), only putting the result in place: until
@@ -124,7 +124,8 @@ const STOPPED: &str = "the command stopped";
 fn name(id: &str, params: &Value) -> String {
     match params.get("process").and_then(Value::as_str) {
         Some(process) if id == "audiosuite.process" => crate::dialogs::audiosuite_title(process),
-        _ => crate::localization::text(soundcraft_engine::find_command(id).map_or("", |c| c.label)).to_owned(),
+        // (a menu name ends in dots when it can open a dialog)
+        _ => crate::localization::text(soundcraft_engine::find_command(id).map_or("", |c| c.label)).trim_end_matches(['.', '…']).to_owned(),
     }
 }
 

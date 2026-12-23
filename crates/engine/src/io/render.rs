@@ -798,13 +798,15 @@ mod long_render_tests {
     type Call = (&'static str, fn(u64, u64) -> Value);
 
     /// What can run on a worker thread: one of each kind.
-    const APART: [Call; 6] = [
+    const APART: [Call; 8] = [
         ("edit.consolidate", |t, _| json!({"tracks": [t], "start": 0, "end": LEN})),
         ("audiosuite.process", |_, c| json!({"process": "gain", "params": {"db": 3.0}, "clips": [c]})),
         ("audiosuite.process", |_, c| json!({"process": "maximizer", "clips": [c]})),
         ("audiosuite.process", |_, c| json!({"process": "normalize", "clips": [c]})),
         ("audiosuite.process", |_, c| json!({"process": "pitch_shift", "params": {"semitones": 3.0}, "clips": [c]})),
         ("audiosuite.process", |t, _| json!({"process": "signal_generator", "tracks": [t], "start": 0, "end": LEN})),
+        ("track.commit", |t, _| json!({"tracks": [t]})),
+        ("track.split_into_mono", |t, _| json!({"tracks": [t]})),
     ];
 
     /// Run on a worker thread, a command does what it does run at once: the same document and audio,
@@ -895,7 +897,17 @@ mod long_render_tests {
         }
         let (e, t, _) = session_with_a_clip();
         assert!(e.work("edit.consolidate", &json!({"tracks": [t], "start": 5, "end": 5})).unwrap().run().is_err());
-        assert!(e.work("track.commit", &json!({"tracks": [t]})).is_err(), "it may run hosted plugins");
+    }
+
+    /// A hosted plugin stays on the thread that made it, so a commit through one doesn't leave it.
+    #[test]
+    fn a_commit_through_a_hosted_plugin_does_not_run_apart() {
+        let (mut e, t, _) = session_with_a_clip();
+        e.execute("track.new", &json!({"format": "stereo"})).unwrap();
+        let other = e.session().tracks[1].id;
+        let commit = |e: &Engine, tracks: Value| e.work("track.commit", &json!({"tracks": tracks})).is_ok();
+        e.session_mut().track_mut(other).unwrap().mixer.inserts[1] = Some(soundcraft_model::Insert::new("clap:does.not.exist"));
+        assert!(commit(&e, json!([t])) && !commit(&e, json!([other.0])) && !commit(&e, json!([t, other.0])));
     }
 
     /// What a plugin's window, playback or a scroll changes meanwhile is kept, and Undo takes back

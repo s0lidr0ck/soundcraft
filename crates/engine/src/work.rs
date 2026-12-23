@@ -12,9 +12,8 @@ use soundcraft_dsp::follow::Follow;
 use soundcraft_model::Session;
 use std::sync::Arc;
 
-/// The commands that can run this way. They only change the document, and run no hosted plugin
-/// (those stay on the thread that made them).
-const COMMANDS: [&str; 2] = ["audiosuite.process", "edit.consolidate"];
+/// The commands that can run this way. They only change the document.
+const COMMANDS: [&str; 4] = ["audiosuite.process", "edit.consolidate", "track.commit", "track.split_into_mono"];
 
 /// Whether command `id` can run as [`Work`].
 pub fn runs_apart(id: &str) -> bool {
@@ -126,6 +125,9 @@ impl Engine {
             return Err(EngineError::Unsupported(format!("`{id}` can't run in the background")));
         }
         self.check_available(spec, params)?;
+        if id == "track.commit" && crate::cmd::track::commit_runs_hosted_plugins(self, params) {
+            return Err(EngineError::Unsupported("hosted plugins run only on the thread that made them".into()));
+        }
         Ok(Work {
             call: Call { id: id.to_string(), params: params.clone(), start: self.session_arc(), serial: self.serial },
             path: self.path.clone(),
