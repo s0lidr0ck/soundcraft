@@ -1085,10 +1085,14 @@ impl DocAaf {
         }
     }
     fn write(&self, doc: &craft_aaf::model::Document) {
+        self.write_with(doc, &[]);
+    }
+    /// `mix` has the volume and pan of each of the composition's tracks.
+    fn write_with(&self, doc: &craft_aaf::model::Document, mix: &[craft_aaf::model::TrackMix]) {
         let identity =
             craft_aaf::Identity { company: "Craft", product: "soundcraft tests", version: "1", platform: "test", product_id: *b"soundcraft-test." };
-        let bytes =
-            craft_aaf::aaf::write(doc, &craft_aaf::aaf::WriteOptions { identity, small_sectors: false }, &mut craft_aaf::Report::default()).unwrap();
+        let options = craft_aaf::aaf::WriteOptions { identity, small_sectors: false };
+        let bytes = craft_aaf::aaf::write_with_track_mix(doc, &options, mix, &mut craft_aaf::Report::default()).unwrap();
         std::fs::write(self.path(), bytes).unwrap();
     }
     /// Clocks the written file's sound slots at 29.97 fps, as an editor does. The shared writer
@@ -2310,5 +2314,100 @@ fn a_two_frame_marker_at_50_fps_is_a_selection_and_long_text_is_noted() {
     let notice = "Marker names or comments longer than the session allows were shortened (1 occurrences)";
     for said in [&p, &report] {
         assert!(said["warnings"].as_array().unwrap().iter().any(|w| w == notice), "{said}");
+    }
+}
+
+/// A track's own volume and pan become its fader and pan, or automation when they move, and go where
+/// its clips go. The clips keep only their own gain.
+#[test]
+fn a_tracks_volume_and_pan_come_in_as_fader_pan_and_automation() {
+    use craft_aaf::model::{CItem, CKind, CTrack, Document, Gain, TrackMix};
+    use craft_aaf::time::{FrameRate, Tick};
+    use soundcraft_model::AutoParam;
+    for embedded in [true, false] {
+        let f = DocAaf::new();
+        let line = |linear, points: &[(i64, f64)]| {
+            Some(Gain::Varying { linear, points: points.iter().map(|&(frame, v)| (Tick::from_units(frame, 25), v)).collect() })
+        };
+        let mut c = sound_composition("Mix", FrameRate::FPS_25, vec![]);
+        // Every track is a second of nothing, then two clips of a second.
+        let gained = with_gain(cut(0, 0, 25), Gain::Constant(0.5));
+        let items = vec![CItem::Filler(Tick::from_units(25, 25)), gained, cut(0, 48_000, 25)];
+        c.tracks = ["Ride", "Set", "Hot", "Off"]
+            .map(|name| CTrack { kind: CKind::Sound, name: name.into(), number: 1, channels: 1, items: items.clone() })
+            .into();
+        let mixes = [
+            TrackMix::new(line(true, &[(0, 1.0), (75, 0.1)]), line(true, &[(0, 0.0), (75, 1.0)])),
+            TrackMix::new(Some(Gain::Constant(0.5)), Some(Gain::Constant(0.25))),
+            TrackMix::new(Some(Gain::Constant(64.0)), line(false, &[(0, 0.5), (50, 1.0)])),
+            TrackMix::new(Some(Gain::Constant(0.0)), None),
+        ];
+        f.write_with(&Document { compositions: vec![c], sources: vec![f.source("Take.wav", 192_000, embedded)], ..Default::default() }, &mixes);
+        for shift in [1_000, -1_000] {
+            let mut e = Engine::default();
+            let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+            assert_eq!(p["plan"].get("embedded_aaf").is_some(), embedded);
+            let params = json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0, 1, 2, 3], "mapping": "relative", "offset_samples": shift});
+            let report = e.execute("file.import_aaf", &params).unwrap();
+            for said in [&p, &report] {
+                let w = said["warnings"].to_string();
+                assert!(w.contains("Track volume outside the fader's range (-144 to +12 dB) was limited to it (1 occurrences)"), "{w}");
+                assert!(!w.contains("bypassed") && !w.contains("not imported"), "{w}");
+            }
+            let [ride, set, hot, off] = e.session().tracks.as_slice() else { panic!("four tracks") };
+            // Hot is at +36 dB: 12 on the fader, and 24 on the clips.
+            let gains: Vec<_> = hot.clips().iter().map(|c| c.gain_db).collect();
+            assert!((gains[0] - 18.0).abs() < 0.2 && (gains[1] - 24.0).abs() < 0.01, "{gains:?}");
+            for t in [ride, set, off] {
+                let gains: Vec<_> = t.clips().iter().map(|c| c.gain_db).collect();
+                assert!((gains[0] + 6.02).abs() < 0.01 && gains[1] == 0.0, "{gains:?}");
+            }
+            let (volume, pan) = (ride.lane(&AutoParam::Volume).unwrap(), ride.lane(&AutoParam::Pan(0)).unwrap());
+            for at in [0, 30_000, 72_000, 120_000, 143_000] {
+                let along = at as f64 / 144_000.0;
+                let place = at + shift;
+                if place >= 0 {
+                    let want = 20.0 * (1.0 - 0.9 * along).log10();
+                    assert!((f64::from(volume.value_at(place, 0.0)) - want).abs() < 0.25, "{at}: {} {want}", volume.value_at(place, 0.0));
+                    assert!((f64::from(pan.value_at(place, 0.0)) - (2.0 * along - 1.0)).abs() < 0.01, "{at}");
+                }
+            }
+            assert!(volume.points.iter().chain(&pan.points).all(|p| p.at >= 0) && volume.enabled && pan.enabled);
+            assert!((set.mixer.volume_db + 6.02).abs() < 0.01 && set.mixer.pan == [-0.5] && set.automation.is_empty());
+            assert_eq!(hot.mixer.volume_db, 12.0);
+            let step = hot.lane(&AutoParam::Pan(0)).unwrap();
+            let steps = [95_990, 96_000].map(|at| step.value_at(at + shift, 0.0));
+            assert_eq!(steps, [0.0, 1.0]);
+            assert_eq!((off.mixer.volume_db, off.mixer.pan.as_slice()), (-144.0, [0.0].as_slice()));
+        }
+    }
+}
+
+/// The plan comes from the caller, so its tracks' levels can be anything.
+#[test]
+fn an_impossible_track_volume_is_refused_and_an_impossible_pan_bypassed() {
+    use craft_aaf::model::Document;
+    use craft_aaf::time::FrameRate;
+    let f = DocAaf::new();
+    let c = sound_composition("Mix", FrameRate::FPS_25, vec![cut(0, 0, 25)]);
+    f.write(&Document { compositions: vec![c], sources: vec![f.source("Take.wav", 192_000, false)], ..Default::default() });
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    let mut import = |gain: Value, pan: Value| {
+        let mut plan = p["plan"].clone();
+        plan["tracks"][0]["gain"] = gain;
+        plan["tracks"][0]["pan"] = pan;
+        e.execute("file.import_aaf", &json!({"plan": plan, "media_dir": f.dir, "selected": [0]}))
+    };
+    assert!(import(json!({"level": -1.0}), Value::Null).is_err());
+    let many: Vec<_> = (0..101_000).map(|i| json!([i * 10_000_000i64, i % 2])).collect();
+    for pan in
+        [json!({"level": 1.5}), json!({"line": {"linear": true, "points": [[0, 0.5], [5, -2.0]]}}), json!({"line": {"linear": true, "points": many}})]
+    {
+        let report = import(json!({"line": {"linear": true, "points": [[i64::MIN, 1.0], [i64::MAX, 0.0]]}}), pan).unwrap();
+        assert!(
+            report["warnings"].to_string().contains("Track pan outside left and right or with too many points is bypassed (1 occurrences)"),
+            "{report}"
+        );
     }
 }

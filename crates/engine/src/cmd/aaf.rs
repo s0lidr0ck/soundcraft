@@ -14,7 +14,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Session Data (AAF)...",
             ["File", "Import"],
             None,
-            "{plan, media_dir, selected:[track indices], media?: copy, mapping?: absolute|relative, offset_samples?: 0, markers?: true} — new editable tracks, and the AAF's markers; copies selected sources with all available handles, and plays MXF recordings from where they are; undoable",
+            "{plan, media_dir, selected:[track indices], media?: copy, mapping?: absolute|relative, offset_samples?: 0, markers?: true} — new editable tracks with their volume and pan, and the AAF's markers; copies selected sources with all available handles, and plays MXF recordings from where they are; undoable",
             stopped,
             |e, p| {
                 stopped(e).map_err(|why| bad("file.import_aaf", why))?;

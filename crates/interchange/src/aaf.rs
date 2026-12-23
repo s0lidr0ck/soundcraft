@@ -46,7 +46,6 @@ use crate::{ImportClip, ImportError, ImportFade, ImportGain, ImportMarker, Impor
 use craft_aaf::aaf::linked_audio::{AudioFileDescriptor, DescriptorFieldError, DescriptorKind, DescriptorProperty};
 use craft_aaf::aaf::properties::{Properties, Property, PropertyError};
 use craft_aaf::aaf::turnover;
-use craft_aaf::model::Gain;
 use soundcraft_model::FadeShape;
 use std::{
     collections::{HashMap, HashSet},
@@ -972,7 +971,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
                 1
             }
         };
-        plan_tracks.push(ImportTrack { name, channels, clips });
+        plan_tracks.push(ImportTrack { name, channels, clips, gain: None, pan: None });
     }
     for m in &b.missing {
         b.warnings.push(format!("Missing media: {}; locator={}; {} edit(s) skipped", m.path, m.url, m.edits));
@@ -1008,7 +1007,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
 /// so its edits are kept even when no drive that holds it is connected; the turnover's WAVs are
 /// found and checked as [`read_aaf`] does.
 pub fn read_turnover_from(reader: impl Read + Seek + Send + 'static, options: &AafOptions, media: &mut dyn MediaResolver) -> Result<Plan> {
-    let cut = turnover::read_from_with(reader, options.composition, turnover::Options::with_mix()).map_err(|e| fail(e.to_string()))?;
+    let cut = turnover::read_from_with(reader, options.composition, turnover::Options::with_track_mix()).map_err(|e| fail(e.to_string()))?;
     turnover_plan(cut, options, media)
 }
 
@@ -1031,7 +1030,7 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
     // editorial channel numbers on independent mono recordings.
     let wav_only = !cut.sources.iter().any(op_atom);
     let mut warnings = cut.warnings;
-    warnings.push("AAF imports audio edits. Plugins, routing and automation are not transferred.".into());
+    warnings.push("AAF imports audio edits with their levels. Plugins and routing are not transferred, and an AAF has no mute or solo.".into());
     let mut sources: Vec<Media> = Vec::new();
     // Each turnover file's place in `sources`; `None` for a WAV that is missing.
     let mut placed = Vec::new();
@@ -1128,15 +1127,11 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
                 offset: rational(c.offset),
                 fade_in: c.mix.fade_in.as_ref().map(fade),
                 fade_out: c.mix.fade_out.as_ref().map(fade),
-                gain: c.mix.gain.map(|gain| match gain {
-                    Gain::Constant(gain) => ImportGain::Level(gain),
-                    Gain::Varying { linear, points } => {
-                        ImportGain::Line { linear, points: points.into_iter().map(|(at, gain)| (at.0, gain)).collect() }
-                    }
-                }),
+                gain: c.mix.gain.map(ImportGain::from),
             });
         }
-        tracks.push(ImportTrack { name: t.name, channels: channels.unwrap_or(1), clips });
+        let (gain, pan) = (t.mix.gain.map(ImportGain::from), t.mix.pan.map(ImportGain::from));
+        tracks.push(ImportTrack { name: t.name, channels: channels.unwrap_or(1), clips, gain, pan });
     }
     for (i, path, url) in missing {
         warnings.push(format!("Missing media: {path}; locator={url}; {} edit(s) skipped", skipped.get(i).copied().unwrap_or(0)));

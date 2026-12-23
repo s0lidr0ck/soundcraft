@@ -1,8 +1,9 @@
-//! The gain of a plan's edits. A plan keeps it as the AAF has it; the session's clips get it here, in
-//! the form a clip's gain line has.
+//! The levels of a plan's edits and tracks. A plan keeps them as the AAF has them; the session's clips
+//! and tracks get them here, as gain lines and automation.
 use super::bad;
-use super::level::{Levels, Line, Notes};
+use super::level::{Levels, Line, Notes, TrackLevel, TrackNotes};
 use crate::Result;
+use craft_aaf::model::{Gain, TrackMix};
 use craft_aaf::time::Tick;
 use soundcraft_interchange::{ImportClip, ImportError, ImportGain, Imported, Plan, build_session};
 use soundcraft_model::{Fade, FadeShape};
@@ -32,19 +33,24 @@ impl Gained {
     }
 }
 
-/// Builds a plan's session with its clips' gain, and notes what was approximated in its warnings.
+/// Builds a plan's session with its clips' gain and its tracks' volume and pan, and notes what was
+/// approximated in its warnings.
 pub(super) fn build(mut plan: Plan) -> Result<Imported> {
     let failed = |e: ImportError| bad(e.to_string());
     let gains = plan.tracks.iter_mut().map(|t| t.clips.iter_mut().map(Gained::take).collect::<std::result::Result<Vec<_>, _>>());
     let gains = gains.collect::<std::result::Result<Vec<_>, _>>().map_err(failed)?;
+    let mixes: Vec<_> = plan.tracks.iter_mut().map(|t| TrackMix::new(t.gain.take().map(Gain::from), t.pan.take().map(Gain::from))).collect();
     let mut built = build_session(plan).map_err(failed)?;
     let rate = built.session.sample_rate.hz();
     let mut notes = Notes::default();
     let mut equal_power = 0usize;
     // One for the plan, which comes from the caller, so that its bound on points covers all of it.
     let mut levels = Levels::default();
-    for (track, gains) in built.session.tracks.iter_mut().zip(&gains) {
+    let (mut faders, mut track_notes) = (Levels::fader(), TrackNotes::default());
+    for ((track, gains), mix) in built.session.tracks.iter_mut().zip(&gains).zip(&mixes) {
         let name = track.name.clone();
+        let end = track.clips().iter().map(|c| c.end()).max().unwrap_or(0);
+        let track_level = TrackLevel::new(&mut faders, mix, track.channels() != 1, end, rate).map_err(|e| bad(format!("{name}: {e}")))?;
         let mut previous_end = 0;
         for (clip, gained) in track.playlist_mut().ok_or_else(|| bad("missing playlist"))?.clips.iter_mut().zip(gains) {
             let curved = |fade: &Fade| usize::from(fade.len > 0 && fade.shape == FadeShape::EqualPower);
@@ -52,10 +58,13 @@ pub(super) fn build(mut plan: Plan) -> Result<Imported> {
             equal_power += curved(&clip.fade_out) + if clip.start < previous_end { 0 } else { curved(&clip.fade_in) };
             previous_end = clip.end();
             let line = Line { begins: gained.begins, linear: gained.linear, points: &gained.points };
-            let level = levels.level(gained.gain, Some(&line), gained.exact, clip.length, rate).map_err(|e| bad(format!("{name}: {e}")))?;
+            let mut level = levels.level(gained.gain, Some(&line), gained.exact, clip.length, rate).map_err(|e| bad(format!("{name}: {e}")))?;
+            track_level.lift(&mut level);
             notes.add(&level);
             level.set(clip);
         }
+        track_notes.add(&track_level);
+        track_level.set(track);
     }
     let warnings = &mut built.report.warnings;
     if equal_power > 0 {
@@ -63,5 +72,6 @@ pub(super) fn build(mut plan: Plan) -> Result<Imported> {
     }
     notes.warn_lines(warnings);
     notes.warn_limited(warnings);
+    track_notes.warn(warnings);
     Ok(built)
 }

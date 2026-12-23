@@ -9,7 +9,7 @@ mod mix;
 use crate::{Engine, EngineError, Result};
 use serde_json::{Value, json};
 use soundcraft_interchange::{Imported, Plan};
-use soundcraft_model::{ClipContent, ClipId, MarkerId, Session, SourceAudio, SourceId, TrackId};
+use soundcraft_model::{AutomationLane, ClipContent, ClipId, MarkerId, Session, SourceAudio, SourceId, TrackId};
 use soundcraft_time::MAX_POSITION;
 use std::{
     collections::{HashMap, HashSet},
@@ -112,6 +112,9 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
                 return Err(bad("mapped end exceeds time limit"));
             }
         }
+        for lane in &mut t.automation {
+            shift_lane(lane, shift);
+        }
     }
     decode(&mut incoming)?;
     let mut target = destination.clone();
@@ -185,6 +188,20 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
     let first_clip = target.tracks.iter().filter(|t| track_ids.contains(&t.id)).flat_map(|t| t.clips()).map(|c| c.start).min();
     let report = json!({"first_clip_sample":first_clip,"tracks":track_ids,"sources":source_ids.len(),"markers":markers,"warnings":warnings,"handles":built.report.handles,"mapping":mapping,"shift_samples":shift,"media":media,"linked":linked,"offline":offline});
     Ok((target, report))
+}
+
+/// Moves an automation lane with its track's clips. What would be before the session's start gives way
+/// to the value the lane has there.
+fn shift_lane(lane: &mut AutomationLane, shift: i64) {
+    let first = lane.value_at(shift.saturating_neg(), 0.0);
+    let cut = lane.points.first().is_some_and(|p| p.at.saturating_add(shift) < 0);
+    for p in &mut lane.points {
+        p.at = p.at.saturating_add(shift);
+    }
+    lane.points.retain(|p| (0..=MAX_POSITION).contains(&p.at));
+    if cut {
+        lane.set_point(0, first);
+    }
 }
 
 fn selection(params: &Value, count: usize) -> Result<HashSet<usize>> {

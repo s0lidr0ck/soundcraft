@@ -1,11 +1,11 @@
 //! Map a seekable AAF preview onto editable SoundCraft tracks. Selected tracks share complete decoded sources
 //! and each edit retains its original source offset. The caller commits the completely built session in one undo step.
-use super::level::{self, Level, Levels, Notes, samples};
+use super::level::{self, Level, Levels, Notes, TrackLevel, TrackNotes, samples};
 use super::{bad, selection};
 use crate::Result;
 use craft_aaf::{
     aaf::preview::Preview,
-    model::{CClip, CItem, CKind, CTrack, Composition, Document, Gain},
+    model::{CClip, CItem, CKind, CTrack, Composition, Document, Gain, TrackMix},
     time::Tick,
 };
 use serde_json::{Value, json};
@@ -30,7 +30,7 @@ fn open(path: &str, media_dir: &str) -> Result<Option<Opened>> {
     let (file, path) = crate::io::open_aaf(path, media_dir)?;
     let stamp = crate::io::AafStamp::new(&file)?;
     let mut report = craft_aaf::Report::default();
-    let preview = match Preview::open(file, &Default::default(), &mut report) {
+    let preview = match Preview::open_with_track_mix(file, &Default::default(), &mut report) {
         Ok(reader) => reader,
         Err(_) if stamp.bytes <= 512 << 20 => return Ok(None), // Preserve the external reader's diagnostics.
         Err(e) => return Err(bad(e.to_string())),
@@ -204,7 +204,8 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
     // The sources this composition's sound edits use, as the external preview counts them.
     let mut used = HashSet::new();
     let mut refused = Vec::new();
-    let mut notes = Notes::default();
+    let mixes = track_mixes(&opened.preview, c);
+    let (mut notes, mut track_notes) = (Notes::default(), TrackNotes::default());
     let tracks: Vec<_> = c
         .tracks
         .iter()
@@ -217,9 +218,10 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
             let channels = leaves.iter().map(|&i| doc.sources[i].channels).max();
             // The checks the import makes, from the file's metadata: no audio is read here.
             let name = track_name(t);
-            match check_track(&opened.preview, s.sample_rate.hz(), t) {
+            match check_track(&opened.preview, s.sample_rate.hz(), t, mixes.get(index).copied().flatten()) {
                 Ok(checked) => {
                     checked.edits.iter().for_each(|e| notes.add(&e.level));
+                    track_notes.add(&checked.level);
                     json!({"index":index,"name":name,"channels":channels,"clips":clips.count(),"importable":true})
                 }
                 Err(e) => {
@@ -247,6 +249,7 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
     approximations(doc, c.tracks.iter().filter(|t| t.kind == CKind::Sound), &mut opened.warnings);
     notes.warn_lines(&mut opened.warnings);
     notes.warn_limited(&mut opened.warnings);
+    track_notes.warn(&mut opened.warnings);
     omissions(c, &c.markers.iter().map(ImportMarker::from).collect::<Vec<_>>(), &mut opened.warnings);
     Ok(Analysis::Embedded(
         json!({"plan":{"embedded_aaf":opened.token},"name":s.name,"sample_rate":c.sample_rate,"frame_rate":s.frame_rate.label(),"timecode_start":s.timecode_start,
@@ -314,6 +317,7 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
     approximations(opened.preview.document(), chosen, &mut opened.warnings);
     let markers: Vec<_> = if super::with_markers(params)? { c.markers.iter().map(ImportMarker::from).collect() } else { Vec::new() };
     omissions(c, &markers, &mut opened.warnings);
+    let mixes = track_mixes(&opened.preview, c);
     let mut builder = Builder {
         reader: &opened.preview,
         session: {
@@ -325,12 +329,14 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
         handles: Vec::new(),
         samples: 0,
         notes: Notes::default(),
+        track_notes: TrackNotes::default(),
     };
     for (i, t) in tracks.into_iter().enumerate().filter(|(i, _)| selected.contains(i)) {
-        builder.track(t).map_err(|e| bad(format!("track {} ({}): {e}", i + 1, track_name(t))))?;
+        builder.track(t, mixes.get(i).copied().flatten()).map_err(|e| bad(format!("track {} ({}): {e}", i + 1, track_name(t))))?;
     }
     builder.notes.warn_lines(&mut opened.warnings);
     builder.notes.warn_limited(&mut opened.warnings);
+    builder.track_notes.warn(&mut opened.warnings);
     // All selected edits and the aggregate pool size are checked; no audio has been read yet.
     let Builder { session, sources, handles, .. } = builder;
     let Opened { preview, stamp, .. } = opened;
@@ -364,6 +370,7 @@ struct Edit<'a> {
 struct CheckedTrack<'a> {
     layout: Option<ChannelFormat>,
     edits: Vec<Edit<'a>>,
+    level: TrackLevel,
 }
 
 /// Whether the import supports every edit of a sound track at the session's sample rate `sr`,
@@ -371,7 +378,7 @@ struct CheckedTrack<'a> {
 /// channel layout, embedded PCM, the source window and rate, gain and transitions. The preview flags
 /// a track this refuses, and the import checks each selected track with it before reading audio, so
 /// the two agree.
-fn check_track<'a>(reader: &'a Preview, sr: u32, t: &'a CTrack) -> Result<CheckedTrack<'a>> {
+fn check_track<'a>(reader: &'a Preview, sr: u32, t: &'a CTrack, mix: Option<&TrackMix>) -> Result<CheckedTrack<'a>> {
     let doc = reader.document();
     let mut pos = Tick::ZERO;
     let mut edits = Vec::new();
@@ -435,7 +442,17 @@ fn check_track<'a>(reader: &'a Preview, sr: u32, t: &'a CTrack) -> Result<Checke
     if full_sources.values().try_fold(0u64, |sum, n| sum.checked_add(*n)).is_none_or(|n| n > crate::io::MAX_IMPORT_SAMPLES as u64) {
         return Err(bad("the track's full sources exceed the decoded import limit"));
     }
-    Ok(CheckedTrack { layout, edits })
+    let end = edits.iter().map(|e: &Edit| e.start + e.len).max().unwrap_or(0);
+    let level = TrackLevel::new(&mut Levels::fader(), mix.unwrap_or(&TrackMix::default()), layout == Some(ChannelFormat::Stereo), end, sr)?;
+    edits.iter_mut().for_each(|e| level.lift(&mut e.level));
+    Ok(CheckedTrack { layout, edits, level })
+}
+
+/// The volume and pan the AAF gives each whole sound track of one of its compositions.
+fn track_mixes<'a>(reader: &'a Preview, c: &Composition) -> Vec<Option<&'a TrackMix>> {
+    let place = reader.document().compositions.iter().position(|other| std::ptr::eq(other, c));
+    let sound = c.tracks.iter().enumerate().filter(|(_, t)| t.kind == CKind::Sound);
+    sound.map(|(i, _)| place.and_then(|place| reader.track_mix(place, i))).collect()
 }
 
 /// Checks an edit's source window from the source's PCM descriptor and returns the source's length
@@ -475,10 +492,11 @@ struct Builder<'a> {
     handles: Vec<HandleReport>,
     samples: u64,
     notes: Notes,
+    track_notes: TrackNotes,
 }
 impl Builder<'_> {
-    fn track(&mut self, t: &CTrack) -> Result<()> {
-        let checked = check_track(self.reader, self.session.sample_rate.hz(), t)?;
+    fn track(&mut self, t: &CTrack, mix: Option<&TrackMix>) -> Result<()> {
+        let checked = check_track(self.reader, self.session.sample_rate.hz(), t, mix)?;
         let mut clips = Vec::with_capacity(checked.edits.len());
         for edit in checked.edits {
             let id = self.source_for_edit(&edit)?;
@@ -497,6 +515,8 @@ impl Builder<'_> {
             self.session.next_track_color(),
         );
         track.playlist_mut().ok_or_else(|| bad("missing playlist"))?.clips = clips;
+        self.track_notes.add(&checked.level);
+        checked.level.set(&mut track);
         self.session.tracks.push(track);
         Ok(())
     }

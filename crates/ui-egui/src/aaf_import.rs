@@ -246,7 +246,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     });
                     ui.add_space(8.0);
                     ui.label(RichText::new("Initial import scope").strong());
-                    ui.small(crate::localization::text("Clip gain, gain lines, fades and markers are transferred. See the import warnings for effects and approximations."));
+                    ui.small(crate::localization::text("Clip gain, fades, track volume and pan, and markers are transferred. See the import warnings for effects and approximations."));
                 });
                 ui.add_space(12.0);
                 ui.vertical(|ui| {

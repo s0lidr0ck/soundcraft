@@ -4,7 +4,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 pub mod aaf;
 
-use craft_aaf::model::{CMarker, ticks_to_units, units_to_ticks};
+use craft_aaf::model::{CMarker, Gain, ticks_to_units, units_to_ticks};
 use craft_aaf::time::Tick;
 use serde::{Deserialize, Serialize};
 use soundcraft_model::{
@@ -104,6 +104,13 @@ pub struct ImportTrack {
     pub name: String,
     pub channels: u16,
     pub clips: Vec<ImportClip>,
+    /// The track's own volume, which [`build_session`] leaves to the host. A line's times count from
+    /// the composition's start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gain: Option<ImportGain>,
+    /// The track's own pan, from 0 (left) to 1 (right), also left to the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pan: Option<ImportGain>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -140,6 +147,24 @@ pub enum ImportGain {
         /// Times from the clip's `start` in 1/254016000000 s, and amplitudes.
         points: Vec<(i64, f64)>,
     },
+}
+impl From<Gain> for ImportGain {
+    fn from(gain: Gain) -> Self {
+        match gain {
+            Gain::Constant(level) => ImportGain::Level(level),
+            Gain::Varying { linear, points } => ImportGain::Line { linear, points: points.into_iter().map(|(at, level)| (at.0, level)).collect() },
+        }
+    }
+}
+impl From<ImportGain> for Gain {
+    fn from(gain: ImportGain) -> Self {
+        match gain {
+            ImportGain::Level(level) => Gain::Constant(level),
+            ImportGain::Line { linear, points } => {
+                Gain::Varying { linear, points: points.into_iter().map(|(at, level)| (Tick(at), level)).collect() }
+            }
+        }
+    }
 }
 /// A fade over a clip's `start` or `end`, to or from its neighbour there or silence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -399,6 +424,8 @@ mod tests {
                     fade_in: None,
                     fade_out: None,
                 }],
+                gain: None,
+                pan: None,
             }],
         }
     }
@@ -543,7 +570,7 @@ mod tests {
         let mut p = plan();
         p.sources[0].channels = 2;
         p.tracks[0].channels = 2;
-        p.tracks.push(ImportTrack { name: "DX".into(), channels: 1, clips: vec![] });
+        p.tracks.push(ImportTrack { name: "DX".into(), channels: 1, clips: vec![], gain: None, pan: None });
         let s = build_session(p).unwrap().session;
         assert_eq!(s.tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), vec!["DX", "DX"]);
         assert_eq!(s.tracks[0].channels(), 2);
