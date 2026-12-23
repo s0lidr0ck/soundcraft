@@ -567,6 +567,8 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             let _ = app.run(id, json!({}));
             true
         }
+        // Over the piano roll Cmd+A selects its notes instead, and what is selected in the Edit window stays.
+        Key::A if mods_match(Modifiers::COMMAND, m, mac) && midi_editor_drawn(app) && piano_roll_has_pointer(app) => true,
         // With an edit selection (a selected clip makes one), Left/Right centre the Edit window on its start/end.
         // Over the piano roll the arrows move its notes instead.
         Key::ArrowLeft | Key::ArrowRight if plain && app.ui.window == MainWindow::Edit && !piano_roll_has_pointer(app) => {

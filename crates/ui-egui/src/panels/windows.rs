@@ -278,6 +278,7 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
             ui.label(crate::localization::text("Select a MIDI clip."));
             return;
         };
+        app.midi.switch_clip(cid);
         let notes = match app.engine.session().find_clip(cid).map(|(_, c)| c.content.clone()) {
             Some(ClipContent::Midi { sequence }) => sequence.notes,
             _ => Vec::new(),

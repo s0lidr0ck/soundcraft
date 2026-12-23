@@ -120,7 +120,7 @@ impl MidiEditorState {
     /// Start editing `id`. Note indices only mean something inside one clip, so the selection and
     /// any gesture in progress are dropped when the clip changes. So are the other tracks seen: the
     /// edited track is never among them, so they differ by clip without anyone changing them.
-    fn switch_clip(&mut self, id: ClipId) {
+    pub(crate) fn switch_clip(&mut self, id: ClipId) {
         if self.clip != Some(id) {
             self.clear_note_interaction();
             self.reference = None;
@@ -201,7 +201,8 @@ pub struct NoteDrag {
 }
 
 /// The MIDI clip being edited: the first selected MIDI clip, else a MIDI clip under the insertion
-/// point on a selected track.
+/// point on a selected track. The one that is open stays while the selection reaches it, so
+/// Select All doesn't swap it for another clip under the next key.
 pub fn target_clip(app: &SoundApp) -> Option<ClipId> {
     let s = app.engine.session();
     for id in &s.edit.selected_clips {
@@ -212,11 +213,16 @@ pub fn target_clip(app: &SoundApp) -> Option<ClipId> {
         }
     }
     let at = s.edit.selection.start;
-    s.tracks
-        .iter()
-        .filter(|t| s.edit.selected_tracks.contains(&t.id) && t.kind.is_midi())
-        .flat_map(|t| t.clips().iter())
-        .find(|c| c.range().contains(at) || c.range().overlaps(&s.edit.selection))
+    let reached = || {
+        s.tracks
+            .iter()
+            .filter(|t| s.edit.selected_tracks.contains(&t.id) && t.kind.is_midi())
+            .flat_map(|t| t.clips().iter())
+            .filter(|c| c.range().contains(at) || c.range().overlaps(&s.edit.selection))
+    };
+    reached()
+        .find(|c| Some(c.id) == app.midi.clip)
+        .or_else(|| reached().next())
         .or_else(|| s.tracks.iter().filter(|t| s.edit.selected_tracks.contains(&t.id) && t.kind.is_midi()).flat_map(|t| t.clips().iter()).next())
         .map(|c| c.id)
 }
@@ -583,10 +589,11 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     if MidiEditorView::current(app.engine.session()) == MidiEditorView::StepGrid {
         // The Step Sequencer edits steps, not notes: the note tools and toolbar don't apply to it.
         live_region(app, ui, header);
-        if target_clip(app).is_none() {
+        let Some(cid) = target_clip(app) else {
             empty_state(app, ui, full, header);
             return;
-        }
+        };
+        app.midi.switch_clip(cid);
         let body = Rect::from_min_max(pos2(full.min.x + 6.0, header.max.y + 4.0), pos2(full.max.x - 4.0, full.max.y - 2.0));
         super::step_grid::show(app, &mut ui.new_child(egui::UiBuilder::new().id_salt("step_grid_view").max_rect(body)), focus_grid);
         return;
@@ -2362,6 +2369,50 @@ mod tests {
         fn sent(&self) -> (usize, usize) {
             let on = |want: bool| self.app.engine.journal.iter().filter(|(id, p)| id == "midi.audition" && (p["on"] == true) == want).count();
             (on(true), on(false))
+        }
+    }
+
+    /// Select All leaves the MIDI editor on the clip it has open, so the keys after it don't edit
+    /// another clip: over the piano roll it selects the notes, and the views without one keep the clip.
+    #[test]
+    fn select_all_keeps_the_clip_the_midi_editor_has_open() {
+        let press = |key, modifiers| {
+            let press = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+            vec![egui::Event::ModifiersChanged(modifiers), press]
+        };
+        let notes = |rig: &NoteRig| -> Vec<(ClipId, Vec<u8>)> {
+            let all = rig.app.engine.session().tracks.iter().flat_map(|t| t.clips());
+            let midi = all.filter_map(|c| if let ClipContent::Midi { sequence } = &c.content { Some((c.id, sequence)) } else { None });
+            midi.map(|(id, s)| (id, s.notes.iter().map(|n| n.pitch).collect())).collect()
+        };
+        for view in ["piano_roll", "step_grid", "fretboard", "event_list"] {
+            let mut rig = NoteRig::new();
+            let new = json!({"track": "Keys", "start": 96_000, "length": 96_000});
+            let open = rig.app.run("midi.new_clip", new).unwrap()["clip"].as_u64().unwrap();
+            rig.app.run("midi.note_add", json!({"clip": open, "pitch": 60, "start_ticks": 0})).unwrap();
+            rig.app.run("edit.select", json!({"clips": [open]})).unwrap();
+            if view == "event_list" {
+                rig.app.ui.show_midi_editor = false;
+                rig.app.ui.show_event_list = true;
+            } else {
+                rig.app.run("midi.editor_view", json!({"view": view})).unwrap();
+            }
+            rig.frame(vec![egui::Event::PointerMoved(rig.at)]);
+            let (before, range) = (notes(&rig), rig.app.engine.session().edit.selection);
+            rig.frame(press(egui::Key::A, Modifiers::COMMAND));
+            assert_eq!(target_clip(&rig.app), Some(ClipId(open)), "{view}");
+            if view != "piano_roll" {
+                assert!(rig.app.engine.session().edit.selected_clips.is_empty(), "{view}: everything is selected");
+                continue;
+            }
+            let edit = &rig.app.engine.session().edit;
+            assert_eq!((&edit.selected_clips[..], edit.selection), (&[ClipId(open)][..], range), "Cut would take the whole session");
+            for (key, left) in [(egui::Key::ArrowUp, vec![61]), (egui::Key::Backspace, vec![])] {
+                rig.frame(press(key, Modifiers::NONE));
+                let mut want = before.clone();
+                want.iter_mut().filter(|(id, _)| id.0 == open).for_each(|(_, n)| n.clone_from(&left));
+                assert_eq!(notes(&rig), want, "{key:?} edits the open clip alone");
+            }
         }
     }
 
