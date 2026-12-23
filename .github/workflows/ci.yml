@@ -25,3 +25,7 @@ jobs:
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
         libgl1-mesa-dev libasound2-dev
+      os: '["windows-latest","macos-15"]'
+      timeout-minutes: 180
+      command: cargo nextest run --workspace --lib --bins --tests --no-fail-fast --locked
+      windows-command: cargo nextest run --workspace --lib --bins --tests --no-fail-fast --locked
