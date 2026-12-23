@@ -1,9 +1,10 @@
 //! An edit's level: its static gain, and its gain line as the session keeps one. AAF gives a line's
 //! points in amplitude and joins them by straight lines in amplitude, or holds each until the next;
 //! a clip's gain line is in decibels and joins its points by straight lines there.
-use super::samples;
-use crate::{Result, aaf::bad};
-use craft_aaf::time::Tick;
+use super::bad;
+use crate::Result;
+use craft_aaf::{model::ticks_to_units, time::Tick};
+use soundcraft_model::Clip;
 use std::{cell::Cell, collections::HashMap};
 
 /// The clip gain range the editor allows (`clip.gain`, `clip.gain_point`). The bottom is silence.
@@ -11,7 +12,7 @@ pub(super) const MIN_DB: f64 = -144.0;
 pub(super) const MAX_DB: f64 = 36.0;
 /// The most points one clip's gain line gets. Playback looks a level up by walking the line.
 const MAX_POINTS: usize = 2_000;
-/// The most line points the import reads and makes for one track's edits.
+/// The most line points one [`Levels`] reads and makes.
 const MAX_WORK: usize = 10_000_000;
 /// A straight line in amplitude is drawn as pieces this many decibels high, each of which stays
 /// within 0.15 dB of it.
@@ -21,6 +22,11 @@ const PIECE_DB: f64 = 3.0;
 const NEAR_DB: f64 = 0.1;
 /// The same, for a line that would keep more than [`MAX_POINTS`].
 pub(super) const COARSE_DB: f64 = 1.0;
+
+/// The sample nearest to a time.
+pub(super) fn samples(t: Tick, rate: u32) -> i64 {
+    ticks_to_units(t, i64::from(rate), 1).0
+}
 
 /// The gain line of a clip that an edit plays, wholly or in part.
 pub(super) struct Line<'a> {
@@ -53,7 +59,45 @@ pub(super) struct Level {
     pub limited: bool,
 }
 
-/// Works out the levels of one track's edits. Edits can share a nested clip's line, so each line is
+impl Level {
+    /// Gives a new session clip this level.
+    pub(super) fn set(self, clip: &mut Clip) {
+        clip.muted = self.muted;
+        clip.gain_db = self.db;
+        clip.gain_env = self.line;
+    }
+}
+
+/// Counts the levels that don't come in whole.
+#[derive(Default)]
+pub(super) struct Notes {
+    coarse: usize,
+    bypassed: usize,
+    limited: usize,
+}
+impl Notes {
+    pub(super) fn add(&mut self, level: &Level) {
+        self.coarse += usize::from(level.kept == Kept::Coarse);
+        self.bypassed += usize::from(level.kept == Kept::Bypassed);
+        self.limited += usize::from(level.limited);
+    }
+    pub(super) fn warn_lines(&self, warnings: &mut Vec<String>) {
+        if self.coarse > 0 {
+            warnings.push(format!("Very detailed clip gain lines are simplified, to within {COARSE_DB} dB ({} occurrences)", self.coarse));
+        }
+        if self.bypassed > 0 {
+            warnings.push(format!("Clip gain lines with an invalid gain or too many points are bypassed ({} occurrences)", self.bypassed));
+        }
+    }
+    pub(super) fn warn_limited(&self, warnings: &mut Vec<String>) {
+        if self.limited > 0 {
+            warnings
+                .push(format!("Clip gain outside the editor's range ({MIN_DB} to +{MAX_DB} dB) was limited to it ({} occurrences)", self.limited));
+        }
+    }
+}
+
+/// Works out the levels of the edits of a track or a whole plan. Edits can share a nested clip's line, so each line is
 /// checked and sorted once.
 #[derive(Default)]
 pub(super) struct Levels {
@@ -102,7 +146,7 @@ impl Levels {
         let inside = points.get(first..last).unwrap_or_default();
         self.work = self.work.saturating_add(inside.len()).saturating_add(1);
         if self.work > MAX_WORK {
-            return Err(bad("too many clip gain points on the track"));
+            return Err(bad("too many clip gain points"));
         }
         let starts = (0, between(points, first, begins, line.linear) * gain);
         let stops = (len, between(points, last, ends, line.linear) * gain);

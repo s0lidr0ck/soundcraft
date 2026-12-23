@@ -201,8 +201,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             }
             if let Some(error)=&state.error { ui.colored_label(ui.visuals().error_fg_color,error); }
             ui.separator();
-            let preview=state.preview.clone();
-            let embedded=preview.as_ref().is_some_and(|p|p["plan"].get("embedded_aaf").is_some());
+            // Without the plan, which can hold every gain point of a long edit.
+            let preview=state.preview.as_ref().and_then(Value::as_object).map(|p|Value::Object(p.iter().filter(|(k,_)|*k!="plan").map(|(k,v)|(k.clone(),v.clone())).collect()));
+            let embedded=state.preview.as_ref().is_some_and(|p|p["plan"].get("embedded_aaf").is_some());
             let linked=preview.as_ref().and_then(|p|p["linked"].as_u64()).unwrap_or(0);
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
@@ -245,7 +246,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     });
                     ui.add_space(8.0);
                     ui.label(RichText::new("Initial import scope").strong());
-                    if embedded { ui.small(crate::localization::text("Clip gain, gain lines, fades and markers are transferred. See the import warnings for effects and approximations.")); } else { ui.small("New tracks and editable clips. Clip gain, automation, parametric fades, video, plugins and routing are not transferred. Existing playlists are not replaced."); }
+                    ui.small(crate::localization::text("Clip gain, gain lines, fades and markers are transferred. See the import warnings for effects and approximations."));
                 });
                 ui.add_space(12.0);
                 ui.vertical(|ui| {

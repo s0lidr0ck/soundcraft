@@ -7,9 +7,9 @@
 //! Anything else in an audio slot aborts instead of producing a misleading montage.
 //!
 //! [`read_turnover_from`] is a second, more permissive reader (craft-libs' turnover reader) that
-//! the engine tries first. For linked WAV and OP-Atom MXF edits it bypasses clip gain, pan and
-//! inserts, turns dissolves into hard cuts at their cut points and keeps selected silence, and
-//! says so in a per-track warning; only when it refuses a file does [`read_aaf`] get a turn.
+//! the engine tries first. For linked WAV and OP-Atom MXF edits it also reads clip gain, dissolves
+//! and markers, bypasses pan and inserts and keeps selected silence. A per-track warning says what
+//! it left out; only when it refuses a file does [`read_aaf`] get a turn.
 //!
 //! No filesystem access happens here: the caller passes the opened AAF and a [`MediaResolver`]
 //! that turns a decoded locator path into checked media properties.
@@ -42,10 +42,12 @@
 //! file length measured once on open and no read past it. Its mob walk is bounded by the
 //! directory cap. The locator rules above apply to both readers, as both resolve through
 //! `locator_path` and the caller's [`MediaResolver`].
-use crate::{ImportClip, ImportError, ImportTrack, Media, Plan, Rational, TimecodeRate};
+use crate::{ImportClip, ImportError, ImportFade, ImportGain, ImportMarker, ImportTrack, Media, Plan, Rational, TimecodeRate};
 use craft_aaf::aaf::linked_audio::{AudioFileDescriptor, DescriptorFieldError, DescriptorKind, DescriptorProperty};
 use craft_aaf::aaf::properties::{Properties, Property, PropertyError};
 use craft_aaf::aaf::turnover;
+use craft_aaf::model::Gain;
+use soundcraft_model::FadeShape;
 use std::{
     collections::{HashMap, HashSet},
     io::{Read, Seek, SeekFrom},
@@ -951,6 +953,9 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
                 start: Q::int(cursor).div(rr)?.plan()?,
                 end: Q::int(end).div(rr)?.plan()?,
                 offset: offset.plan()?,
+                gain: None,
+                fade_in: None,
+                fade_out: None,
             });
             cursor = end;
         }
@@ -992,6 +997,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
         frame_rate,
         sources: b.sources,
         tracks: plan_tracks,
+        markers: Vec::new(),
         warnings: b.warnings,
     })
 }
@@ -1002,7 +1008,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
 /// so its edits are kept even when no drive that holds it is connected; the turnover's WAVs are
 /// found and checked as [`read_aaf`] does.
 pub fn read_turnover_from(reader: impl Read + Seek + Send + 'static, options: &AafOptions, media: &mut dyn MediaResolver) -> Result<Plan> {
-    let cut = turnover::read_from(reader, options.composition).map_err(|e| fail(e.to_string()))?;
+    let cut = turnover::read_from_with(reader, options.composition, turnover::Options::with_mix()).map_err(|e| fail(e.to_string()))?;
     turnover_plan(cut, options, media)
 }
 
@@ -1011,6 +1017,13 @@ pub fn read_turnover_from(reader: impl Read + Seek + Send + 'static, options: &A
 fn op_atom(src: &turnover::FileSource) -> bool {
     let named = || src.locator.as_deref().is_none_or(|url| Path::new(url).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mxf")));
     src.kind == DescriptorKind::Pcm && (src.mxf_container || named())
+}
+
+/// The fade curve a transition names. AAF has one audio dissolve and says nothing of its curve; the
+/// Craft apps add the name to it. Without one, or with one the session has no curve for, the fade is
+/// equal power.
+pub fn fade_shape(effect: &str) -> FadeShape {
+    if matches!(effect, "linear" | "constant_gain") { FadeShape::Linear } else { FadeShape::EqualPower }
 }
 
 fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn MediaResolver) -> Result<Plan> {
@@ -1090,6 +1103,7 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
         return Err(fail("Require at least one source and a single source sample rate; no resampling yet"));
     }
     let rational = |r: turnover::Ratio| Rational(r.0, r.1);
+    let fade = |d: &turnover::Dissolve| ImportFade { before: rational(d.before), after: rational(d.after), shape: fade_shape(&d.effect) };
     let mut skipped = vec![0usize; cut.sources.len()];
     let mut tracks = Vec::new();
     for t in cut.tracks {
@@ -1106,7 +1120,21 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
                 return Err(fail(format!("Mixed channel layouts in track: {}", t.name)));
             }
             let name = if c.name.is_empty() { src.name.clone() } else { c.name };
-            clips.push(ImportClip { name, source: src.key.clone(), start: rational(c.start), end: rational(c.end), offset: rational(c.offset) });
+            clips.push(ImportClip {
+                name,
+                source: src.key.clone(),
+                start: rational(c.start),
+                end: rational(c.end),
+                offset: rational(c.offset),
+                fade_in: c.mix.fade_in.as_ref().map(fade),
+                fade_out: c.mix.fade_out.as_ref().map(fade),
+                gain: c.mix.gain.map(|gain| match gain {
+                    Gain::Constant(gain) => ImportGain::Level(gain),
+                    Gain::Varying { linear, points } => {
+                        ImportGain::Line { linear, points: points.into_iter().map(|(at, gain)| (at.0, gain)).collect() }
+                    }
+                }),
+            });
         }
         tracks.push(ImportTrack { name: t.name, channels: channels.unwrap_or(1), clips });
     }
@@ -1128,6 +1156,7 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
         frame_rate,
         sources,
         tracks,
+        markers: cut.markers.iter().map(ImportMarker::from).collect(),
         warnings,
     })
 }

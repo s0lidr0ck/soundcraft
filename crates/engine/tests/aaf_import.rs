@@ -717,10 +717,10 @@ fn a_linked_wav_that_differs_from_its_descriptor_is_named_in_the_error() {
     assert!(err.contains("Dialogue.A2.wav") && !err.contains("Dialogue.A1.wav"), "{err}");
 }
 
-/// A composition of linked WAVs with clip gain and a dissolve previews as the shared reader reads
-/// it: the gain is bypassed and the dissolve becomes a hard cut, and the preview says both.
+/// A composition of linked WAVs keeps its clip gain, and its dissolve is a fade that both clips reach
+/// over. The preview says only what is approximated.
 #[test]
-fn linked_wav_gain_and_dissolves_preview_with_notices() {
+fn linked_wav_gain_and_dissolves_are_imported() {
     use craft_aaf::model::{CClip, CItem, CTransition, Gain};
     use craft_aaf::time::{FrameRate, Tick};
     let f = DocAaf::new();
@@ -736,7 +736,76 @@ fn linked_wav_gain_and_dissolves_preview_with_notices() {
     assert!(p["plan"].get("embedded_aaf").is_none(), "{p}");
     assert_eq!(p["plan"]["tracks"][0]["clips"].as_array().unwrap().len(), 2, "{p}");
     let warnings = format!("{} {}", p["warnings"], p["plan"]["warnings"]);
-    assert!(warnings.contains("bypassed") && warnings.contains("hard cuts"), "{warnings}");
+    assert!(!warnings.contains("bypassed") && !warnings.contains("hard cuts"), "{warnings}");
+    assert!(warnings.contains("Sound transitions become equal-power fades (1 occurrences)"), "{warnings}");
+    let mut e = Engine::default();
+    e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+    let [a, b] = e.session().tracks[0].clips() else { panic!("two clips") };
+    assert!((a.gain_db + 6.02).abs() < 0.01 && b.gain_db == 0.0, "{} {}", a.gain_db, b.gain_db);
+    // The dissolve is 4 frames of 1920 samples.
+    assert_eq!((a.start, a.end(), a.fade_out.len, a.source_offset()), (0, 19_200, 7_680, 0));
+    assert_eq!((b.start, b.end(), b.fade_in.len, b.source_offset()), (11_520, 30_720, 7_680, 19_200));
+}
+
+/// A clip whose neighbour's recording is missing keeps the fade they shared.
+#[test]
+fn a_dissolve_into_a_missing_recording_stays_a_fade() {
+    use craft_aaf::model::{CItem, CTransition};
+    use craft_aaf::time::{FrameRate, Tick};
+    let f = DocAaf::new();
+    let dissolve = CItem::Transition(CTransition { len: Tick::from_units(4, 25), cut: Tick::from_units(2, 25), effect: "linear".into() });
+    f.write(&craft_aaf::model::Document {
+        compositions: vec![sound_composition("Half", FrameRate::FPS_25, vec![cut(0, 0, 10), dissolve, cut(1, 0, 10)])],
+        sources: vec![f.source("Here.wav", 96000, false), f.source("Gone.wav", 96000, false)],
+        ..Default::default()
+    });
+    std::fs::remove_file(f.dir.join("Gone.wav")).unwrap();
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+    let [clip] = e.session().tracks[0].clips() else { panic!("one clip") };
+    assert_eq!((clip.end(), clip.fade_out.len, clip.fade_out.shape), (19_200, 7_680, soundcraft_model::FadeShape::Linear));
+}
+
+/// The plan comes back from the caller, so any numbers in its gain, fades and markers are an import
+/// or an error.
+#[test]
+fn a_changed_plan_never_panics() {
+    let f = DocAaf::new();
+    use craft_aaf::model::{CMarker, Document, Gain};
+    use craft_aaf::time::{FrameRate, Tick};
+    let line = Gain::Varying { linear: true, points: vec![(Tick::ZERO, 1.0), (Tick::from_units(10, 25), 0.5)] };
+    let mut c = sound_composition("Plan", FrameRate::FPS_25, vec![with_gain(cut(0, 0, 10), line)]);
+    c.markers = vec![CMarker { start: Tick::ZERO, duration: Tick::ZERO, name: "M".into(), comment: String::new(), color: None }];
+    f.write(&Document { compositions: vec![c], sources: vec![f.source("Take.wav", 96000, false)], ..Default::default() });
+    let p = Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    let extremes = [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX];
+    let mut imported = 0;
+    for a in extremes {
+        for b in extremes {
+            let fade = json!({"before": [a, b], "after": [b, a], "shape": "Linear"});
+            let changes = [
+                ("/tracks/0/clips/0/fade_in", fade.clone()),
+                ("/tracks/0/clips/0/fade_out", fade),
+                ("/tracks/0/clips/0/start", json!([a, b])),
+                ("/tracks/0/clips/0/offset", json!([a, b])),
+                ("/tracks/0/clips/0/gain", json!({"line": {"linear": true, "points": [[a, 0.0], [b, 1e300]]}})),
+                ("/tracks/0/clips/0/gain", json!({"line": {"linear": false, "points": [[b, -1.0], [a, 1.0]]}})),
+                ("/markers/0", json!({"start": a, "duration": b, "name": "", "comment": ""})),
+            ];
+            for (at, value) in changes {
+                let mut plan = p["plan"].clone();
+                let (parent, key) = at.rsplit_once('/').unwrap();
+                match plan.pointer_mut(parent).unwrap() {
+                    Value::Array(items) => items[key.parse::<usize>().unwrap()] = value,
+                    object => object[key] = value,
+                }
+                let params = json!({"plan": plan, "media_dir": f.dir, "selected": [0]});
+                imported += usize::from(Engine::default().execute("file.import_aaf", &params).is_ok());
+            }
+        }
+    }
+    assert!(imported > 0, "some reach the end of the import");
 }
 
 /// The shared reader checks each edit against its file descriptor's declared length before it
@@ -2111,10 +2180,20 @@ fn damaged_aaf_files_are_read_as_plans_or_errors_never_panics() {
     assert!(read > 0, "some damaged copies still read, so the sweep reaches past the file's header");
 }
 
-/// An AAF with audio inside, as an editor sends it: fades of both curves, a drawn gain line and two
-/// markers arrive in the session, moved with the clips.
+/// An AAF as an editor sends it: fades of both curves, a drawn gain line and its markers arrive in
+/// the session, moved with the clips.
 #[test]
 fn an_embedded_aaf_brings_its_fades_gain_lines_and_markers() {
+    brings_fades_gain_lines_and_markers(true);
+}
+
+/// The same edit arrives the same way when the AAF points to its audio.
+#[test]
+fn an_aaf_with_linked_audio_brings_its_fades_gain_lines_and_markers() {
+    brings_fades_gain_lines_and_markers(false);
+}
+
+fn brings_fades_gain_lines_and_markers(embedded: bool) {
     use craft_aaf::model::{CItem, CMarker, CTransition, Document, Gain};
     use craft_aaf::time::{FrameRate, Tick};
     use soundcraft_model::{FadeShape, MarkerKind};
@@ -2126,7 +2205,13 @@ fn an_embedded_aaf_brings_its_fades_gain_lines_and_markers() {
     let mut c = sound_composition(
         "Turnover",
         FrameRate::FPS_25,
-        vec![with_gain(cut(0, 0, 50), line), fade(4, "linear"), cut(0, 9600, 50), fade(6, "constant_power"), cut(0, 19200, 50)],
+        vec![
+            with_gain(cut(0, 0, 50), line.clone()),
+            fade(4, "linear"),
+            with_gain(cut(0, 9600, 50), line),
+            fade(6, "constant_power"),
+            cut(0, 19200, 50),
+        ],
     );
     let marker = |at: i64, frames: i64, name: &str, comment: &str, color: Option<&str>| CMarker {
         start: Tick::from_units(at, 25),
@@ -2137,11 +2222,12 @@ fn an_embedded_aaf_brings_its_fades_gain_lines_and_markers() {
     };
     let note = "long note ".repeat(40);
     c.markers = vec![marker(10, 1, "Door slam", "too loud", Some("Red")), marker(30, 20, "Fix this line", "", None), marker(60, 0, &note, "", None)];
-    f.write(&Document { compositions: vec![c], sources: vec![f.source("Embedded", 192_000, true)], ..Default::default() });
+    f.write(&Document { compositions: vec![c], sources: vec![f.source("Take.wav", 192_000, embedded)], ..Default::default() });
 
     let mut e = existing();
     e.execute("markers.add", &json!({"name": "Mine", "at": 5})).unwrap();
     let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    assert_eq!(p["plan"].get("embedded_aaf").is_some(), embedded);
     assert_eq!(p["markers"], 3);
     let colors = |report: &Value| report["warnings"].as_array().unwrap().iter().any(|w| w == "Marker colors are not imported (1 occurrences)");
     assert!(colors(&p), "{p}");
@@ -2160,11 +2246,19 @@ fn an_embedded_aaf_brings_its_fades_gain_lines_and_markers() {
     let fades: Vec<_> = clips.iter().map(|c| ((c.fade_in.len > 0, c.fade_in.shape), (c.fade_out.len > 0, c.fade_out.shape))).collect();
     let (none, straight, power) = ((false, FadeShape::EqualPower), (true, FadeShape::Linear), (true, FadeShape::EqualPower));
     assert_eq!(fades, [(none, straight), (straight, power), (power, none)]);
-    let first = &clips[0];
+    let edges: Vec<_> = clips.iter().map(|c| (c.start, c.end(), c.source_offset(), c.fade_in.len, c.fade_out.len)).collect();
+    assert_eq!(
+        edges,
+        [(1_000, 97_000, 0, 0, 7_680), (89_320, 185_320, 9_600, 7_680, 11_520), (173_800, 269_800, 19_200, 11_520, 0)],
+        "neighbours share each fade"
+    );
     // Halfway down a straight line from 1 to 0.1 the amplitude is 0.55.
-    for (at, amplitude) in [(0, 1.0f32), (24_000, 0.55), (48_000, 0.1), (72_000, 0.55), (96_000, 1.0)] {
-        let db = first.gain_db + first.env_db_at(at);
-        assert!((db - 20.0 * amplitude.log10()).abs() < 0.3, "{db} dB at {at}");
+    // The second clip's line begins with its fade, before the cut.
+    for clip in &clips[..2] {
+        for (at, amplitude) in [(0, 1.0f32), (24_000, 0.55), (48_000, 0.1), (72_000, 0.55), (96_000, 1.0)] {
+            let db = clip.gain_db + clip.env_db_at(at);
+            assert!((db - 20.0 * amplitude.log10()).abs() < 0.3, "{}: {db} dB at {at}", clip.name);
+        }
     }
 
     let markers: Vec<_> = e.session().markers.iter().map(|m| (m.name.as_str(), m.kind, m.start, m.end, m.comments.as_str())).collect();

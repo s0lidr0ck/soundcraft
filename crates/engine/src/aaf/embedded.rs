@@ -1,20 +1,17 @@
 //! Map a seekable AAF preview onto editable SoundCraft tracks. Selected tracks share complete decoded sources
 //! and each edit retains its original source offset. The caller commits the completely built session in one undo step.
+use super::level::{self, Level, Levels, Notes, samples};
 use super::{bad, selection};
-mod level;
 use crate::Result;
 use craft_aaf::{
     aaf::preview::Preview,
-    model::{CClip, CItem, CKind, CMarker, CTrack, Composition, Document, Gain, ticks_to_units},
+    model::{CClip, CItem, CKind, CTrack, Composition, Document, Gain},
     time::Tick,
 };
-use level::{Kept, Level, Levels};
 use serde_json::{Value, json};
-use soundcraft_interchange::{HandleReport, Imported, Rational, Report, aaf::mob_urn_from_hex};
-use soundcraft_model::{
-    ChannelFormat, Clip, ClipId, Fade, FadeShape, FileFormat, MAX_COMMENT_CHARS, MAX_NAME_CHARS, MarkerId, MarkerKind, MemoryLocation, Session,
-    Source, SourceAudio, SourceId, Track, TrackId, TrackKind,
-};
+use soundcraft_interchange::aaf::{fade_shape, mob_urn_from_hex};
+use soundcraft_interchange::{HandleReport, ImportMarker, Imported, Rational, Report, marker_locations, marker_losses};
+use soundcraft_model::{ChannelFormat, Clip, ClipId, Fade, FadeShape, FileFormat, Session, Source, SourceAudio, SourceId, Track, TrackId, TrackKind};
 use soundcraft_time::{FrameRate, MAX_POSITION, SampleRate, TimeFormat};
 use std::{
     collections::{HashMap, HashSet},
@@ -70,62 +67,10 @@ fn approximations<'a>(doc: &Document, tracks: impl IntoIterator<Item = &'a CTrac
     }
 }
 
-/// The fade curve a transition names. AAF has one audio dissolve and says nothing of its curve; the
-/// Craft apps add the name to it. Without one, or with any but the two that are certainly the session's
-/// linear curve, the fade is equal power. (`exponential_fade` doesn't say which exponential.)
-fn fade_shape(effect: &str) -> FadeShape {
-    if matches!(effect, "linear" | "constant_gain") { FadeShape::Linear } else { FadeShape::EqualPower }
-}
-
-/// The composition's markers as memory locations, in its own time. An editor writes a point as an
-/// event of no length or one frame; a longer one is a stored selection. The reader doesn't give the
-/// marker track's own rate, so the frame is the composition's, or the slowest there is when its rate
-/// is an audio clock.
-fn markers(c: &Composition) -> Vec<MemoryLocation> {
-    let picture = c.rate.num > 0 && c.rate.den > 0 && c.rate.num / c.rate.den < 1000;
-    let frame = if picture { Tick::from_units(c.rate.den, c.rate.num) } else { Tick::from_units(1001, 24_000) }.0;
-    let text = |s: &str, most: usize| s.chars().take(most).collect::<String>();
-    let markers = c.markers.iter().enumerate().map(|(i, m)| {
-        let start = samples(m.start, c.sample_rate);
-        // The reader rounds a frame to ticks, so allow for that.
-        let point = m.duration.0 <= frame.saturating_add(1);
-        // A note with no name of its own arrives as the name, however long.
-        let note = if m.comment.is_empty() && m.name.chars().nth(MAX_NAME_CHARS).is_some() { &m.name } else { &m.comment };
-        MemoryLocation {
-            id: MarkerId(0),
-            number: 0,
-            name: if m.name.trim().is_empty() { format!("Marker {}", i + 1) } else { text(&m.name, MAX_NAME_CHARS) },
-            kind: if point { MarkerKind::Marker } else { MarkerKind::Selection },
-            start,
-            end: if point { start } else { samples(Tick(m.start.0.saturating_add(m.duration.0)), c.sample_rate).max(start) },
-            comments: text(note, MAX_COMMENT_CHARS),
-            color: None,
-            ruler: 1,
-            track: None,
-        }
-    });
-    markers.collect()
-}
-
-/// Notes what the composition holds that no import carries over: its picture tracks and, when its
-/// markers are wanted, their colors and any text past the session's limits. The counts are the
-/// reader's own.
-fn omissions(c: &Composition, with_markers: bool, warnings: &mut Vec<String>) {
-    let wanted = || c.markers.iter().filter(|_| with_markers);
-    let colors = wanted().filter(|m| m.color.is_some()).count();
-    if colors > 0 {
-        warnings.push(format!("Marker colors are not imported ({colors} occurrences)"));
-    }
-    let over = |s: &str, most: usize| s.chars().nth(most).is_some();
-    let long = |m: &&CMarker| {
-        // A long name with no comment is kept whole as the comment.
-        let name = if m.comment.is_empty() { MAX_COMMENT_CHARS } else { MAX_NAME_CHARS };
-        over(&m.name, name) || over(&m.comment, MAX_COMMENT_CHARS)
-    };
-    let cut = wanted().filter(long).count();
-    if cut > 0 {
-        warnings.push(format!("Marker names or comments longer than the session allows were shortened ({cut} occurrences)"));
-    }
+/// Notes what the composition holds that no import carries over: its picture tracks and what its
+/// markers lose, when those are wanted.
+fn omissions(c: &Composition, markers: &[ImportMarker], warnings: &mut Vec<String>) {
+    warnings.extend(marker_losses(markers));
     let pictures = c.tracks.iter().filter(|t| t.kind == CKind::Picture).count();
     if pictures > 0 {
         warnings.push(format!("Picture tracks are not imported ({pictures} occurrences)"));
@@ -259,7 +204,7 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
     // The sources this composition's sound edits use, as the external preview counts them.
     let mut used = HashSet::new();
     let mut refused = Vec::new();
-    let mut lines = LineNotes::default();
+    let mut notes = Notes::default();
     let tracks: Vec<_> = c
         .tracks
         .iter()
@@ -274,7 +219,7 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
             let name = track_name(t);
             match check_track(&opened.preview, s.sample_rate.hz(), t) {
                 Ok(checked) => {
-                    lines.add(&checked);
+                    checked.edits.iter().for_each(|e| notes.add(&e.level));
                     json!({"index":index,"name":name,"channels":channels,"clips":clips.count(),"importable":true})
                 }
                 Err(e) => {
@@ -300,33 +245,13 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
         ));
     }
     approximations(doc, c.tracks.iter().filter(|t| t.kind == CKind::Sound), &mut opened.warnings);
-    lines.warn(&mut opened.warnings);
-    omissions(c, true, &mut opened.warnings);
+    notes.warn_lines(&mut opened.warnings);
+    notes.warn_limited(&mut opened.warnings);
+    omissions(c, &c.markers.iter().map(ImportMarker::from).collect::<Vec<_>>(), &mut opened.warnings);
     Ok(Analysis::Embedded(
         json!({"plan":{"embedded_aaf":opened.token},"name":s.name,"sample_rate":c.sample_rate,"frame_rate":s.frame_rate.label(),"timecode_start":s.timecode_start,
         "start_timecode":s.format_position(0,TimeFormat::Timecode),"tracks":tracks,"sources":used.len(),"markers":c.markers.len(),"warnings":opened.warnings}),
     ))
-}
-
-/// Counts the gain lines that don't come in whole.
-#[derive(Default)]
-struct LineNotes {
-    coarse: usize,
-    bypassed: usize,
-}
-impl LineNotes {
-    fn add(&mut self, track: &CheckedTrack) {
-        self.coarse += track.edits.iter().filter(|e| e.level.kept == Kept::Coarse).count();
-        self.bypassed += track.edits.iter().filter(|e| e.level.kept == Kept::Bypassed).count();
-    }
-    fn warn(&self, warnings: &mut Vec<String>) {
-        if self.coarse > 0 {
-            warnings.push(format!("Very detailed clip gain lines are simplified, to within {} dB ({} occurrences)", level::COARSE_DB, self.coarse));
-        }
-        if self.bypassed > 0 {
-            warnings.push(format!("Clip gain lines with an invalid gain or too many points are bypassed ({} occurrences)", self.bypassed));
-        }
-    }
 }
 
 struct Leaf<'a> {
@@ -338,9 +263,6 @@ struct Leaf<'a> {
     gain: f64,
     /// The outermost gain line along the way.
     line: Option<level::Line<'a>>,
-}
-fn samples(t: Tick, rate: u32) -> i64 {
-    ticks_to_units(t, i64::from(rate), 1).0
 }
 
 fn leaf<'a>(doc: &'a Document, outer: &'a CClip, rate: u32) -> Result<Leaf<'a>> {
@@ -390,35 +312,25 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
     let chosen = tracks.iter().enumerate().filter(|(i, _)| selected.contains(i)).map(|(_, t)| *t);
     unnamed(chosen.clone(), &mut opened.warnings);
     approximations(opened.preview.document(), chosen, &mut opened.warnings);
-    let with_markers = super::with_markers(params)?;
-    omissions(c, with_markers, &mut opened.warnings);
+    let markers: Vec<_> = if super::with_markers(params)? { c.markers.iter().map(ImportMarker::from).collect() } else { Vec::new() };
+    omissions(c, &markers, &mut opened.warnings);
     let mut builder = Builder {
         reader: &opened.preview,
         session: {
             let mut s = session(c, &mut opened.warnings)?;
-            if with_markers {
-                s.markers = markers(c);
-            }
+            s.markers = marker_locations(&markers, Some(Rational(c.rate.num, c.rate.den)), c.sample_rate);
             s
         },
         sources: HashMap::new(),
         handles: Vec::new(),
         samples: 0,
-        limited: 0,
-        lines: LineNotes::default(),
+        notes: Notes::default(),
     };
     for (i, t) in tracks.into_iter().enumerate().filter(|(i, _)| selected.contains(i)) {
         builder.track(t).map_err(|e| bad(format!("track {} ({}): {e}", i + 1, track_name(t))))?;
     }
-    builder.lines.warn(&mut opened.warnings);
-    if builder.limited > 0 {
-        opened.warnings.push(format!(
-            "Clip gain outside the editor's range ({} to +{} dB) was limited to it ({} occurrences)",
-            level::MIN_DB,
-            level::MAX_DB,
-            builder.limited
-        ));
-    }
+    builder.notes.warn_lines(&mut opened.warnings);
+    builder.notes.warn_limited(&mut opened.warnings);
     // All selected edits and the aggregate pool size are checked; no audio has been read yet.
     let Builder { session, sources, handles, .. } = builder;
     let Opened { preview, stamp, .. } = opened;
@@ -562,22 +474,17 @@ struct Builder<'a> {
     sources: HashMap<usize, SourceId>,
     handles: Vec<HandleReport>,
     samples: u64,
-    /// Clips whose gain was limited to the editor's range.
-    limited: usize,
-    lines: LineNotes,
+    notes: Notes,
 }
 impl Builder<'_> {
     fn track(&mut self, t: &CTrack) -> Result<()> {
         let checked = check_track(self.reader, self.session.sample_rate.hz(), t)?;
-        self.lines.add(&checked);
         let mut clips = Vec::with_capacity(checked.edits.len());
         for edit in checked.edits {
             let id = self.source_for_edit(&edit)?;
             let mut clip = Clip::audio(ClipId(self.session.alloc()), &edit.clip.name, id, edit.leaf.first, edit.start, edit.len);
-            clip.muted = edit.level.muted;
-            clip.gain_db = edit.level.db;
-            clip.gain_env = edit.level.line;
-            self.limited += usize::from(edit.level.limited);
+            self.notes.add(&edit.level);
+            edit.level.set(&mut clip);
             clip.fade_in = edit.fade_in;
             clip.fade_out = edit.fade_out;
             clips.push(clip);

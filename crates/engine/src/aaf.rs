@@ -2,11 +2,13 @@
 //! verifies and decodes media and maps new tracks into the destination as one undoable edit.
 #[cfg(not(target_arch = "wasm32"))]
 mod embedded;
+mod level;
 #[cfg(any(unix, windows))]
 mod linked;
+mod mix;
 use crate::{Engine, EngineError, Result};
 use serde_json::{Value, json};
-use soundcraft_interchange::{Imported, Plan, build_session};
+use soundcraft_interchange::{Imported, Plan};
 use soundcraft_model::{ClipContent, ClipId, MarkerId, Session, SourceAudio, SourceId, TrackId};
 use soundcraft_time::MAX_POSITION;
 use std::{
@@ -20,7 +22,6 @@ fn bad(message: impl Into<String>) -> EngineError {
 }
 
 /// Whether an import with these parameters brings in the composition's markers.
-#[cfg(not(target_arch = "wasm32"))]
 fn with_markers(params: &Value) -> Result<bool> {
     params.get("markers").map_or(Ok(true), |v| v.as_bool().ok_or_else(|| bad("`markers` must be true or false")))
 }
@@ -41,7 +42,7 @@ pub fn preview(engine: &Engine, path: &str, media_dir: &str, composition: Option
     let (linked, offline) = (0, Vec::<String>::new());
     let _ = engine;
     let plan = json!(parsed);
-    let built = build_session(parsed).map_err(|e| bad(e.to_string()))?;
+    let built = mix::build(parsed)?;
     let s = built.session;
     let tracks: Vec<_> = s
         .tracks
@@ -52,7 +53,7 @@ pub fn preview(engine: &Engine, path: &str, media_dir: &str, composition: Option
     let warnings = [offline, built.report.warnings].concat();
     Ok(json!({"plan": plan, "name": s.name, "sample_rate": s.sample_rate.hz(), "frame_rate": s.frame_rate.label(),
         "timecode_start": s.timecode_start, "start_timecode": s.format_position(0, soundcraft_time::TimeFormat::Timecode),
-        "sources": s.sources.len(), "linked": linked, "tracks": tracks, "warnings": warnings}))
+        "sources": s.sources.len(), "linked": linked, "tracks": tracks, "markers": s.markers.len(), "warnings": warnings}))
 }
 
 /// Reads the decoded audio of an incoming session's sources into its pool. An import builds and
@@ -229,7 +230,10 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
     for media in plan.sources.iter_mut().filter(|m| m.file_reference.is_some()) {
         media.path = linked::hint(engine, media, Path::new(media_dir))?;
     }
-    let built = build_session(plan).map_err(|e| bad(e.to_string()))?;
+    if !with_markers(params)? {
+        plan.markers.clear();
+    }
+    let built = mix::build(plan)?;
     let mut total_samples = 0u64;
     #[cfg(any(unix, windows))]
     let mut linked_samples = 0u64;
