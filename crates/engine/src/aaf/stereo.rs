@@ -28,19 +28,28 @@ type Sides = [Option<(SourceId, i64)>; 2];
 
 /// Makes one stereo track of each of these tracks and the one after it, its right channel. Where that
 /// isn't possible the two stay mono, panned left and right, and a warning says so: recordings that stay
-/// where they are can't be joined, one clip can't have a level for each side, and the joined sources
-/// may have at most `limit` samples.
-pub(super) fn join(session: &mut Session, lefts: &[TrackId], limit: u64, warnings: &mut Vec<String>) -> Joins {
+/// where they are can't be joined, one clip can't have a level for each side, and the mono and joined
+/// sources together have to fit in an import's memory. `held` is what a mono source takes of it: less
+/// than its length when it plays from disk, and what is joined from it then does too.
+pub(super) fn join(session: &mut Session, lefts: &[TrackId], held: impl Fn(&Source) -> Option<u64>, warnings: &mut Vec<String>) -> Joins {
     let mut joins: Vec<Joined> = Vec::new();
     let mut known: HashMap<([Option<SourceId>; 2], i64), (SourceId, [i64; 2])> = HashMap::new();
     let mono: HashMap<_, _> = session.sources.iter().filter(|s| s.channels == 1 && s.media_identity.is_none()).map(|s| (s.id, s.frames)).collect();
-    let (mut samples, mut apart) = (0u64, 0usize);
+    let limit = crate::io::MAX_IMPORT_SAMPLES as u64;
+    let on_disk: HashSet<_> = session.sources.iter().filter(|s| held(s).is_some_and(|n| n < s.frames)).map(|s| s.id).collect();
+    // Without a total the import is over its limit, and is refused for that later.
+    let mut samples = session.sources.iter().try_fold(0u64, |sum, s| sum.checked_add(held(s)?)).unwrap_or(limit);
+    let mut apart = 0usize;
     for left in lefts {
         let Some(at) = session.tracks.iter().position(|t| t.id == *left).filter(|at| at + 1 < session.tracks.len()) else { continue };
         let right = session.tracks.remove(at + 1);
         let clips = matched(&session.tracks[at], &right, &mono).and_then(|clips| {
             let (new, clips) = sourced(session, clips, &mono, &known)?;
-            let total = new.iter().try_fold(samples, |sum, (_, j)| (j.frames as u64).checked_mul(2).and_then(|n| sum.checked_add(n)))?;
+            let cost = |j: &Joined| match j.channels.iter().flatten().any(|(id, _)| on_disk.contains(id)) {
+                true => super::disk_cost(j.frames as u64, 2),
+                false => (j.frames as u64).checked_mul(2),
+            };
+            let total = new.iter().try_fold(samples, |sum, (_, j)| sum.checked_add(cost(j)?))?;
             samples = Some(total).filter(|n| *n <= limit)?;
             for (key, joined) in new {
                 known.insert(key, (joined.id, joined.delays()));
@@ -176,6 +185,38 @@ fn joined_name(left: &str, right: &str) -> String {
 }
 
 impl Joined {
+    /// The two channels as one recording. It is made in memory when both are there; otherwise it plays
+    /// from their files until a save writes it.
+    fn audio(&self, session: &Session, rate: u32) -> Result<Arc<SourceAudio>> {
+        let mut channels = Vec::with_capacity(2);
+        for channel in self.channels {
+            channels.push(match channel {
+                Some((id, delay)) => {
+                    let audio = session.pool.get(id).ok_or_else(|| bad("decoded media missing"))?;
+                    let delay = usize::try_from(delay).map_err(|_| bad("decoded media has another length"))?;
+                    if delay.checked_add(soundcraft_mix::source_frames(audio)).is_none_or(|end| end > self.frames) {
+                        return Err(bad("decoded media has another length"));
+                    }
+                    Some((Arc::clone(audio), delay))
+                }
+                None => None,
+            });
+        }
+        #[cfg(any(unix, windows))]
+        if channels.iter().flatten().any(|(audio, _)| soundcraft_mix::streamed(audio).is_some()) {
+            let channels = channels.into_iter().map(|c| c.map(|(audio, delay)| (audio, delay as u64))).collect();
+            return soundcraft_mix::open_streamed_channels(rate, self.frames as u64, channels).map_err(|why| bad(format!("{}: {why}", self.name)));
+        }
+        let mut buffer = craft_audio::AudioBuffer::new(rate, 2, self.frames);
+        for (out, channel) in buffer.channels.iter_mut().zip(channels) {
+            let Some((audio, delay)) = channel else { continue };
+            if let Some(read) = audio.buffer.channels.first() {
+                out.iter_mut().skip(delay).zip(read).for_each(|(out, v)| *out = *v);
+            }
+        }
+        Ok(Arc::new(SourceAudio::new(buffer)))
+    }
+
     fn delays(&self) -> [i64; 2] {
         self.channels.map(|c| c.map_or(0, |c| c.1))
     }
@@ -193,17 +234,8 @@ impl Joins {
         }
         let rate = session.sample_rate.hz();
         for joined in self.0 {
-            let mut buffer = craft_audio::AudioBuffer::new(rate, 2, joined.frames);
-            for (out, channel) in buffer.channels.iter_mut().zip(joined.channels) {
-                let Some((id, delay)) = channel else { continue };
-                let audio = session.pool.get(id).ok_or_else(|| bad("decoded media missing"))?;
-                let read = audio.buffer.channels.first();
-                let place = read.and_then(|read| Some((read, usize::try_from(delay).ok()?)));
-                let place = place.and_then(|(read, at)| Some((read, out.get_mut(at..at.checked_add(read.len())?)?)));
-                let (read, out) = place.ok_or_else(|| bad("decoded media has another length"))?;
-                out.copy_from_slice(read);
-            }
-            session.pool.insert(joined.id, Arc::new(SourceAudio::new(buffer)));
+            let audio = joined.audio(session, rate)?;
+            session.pool.insert(joined.id, audio);
             session.sources.push(Source {
                 id: joined.id,
                 name: joined.name,
@@ -236,6 +268,44 @@ impl Joins {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Recordings that play from disk are joined there too, not in memory, and a save writes the stereo
+    /// file.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn recordings_that_play_from_disk_are_joined_on_disk() {
+        use serde_json::json;
+        let _long = crate::io::StreamThreshold::set(1);
+        let dir = tempfile::tempdir().unwrap();
+        for (name, step) in [("Keys.L", 1i16), ("Keys.R", -1), ("Bass", 0)] {
+            let mut wav = craft_audio::pcm_wav_header(24_000, 1, 48_000, 16);
+            wav.extend((0..12_000i16).flat_map(|n| (n * step).to_le_bytes()));
+            std::fs::write(dir.path().join(format!("{name}.wav")), wav).unwrap();
+        }
+        let song = dir.path().join("Song.aaf");
+        std::fs::write(&song, include_bytes!("../../tests/fixtures/stereo-linked.aaf")).unwrap();
+        let mut e = crate::Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": song, "media_dir": dir.path()})).unwrap();
+        e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": dir.path(), "selected": [0, 1]})).unwrap();
+        let heard = |e: &crate::Engine| {
+            let s = e.session();
+            assert!(s.sources.iter().all(|src| soundcraft_mix::streamed(s.pool.get(src.id).unwrap()).is_some()), "all play from disk");
+            let keys = &s.tracks[0];
+            assert_eq!(keys.channels(), 2);
+            let clip = &keys.clips()[0];
+            soundcraft_mix::source_span(s.pool.get(clip.source().unwrap()).unwrap(), clip.source_offset() as usize, 1000).unwrap()
+        };
+        let joined = heard(&e);
+        assert!(joined[0][500] > 0.0 && joined[1][500] < 0.0, "{} {}", joined[0][500], joined[1][500]);
+        let session = json!({"path": dir.path().join("Saved.scraft")});
+        e.execute("session.save", &session).unwrap();
+        for name in ["Keys.L", "Keys.R", "Bass"] {
+            std::fs::remove_file(dir.path().join(format!("{name}.wav"))).unwrap();
+        }
+        let mut reopened = crate::Engine::default();
+        reopened.execute("session.open", &session).unwrap();
+        assert!(heard(&e) == joined && heard(&reopened) == joined);
+    }
 
     #[test]
     fn a_joined_file_is_named_after_both_channels() {

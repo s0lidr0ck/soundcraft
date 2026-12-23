@@ -344,7 +344,8 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
     builder.track_notes.warn(&mut opened.warnings);
     // All selected edits and the aggregate pool size are checked; no audio has been read yet.
     let Builder { mut session, sources, handles, lefts, .. } = builder;
-    let joins = stereo::join(&mut session, &lefts, crate::io::MAX_IMPORT_SAMPLES as u64, &mut opened.warnings);
+    let decoded = |src: &Source| src.frames.checked_mul(u64::from(src.channels));
+    let joins = stereo::join(&mut session, &lefts, decoded, &mut opened.warnings);
     let Opened { preview, stamp, .. } = opened;
     let read_audio: super::Decode = Box::new(move |incoming: &mut Session| {
         for (index, id) in sources {

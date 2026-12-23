@@ -100,6 +100,6 @@ pub(super) fn build(mut plan: Plan) -> Result<(Imported, Joins)> {
     notes.warn_limited(warnings);
     track_notes.warn(warnings);
     let lefts: Vec<_> = built.session.tracks.iter().enumerate().filter(|(i, _)| lefts.contains(i)).map(|(_, t)| t.id).collect();
-    let joins = stereo::join(&mut built.session, &lefts, super::MAX_LINKED_SAMPLES, warnings);
+    let joins = stereo::join(&mut built.session, &lefts, super::held_cost, warnings);
     Ok((built, joins))
 }

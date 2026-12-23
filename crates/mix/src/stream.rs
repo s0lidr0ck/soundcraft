@@ -66,11 +66,21 @@ impl Cache {
 
 type View = RwLock<Vec<(u64, Block)>>;
 
-type MonoRead = Box<dyn Fn(u64, usize) -> Result<Vec<f32>, String> + Send + Sync>;
+/// Gives every channel of a span, from a frame on.
+type SpanRead = Box<dyn Fn(u64, usize) -> Result<Vec<Vec<f32>>, String> + Send + Sync>;
 
 enum Backing {
     Audio { file: Arc<dyn craft_audio::ByteSource + Send + Sync>, ext: Option<String> },
-    Mono(MonoRead),
+    Spans(SpanRead),
+}
+
+/// A span of exactly `channels` channels of `len` frames, or an error.
+fn checked_span(read: &SpanRead, start: u64, len: usize, channels: usize) -> Result<Vec<Vec<f32>>, String> {
+    let span = read(start, len)?;
+    if span.len() != channels || span.iter().any(|c| c.len() != len) {
+        return Err("incomplete recording".into());
+    }
+    Ok(span)
 }
 
 /// A PCM file played from disk: blocks are read on demand into a bounded cache, and a worker
@@ -205,8 +215,8 @@ impl StreamedAudio {
     fn read_block(&self, idx: u64) -> Option<Block> {
         let start = idx.checked_mul(STREAM_BLOCK as u64).filter(|&s| s < self.frames)?;
         let len = usize::try_from((self.frames - start).min(STREAM_BLOCK as u64)).ok()?;
-        if let Backing::Mono(read) = &self.backing {
-            return read(start, len).ok().filter(|b| b.len() == len).map(|b| Arc::new(vec![b]));
+        if let Backing::Spans(read) = &self.backing {
+            return checked_span(read, start, len, self.channels).ok().map(Arc::new);
         }
         let mut reader = lock(&self.reader);
         if reader.is_none() {
@@ -414,15 +424,11 @@ impl StreamedAudio {
     /// The whole file from the start, a block at a time: `f` gets each block (every channel) in
     /// turn, so no more than a block is held at once. Stops at the first error `f` gives.
     pub fn for_each_block(&self, f: &mut dyn FnMut(&[Vec<f32>]) -> Result<(), String>) -> Result<(), String> {
-        if let Backing::Mono(read) = &self.backing {
+        if let Backing::Spans(read) = &self.backing {
             let mut at = 0u64;
             while at < self.frames {
                 let n = (self.frames - at).min(STREAM_BLOCK as u64) as usize;
-                let samples = read(at, n)?;
-                if samples.len() != n {
-                    return Err("incomplete mono recording".into());
-                }
-                f(&[samples])?;
+                f(&checked_span(read, at, n, self.channels)?)?;
                 at += n as u64;
             }
             return Ok(());
@@ -453,12 +459,8 @@ impl StreamedAudio {
     pub fn decode_span(&self, start: u64, len: usize) -> Result<Vec<Vec<f32>>, String> {
         let start = start.min(self.frames);
         let len = len.min(usize::try_from(self.frames - start).unwrap_or(usize::MAX));
-        if let Backing::Mono(read) = &self.backing {
-            let samples = read(start, len)?;
-            if samples.len() != len {
-                return Err("incomplete mono recording".into());
-            }
-            return Ok(vec![samples]);
+        if let Backing::Spans(read) = &self.backing {
+            return checked_span(read, start, len, self.channels);
         }
         let mut dec = self.open_decoder()?;
         read_frames(&mut dec, start, len, self.channels).ok_or_else(|| format!("{}: could not be read", self.path.display()))
@@ -827,7 +829,47 @@ pub fn open_streamed_mono(
     frames: u64,
     read: impl Fn(u64, usize) -> Result<Vec<f32>, String> + Send + Sync + 'static,
 ) -> Result<Arc<SourceAudio>, String> {
-    register(path, rate, 1, Backing::Mono(Box::new(read)), None, frames, &|| false)?.ok_or_else(|| "could not start playback from disk".to_string())
+    let read = move |start, len| read(start, len).map(|samples| vec![samples]);
+    register(path, rate, 1, Backing::Spans(Box::new(read)), None, frames, &|| false)?.ok_or_else(|| "could not start playback from disk".to_string())
+}
+
+/// Plays mono recordings as the channels of one of `frames` frames, each after some frames of silence
+/// and with silence after it. `None` is a silent channel. Nothing is copied: every read goes to the
+/// recordings, which are kept for it.
+pub fn open_streamed_channels(rate: u32, frames: u64, channels: Vec<Option<(Arc<SourceAudio>, u64)>>) -> Result<Arc<SourceAudio>, String> {
+    let width = channels.len();
+    let first = channels.iter().flatten().find_map(|(audio, _)| streamed(audio));
+    let path = first.map(|st| st.path.clone()).unwrap_or_default();
+    // Whole recordings side by side have their waveforms already: they needn't be read again.
+    let whole = channels.iter().map(|c| c.as_ref().filter(|(_, delay)| *delay == 0).and_then(|(audio, _)| streamed(audio)));
+    let whole: Option<Vec<_>> = whole.map(|st| st.filter(|st| st.frames == frames && st.channels == 1)).collect();
+    let read = move |start: u64, len: usize| {
+        let channel = |channel: &Option<(Arc<SourceAudio>, u64)>| {
+            let mut out = vec![0.0; len];
+            if let Some((audio, delay)) = channel {
+                let silent = usize::try_from(delay.saturating_sub(start)).unwrap_or(usize::MAX).min(len);
+                let from = usize::try_from(start.saturating_sub(*delay)).map_err(|e| e.to_string())?;
+                let n = source_frames(audio).saturating_sub(from).min(len - silent);
+                let span = if n == 0 { Vec::new() } else { source_span(audio, from, n)?.into_iter().next().ok_or("missing mono audio")? };
+                if span.len() != n {
+                    return Err("incomplete mono recording".to_string());
+                }
+                out.iter_mut().skip(silent).zip(span).for_each(|(out, v)| *out = v);
+            }
+            Ok(out)
+        };
+        channels.iter().map(channel).collect()
+    };
+    let backing = Backing::Spans(Box::new(read));
+    let started = match whole.filter(|w| !w.is_empty()) {
+        Some(whole) => {
+            let overview = whole.iter().flat_map(|st| st.overview.clone()).collect();
+            let power = whole.iter().flat_map(|st| st.power.clone()).collect();
+            start(&path, rate, backing, None, frames, overview, power)
+        }
+        None => register(&path, rate, width, backing, None, frames, &|| false),
+    };
+    started?.ok_or_else(|| "could not start playback from disk".to_string())
 }
 
 fn register(
@@ -852,16 +894,12 @@ fn register(
             return Err("stopped".into());
         }
         let b = match &backing {
-            Backing::Mono(read) => {
+            Backing::Spans(read) => {
                 if frames >= length {
                     break;
                 }
                 let n = (length - frames).min(STREAM_BLOCK as u64) as usize;
-                let samples = read(frames, n)?;
-                if samples.len() != n {
-                    return Err("incomplete mono recording".into());
-                }
-                AudioBuffer { sample_rate: rate, channels: vec![samples] }
+                AudioBuffer { sample_rate: rate, channels: checked_span(read, frames, n, channels)? }
             }
             Backing::Audio { .. } => {
                 let dec = decoder.as_mut().ok_or("missing audio decoder")?;
@@ -897,6 +935,20 @@ fn register(
     if frames == 0 {
         return Ok(None);
     }
+    start(path, rate, backing, decoder, frames, overview, power)
+}
+
+/// Registers a stream whose waveform is known.
+fn start(
+    path: &Path,
+    rate: u32,
+    backing: Backing,
+    decoder: Option<Decoder<'static>>,
+    frames: u64,
+    overview: Vec<Vec<(f32, f32)>>,
+    power: Vec<Vec<f32>>,
+) -> Result<Option<Arc<SourceAudio>>, String> {
+    let channels = overview.len();
     let stub = Arc::new(SourceAudio { buffer: AudioBuffer { sample_rate: rate, channels: vec![Vec::new(); channels] }, peaks: Vec::new() });
     let st = Arc::new(StreamedAudio {
         path: path.to_path_buf(),
@@ -1264,6 +1316,66 @@ mod tests {
         assert!(out.iter().flatten().all(|&v| v == 0.0));
         let n = read_failures(&s);
         assert!((1..=2).contains(&n), "a failure per block, not per sample: {n}");
+    }
+
+    /// Mono recordings joined as channels play as one made in memory would: a late one after silence,
+    /// silence where one has ended, on every way to read them.
+    #[test]
+    fn channels_joined_on_disk_play_as_ones_joined_in_memory() {
+        let (long, late, frames) = (STREAM_BLOCK + 700, STREAM_BLOCK as u64 - 40, 2 * STREAM_BLOCK as u64 + 300);
+        let left = |n: u64| n as f32 / 1e5;
+        let disk = open_streamed_mono(Path::new("left.mxf"), 48_000, long as u64, move |at, n| Ok((at..at + n as u64).map(left).collect())).unwrap();
+        let memory = Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![-0.5; 100]] }));
+        let audio = open_streamed_channels(48_000, frames, vec![Some((disk, 0)), Some((memory, late)), None]).unwrap();
+        let expected: Vec<Vec<f32>> = vec![
+            (0..frames).map(|n| if n < long as u64 { left(n) } else { 0.0 }).collect(),
+            (0..frames).map(|n| if (late..late + 100).contains(&n) { -0.5 } else { 0.0 }).collect(),
+            vec![0.0; frames as usize],
+        ];
+        let st = streamed(&audio).unwrap();
+        assert!(st.decode_whole().unwrap().channels == expected);
+        let mut blocks = vec![Vec::new(); 3];
+        st.for_each_block(&mut |b| {
+            blocks.iter_mut().zip(b).for_each(|(all, c)| all.extend_from_slice(c));
+            Ok(())
+        })
+        .unwrap();
+        assert!(blocks == expected);
+        for (start, len) in [(late - 5, 200), (late + 50, 10), (long as u64 - 3, 10), (frames - 2, 2)] {
+            let at = start as usize..start as usize + len;
+            let want: Vec<_> = expected.iter().map(|c| c[at.clone()].to_vec()).collect();
+            assert!(source_span(&audio, start as usize, len).unwrap() == want, "from {start}");
+        }
+        let mut reader = st.reader(false);
+        for x in [0, late as i64 + 1, long as i64 - 1, long as i64 + 1] {
+            for (ch, want) in expected.iter().enumerate() {
+                assert_eq!(reader.at(ch, x), want[x as usize]);
+            }
+        }
+        assert_eq!(st.overview()[1].iter().filter(|o| o.0 < 0.0).count(), 2);
+    }
+
+    /// Whole recordings joined side by side take over their waveforms without being read again.
+    #[test]
+    fn whole_recordings_joined_on_disk_keep_their_waveforms() {
+        let reads = Arc::new(AtomicU64::new(0));
+        let mono = |level: f32| {
+            let reads = Arc::clone(&reads);
+            let read = move |_, n| {
+                reads.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![level; n])
+            };
+            open_streamed_mono(Path::new("side.mxf"), 48_000, STREAM_BLOCK as u64 + 9, read).unwrap()
+        };
+        let (left, right) = (mono(0.25), mono(-0.5));
+        let before = reads.load(Ordering::Relaxed);
+        let audio =
+            open_streamed_channels(48_000, STREAM_BLOCK as u64 + 9, vec![Some((Arc::clone(&left), 0)), Some((Arc::clone(&right), 0))]).unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), before);
+        let (st, left, right) = (streamed(&audio).unwrap(), streamed(&left).unwrap(), streamed(&right).unwrap());
+        assert!(st.overview() == [left.overview()[0].clone(), right.overview()[0].clone()]);
+        assert!(st.power() == [left.power()[0].clone(), right.power()[0].clone()]);
+        assert_eq!(st.decode_span(STREAM_BLOCK as u64, 1).unwrap(), [[0.25], [-0.5]]);
     }
 
     #[test]
