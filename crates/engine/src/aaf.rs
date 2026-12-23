@@ -6,9 +6,10 @@ mod level;
 #[cfg(any(unix, windows))]
 mod linked;
 mod mix;
+mod stereo;
 use crate::{Engine, EngineError, Result};
 use serde_json::{Value, json};
-use soundcraft_interchange::{Imported, Plan};
+use soundcraft_interchange::{ImportTrack, Imported, Plan};
 use soundcraft_model::{AutomationLane, ClipContent, ClipId, MarkerId, Session, SourceAudio, SourceId, TrackId};
 use soundcraft_time::MAX_POSITION;
 use std::{
@@ -16,6 +17,10 @@ use std::{
     path::Path,
     sync::Arc,
 };
+
+/// The most decoded samples the WAVs of one import have (512 MiB), and the stereo sources joined from
+/// them.
+const MAX_LINKED_SAMPLES: u64 = 1 << 27;
 
 fn bad(message: impl Into<String>) -> EngineError {
     EngineError::Io(message.into())
@@ -42,18 +47,25 @@ pub fn preview(engine: &Engine, path: &str, media_dir: &str, composition: Option
     let (linked, offline) = (0, Vec::<String>::new());
     let _ = engine;
     let plan = json!(parsed);
-    let built = mix::build(parsed)?;
+    // One row for each of the plan's tracks, by which the import chooses them.
+    let rows: Vec<_> = parsed.tracks.iter().map(|t| (t.name.clone(), if t.right.is_some() { 2 } else { t.channels }, clip_count(t))).collect();
+    let (built, _) = mix::build(parsed)?;
     let s = built.session;
-    let tracks: Vec<_> = s
-        .tracks
-        .iter()
+    let tracks: Vec<_> = rows
+        .into_iter()
         .enumerate()
-        .map(|(index, t)| json!({"index": index, "name": t.name, "channels": t.channels(), "clips": t.clips().len()}))
+        .map(|(index, (name, channels, clips))| json!({"index": index, "name": name, "channels": channels, "clips": clips}))
         .collect();
     let warnings = [offline, built.report.warnings].concat();
     Ok(json!({"plan": plan, "name": s.name, "sample_rate": s.sample_rate.hz(), "frame_rate": s.frame_rate.label(),
         "timecode_start": s.timecode_start, "start_timecode": s.format_position(0, soundcraft_time::TimeFormat::Timecode),
         "sources": s.sources.len(), "linked": linked, "tracks": tracks, "markers": s.markers.len(), "warnings": warnings}))
+}
+
+/// The number of a track's clips. One with a left and a right channel counts once.
+fn clip_count(t: &ImportTrack) -> usize {
+    let lefts: HashSet<_> = t.clips.iter().map(|c| (c.start.0, c.start.1)).collect();
+    t.clips.len() + t.right.iter().flatten().filter(|c| !lefts.contains(&(c.start.0, c.start.1))).count()
 }
 
 /// Reads the decoded audio of an incoming session's sources into its pool. An import builds and
@@ -233,7 +245,7 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
         i += 1;
         keep
     });
-    let used: HashSet<String> = plan.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.source.clone())).collect();
+    let used: HashSet<String> = plan.tracks.iter().flat_map(|t| t.clips.iter().chain(t.right.iter().flatten()).map(|c| c.source.clone())).collect();
     plan.sources.retain(|s| used.contains(&s.key));
     // Each WAV must be a file in the media folder; preview hands back the folder's real path, which
     // on a mapped drive names the share.
@@ -250,7 +262,7 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
     if !with_markers(params)? {
         plan.markers.clear();
     }
-    let built = mix::build(plan)?;
+    let (built, joins) = mix::build(plan)?;
     let mut total_samples = 0u64;
     #[cfg(any(unix, windows))]
     let mut linked_samples = 0u64;
@@ -272,7 +284,7 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
         }
         total_samples = total_samples
             .checked_add(src.frames.saturating_mul(u64::from(src.channels)))
-            .filter(|n| *n <= 1 << 27)
+            .filter(|n| *n <= MAX_LINKED_SAMPLES)
             .ok_or_else(|| bad("selected media exceeds the decoded import memory limit (512 MiB)"))?;
         crate::io::check_in_media_dir(Path::new(&src.path), Path::new(media_dir))?;
     }
@@ -303,7 +315,7 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
             let (_, buffer) = craft_audio::decode(&bytes, Some("wav")).map_err(|e| bad(e.to_string()))?;
             incoming.pool.insert(src.id, Arc::new(SourceAudio::new(buffer)));
         }
-        Ok(())
+        joins.complete(incoming)
     });
     Ok((built, decode))
 }

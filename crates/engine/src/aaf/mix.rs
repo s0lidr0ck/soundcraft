@@ -2,11 +2,13 @@
 //! and tracks get them here, as gain lines and automation.
 use super::bad;
 use super::level::{Levels, Line, Notes, TrackLevel, TrackNotes};
+use super::stereo::{self, Joins};
 use crate::Result;
 use craft_aaf::model::{Gain, TrackMix};
 use craft_aaf::time::Tick;
 use soundcraft_interchange::{ImportClip, ImportError, ImportGain, Imported, Plan, build_session};
 use soundcraft_model::{Fade, FadeShape};
+use std::collections::{HashMap, HashSet};
 
 /// An edit's gain, taken from the plan.
 struct Gained {
@@ -34,8 +36,10 @@ impl Gained {
 }
 
 /// Builds a plan's session with its clips' gain and its tracks' volume and pan, and notes what was
-/// approximated in its warnings.
-pub(super) fn build(mut plan: Plan) -> Result<Imported> {
+/// approximated in its warnings. The stereo tracks it joins get their sources from the [`Joins`], once
+/// the others are read.
+pub(super) fn build(mut plan: Plan) -> Result<(Imported, Joins)> {
+    let lefts: HashSet<_> = plan.split_stereo().into_iter().collect();
     let failed = |e: ImportError| bad(e.to_string());
     let gains = plan.tracks.iter_mut().map(|t| t.clips.iter_mut().map(Gained::take).collect::<std::result::Result<Vec<_>, _>>());
     let gains = gains.collect::<std::result::Result<Vec<_>, _>>().map_err(failed)?;
@@ -47,23 +51,45 @@ pub(super) fn build(mut plan: Plan) -> Result<Imported> {
     // One for the plan, which comes from the caller, so that its bound on points covers all of it.
     let mut levels = Levels::default();
     let (mut faders, mut track_notes) = (Levels::fader(), TrackNotes::default());
-    for ((track, gains), mix) in built.session.tracks.iter_mut().zip(&gains).zip(&mixes) {
+    let ends: Vec<_> = built.session.tracks.iter().map(|t| t.clips().iter().map(|c| c.end()).max().unwrap_or(0)).collect();
+    // What the notes say of the clips of the stereo track's left channel, by their start.
+    let mut left = HashMap::new();
+    for (i, ((track, gains), mix)) in built.session.tracks.iter_mut().zip(&gains).zip(&mixes).enumerate() {
+        // Both channels of a stereo track have its level, and a note says so once.
+        let is_right = i.checked_sub(1).is_some_and(|before| lefts.contains(&before));
+        let is_left = lefts.contains(&i);
+        if !is_right {
+            left.clear();
+        }
         let name = track.name.clone();
-        let end = track.clips().iter().map(|c| c.end()).max().unwrap_or(0);
-        let track_level = TrackLevel::new(&mut faders, mix, track.channels() != 1, end, rate).map_err(|e| bad(format!("{name}: {e}")))?;
+        // Where the longer channel ends, as both have the same lines.
+        let pair = i - usize::from(is_right)..=i + usize::from(is_left);
+        let end = ends.get(pair).into_iter().flatten().copied().max().unwrap_or(0);
+        let track_level =
+            TrackLevel::new(&mut faders, mix, is_left || is_right || track.channels() != 1, end, rate).map_err(|e| bad(format!("{name}: {e}")))?;
         let mut previous_end = 0;
         for (clip, gained) in track.playlist_mut().ok_or_else(|| bad("missing playlist"))?.clips.iter_mut().zip(gains) {
             let curved = |fade: &Fade| usize::from(fade.len > 0 && fade.shape == FadeShape::EqualPower);
             // Two clips that overlap share the transition between them.
-            equal_power += curved(&clip.fade_out) + if clip.start < previous_end { 0 } else { curved(&clip.fade_in) };
+            if !is_right || !left.contains_key(&clip.start) {
+                equal_power += curved(&clip.fade_out) + if clip.start < previous_end { 0 } else { curved(&clip.fade_in) };
+            }
             previous_end = clip.end();
             let line = Line { begins: gained.begins, linear: gained.linear, points: &gained.points };
             let mut level = levels.level(gained.gain, Some(&line), gained.exact, clip.length, rate).map_err(|e| bad(format!("{name}: {e}")))?;
             track_level.lift(&mut level);
-            notes.add(&level);
+            let said = (level.kept, level.limited);
+            if !is_right || left.get(&clip.start) != Some(&said) {
+                notes.add(&level);
+            }
+            if is_left {
+                left.insert(clip.start, said);
+            }
             level.set(clip);
         }
-        track_notes.add(&track_level);
+        if !is_right {
+            track_notes.add(&track_level);
+        }
         track_level.set(track);
     }
     let warnings = &mut built.report.warnings;
@@ -73,5 +99,7 @@ pub(super) fn build(mut plan: Plan) -> Result<Imported> {
     notes.warn_lines(warnings);
     notes.warn_limited(warnings);
     track_notes.warn(warnings);
-    Ok(built)
+    let lefts: Vec<_> = built.session.tracks.iter().enumerate().filter(|(i, _)| lefts.contains(i)).map(|(_, t)| t.id).collect();
+    let joins = stereo::join(&mut built.session, &lefts, super::MAX_LINKED_SAMPLES, warnings);
+    Ok((built, joins))
 }

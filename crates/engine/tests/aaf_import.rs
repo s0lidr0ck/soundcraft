@@ -786,11 +786,13 @@ fn a_changed_plan_never_panics() {
             let fade = json!({"before": [a, b], "after": [b, a], "shape": "Linear"});
             let changes = [
                 ("/tracks/0/clips/0/fade_in", fade.clone()),
-                ("/tracks/0/clips/0/fade_out", fade),
+                ("/tracks/0/clips/0/fade_out", fade.clone()),
                 ("/tracks/0/clips/0/start", json!([a, b])),
                 ("/tracks/0/clips/0/offset", json!([a, b])),
                 ("/tracks/0/clips/0/gain", json!({"line": {"linear": true, "points": [[a, 0.0], [b, 1e300]]}})),
                 ("/tracks/0/clips/0/gain", json!({"line": {"linear": false, "points": [[b, -1.0], [a, 1.0]]}})),
+                ("/tracks/0/right", json!([{"name": "R", "source": "0", "start": [0, 1], "end": [2, 5], "offset": [a, b]}])),
+                ("/tracks/0/right", json!([{"name": "R", "source": "0", "start": [a, 48_000], "end": [2, 5], "offset": [0, 1], "fade_in": fade}])),
                 ("/markers/0", json!({"start": a, "duration": b, "name": "", "comment": ""})),
             ];
             for (at, value) in changes {
@@ -2409,5 +2411,140 @@ fn an_impossible_track_volume_is_refused_and_an_impossible_pan_bypassed() {
             report["warnings"].to_string().contains("Track pan outside left and right or with too many points is bypassed (1 occurrences)"),
             "{report}"
         );
+    }
+}
+
+/// A song with a stereo track, "Keys", whose channels are two mono recordings, and a mono one. The files
+/// are ours: craft-aaf's writer and its tests' channel combiner made them, with counting samples as audio.
+/// In Keys two clips cross into each other, the first at half gain, then come one with only a left channel
+/// and one with only a right one. The right recording is read 100 samples later than the left. The track
+/// is at a quarter of full level, and panned.
+struct StereoAaf {
+    dir: PathBuf,
+}
+impl StereoAaf {
+    fn new(kind: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("soundcraft-aaf-stereo-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir(&dir).unwrap();
+        let bytes = if kind == "embedded" {
+            include_bytes!("fixtures/stereo-embedded.aaf").to_vec()
+        } else {
+            for (name, step) in [("Keys.L", 1), ("Keys.R", -1), ("Bass", 0)] {
+                let samples = (0..12_000).map(|n| (n * step) as f32 / 32_768.0).collect();
+                let options = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int16);
+                let wav = craft_audio::encode(&AudioBuffer { sample_rate: 48_000, channels: vec![samples] }, &options).unwrap();
+                std::fs::write(dir.join(format!("{name}.wav")), wav).unwrap();
+            }
+            include_bytes!("fixtures/stereo-linked.aaf").to_vec()
+        };
+        std::fs::write(dir.join("Song.aaf"), bytes).unwrap();
+        Self { dir }
+    }
+    /// The linked one, of MXF recordings that aren't here.
+    fn mxf() -> Self {
+        let f = Self::new("linked");
+        let mut bytes = std::fs::read(f.dir.join("Song.aaf")).unwrap();
+        let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        let (from, to) = (utf16(".wav"), utf16(".mxf"));
+        for at in 0..bytes.len() - from.len() {
+            if bytes[at..].starts_with(&from) {
+                bytes[at..at + to.len()].copy_from_slice(&to);
+            }
+        }
+        std::fs::write(f.dir.join("Song.aaf"), bytes).unwrap();
+        f
+    }
+    fn preview(&self) -> Value {
+        let p = Engine::default().execute("file.preview_aaf", &json!({"path": self.dir.join("Song.aaf"), "media_dir": self.dir})).unwrap();
+        let rows: Vec<_> = p["tracks"].as_array().unwrap().iter().map(|t| json!([t["name"], t["channels"], t["clips"]])).collect();
+        assert_eq!(rows, [json!(["Keys", 2, 4]), json!(["Bass", 1, 1])], "a stereo track is one row");
+        p
+    }
+    fn import(&self, plan: &Value, selected: &[usize]) -> (Engine, Value) {
+        let mut e = Engine::default();
+        let report = e.execute("file.import_aaf", &json!({"plan": plan, "media_dir": self.dir, "selected": selected})).unwrap();
+        (e, report)
+    }
+}
+impl Drop for StereoAaf {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Both channels come in as one stereo track with its volume, each clip with its own level and fades, and
+/// all of both recordings around it.
+#[test]
+fn a_stereo_track_of_two_mono_recordings_is_one_stereo_track() {
+    for kind in ["embedded", "linked"] {
+        let f = StereoAaf::new(kind);
+        let p = f.preview();
+        assert_eq!(p["plan"].get("embedded_aaf").is_some(), kind == "embedded");
+        let (e, report) = f.import(&p["plan"], &[0, 1]);
+        for said in [&p, &report] {
+            let w = said["warnings"].to_string();
+            assert!(w.contains("Pan of a stereo track is not imported (1 occurrences)"), "{w}");
+            assert!(!w.contains("first input") && !w.contains("can't be joined") && !w.contains("split"), "{w}");
+        }
+        let s = e.session();
+        let [keys, bass] = s.tracks.as_slice() else { panic!("two tracks") };
+        assert_eq!((keys.name.as_str(), keys.format, bass.format), ("Keys", ChannelFormat::Stereo, ChannelFormat::Mono));
+        assert_eq!(keys.mixer.pan, [-1.0, 1.0]);
+        assert!((keys.mixer.volume_db + 12.04).abs() < 0.01 && bass.mixer.volume_db == 0.0, "{}", keys.mixer.volume_db);
+        let clips = keys.clips();
+        let places: Vec<_> = clips.iter().map(|c| (c.start, c.end(), c.fade_in.len, c.fade_out.len)).collect();
+        assert_eq!(places, [(0, 5_760, 0, 1_920), (3_840, 9_600, 1_920, 0), (11_520, 15_360, 0, 0), (15_360, 19_200, 0, 0)]);
+        assert!((clips[0].gain_db + 6.02).abs() < 0.01 && clips[1].gain_db == 0.0);
+        assert_eq!(clips[0].source(), clips[1].source(), "cuts of the same recordings share their audio");
+        // What each side plays first, as a place in its recording.
+        for (clip, want) in clips.iter().zip([[Some(1_000), Some(1_100)], [Some(5_000), Some(5_100)], [Some(0), None], [None, Some(2_000)]]) {
+            let audio = s.pool.get(clip.source().unwrap()).unwrap();
+            assert_eq!(audio.buffer.channels.len(), 2);
+            for ((samples, first), step) in audio.buffer.channels.iter().zip(want).zip([1.0, -1.0]) {
+                for k in [0, 1, clip.length - 1] {
+                    let want = first.map_or(0.0, |first| step * (first + k) as f32 / 32_768.0);
+                    let got = samples[(clip.source_offset() + k) as usize];
+                    assert!((got - want).abs() < 1e-4, "{kind}, {} at {k}: {got}, not {want}", clip.name);
+                }
+            }
+            for step in [1.0f32, -1.0] {
+                let side = &audio.buffer.channels[usize::from(step < 0.0)];
+                let last = 11_999.0 * step / 32_768.0;
+                assert!(side.iter().all(|v| *v == 0.0) || side.iter().any(|v| (v - last).abs() < 1e-4), "the whole recording is kept");
+            }
+        }
+        assert!(
+            s.sources.iter().all(|source| s.tracks.iter().flat_map(|t| t.clips()).any(|c| c.source() == Some(source.id))),
+            "no source is left over"
+        );
+        // The second row is still the mono track.
+        let (e, _) = f.import(&p["plan"], &[1]);
+        assert_eq!((e.session().tracks.len(), e.session().tracks[0].name.as_str(), e.session().sources.len()), (1, "Bass", 1));
+    }
+}
+
+/// Channels that can't share a clip are two mono tracks with nothing missing, hard left and right: here
+/// ones with different levels, ones with fade-outs of different lengths, and recordings that stay where they are.
+#[test]
+fn a_stereo_track_that_cannot_be_joined_is_panned_left_and_right() {
+    let wav = StereoAaf::new("linked");
+    let mut uneven = wav.preview()["plan"].clone();
+    uneven["tracks"][0]["right"][0]["gain"] = json!({"level": 0.1});
+    let mut fades = wav.preview()["plan"].clone();
+    for (side, before) in [("clips", 1000), ("right", 20)] {
+        fades["tracks"][0][side][1]["fade_out"] = json!({"before": [1, before], "after": [0, 1], "shape": "EqualPower"});
+    }
+    let mxf = StereoAaf::mxf();
+    let offline = mxf.preview()["plan"].clone();
+    for (f, plan) in [(&wav, uneven), (&wav, fades), (&mxf, offline)] {
+        let (e, report) = f.import(&plan, &[0, 1]);
+        let [left, right, bass] = e.session().tracks.as_slice() else { panic!("three tracks") };
+        assert_eq!([&left.name, &right.name, &bass.name], ["Keys.L", "Keys.R", "Bass"]);
+        assert_eq!((left.mixer.pan.as_slice(), right.mixer.pan.as_slice()), ([-1.0].as_slice(), [1.0].as_slice()));
+        assert_eq!(left.mixer.volume_db, right.mixer.volume_db);
+        assert_eq!((left.clips().len(), right.clips().len()), (3, 3));
+        assert_ne!(left.clips()[0].source(), right.clips()[0].source());
+        assert!(report["warnings"].to_string().contains("panned left and right (1 occurrences)"), "{report}");
     }
 }

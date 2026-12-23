@@ -84,6 +84,29 @@ pub struct TimecodeRate {
     pub rate: Rational,
     pub drop: bool,
 }
+impl Plan {
+    /// Makes two mono tracks of each stereo one that has its channels in sources of their own, left then
+    /// right, both with its volume and pan. Returns the places of the left ones.
+    pub fn split_stereo(&mut self) -> Vec<usize> {
+        let mut lefts = Vec::new();
+        for mut t in std::mem::take(&mut self.tracks) {
+            let right = t.right.take().map(|clips| ImportTrack {
+                name: t.name.clone(),
+                channels: t.channels,
+                clips,
+                gain: t.gain.clone(),
+                pan: t.pan.clone(),
+                right: None,
+            });
+            if right.is_some() {
+                lefts.push(self.tracks.len());
+            }
+            self.tracks.push(t);
+            self.tracks.extend(right);
+        }
+        lefts
+    }
+}
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Media {
@@ -111,6 +134,10 @@ pub struct ImportTrack {
     /// The track's own pan, from 0 (left) to 1 (right), also left to the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pan: Option<ImportGain>,
+    /// The right channel of a stereo track whose channels are in mono sources of their own. `clips` is
+    /// the left one then, and [`Plan::split_stereo`] gives each a track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right: Option<Vec<ImportClip>>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -330,6 +357,9 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
     let mut report = Report { warnings: plan.warnings.clone(), handles: Vec::new() };
     for t in &plan.tracks {
         name(&t.name)?;
+        if t.right.is_some() {
+            return Err(invalid("the channels of a stereo track are not split"));
+        }
         let track_id = TrackId(s.alloc());
         // Construct directly: add_track intentionally renames duplicates, interchange must not.
         let mut track = Track::new(track_id, &t.name, TrackKind::Audio, layout(t.channels)?, s.next_track_color());
@@ -426,6 +456,7 @@ mod tests {
                 }],
                 gain: None,
                 pan: None,
+                right: None,
             }],
         }
     }
@@ -570,7 +601,7 @@ mod tests {
         let mut p = plan();
         p.sources[0].channels = 2;
         p.tracks[0].channels = 2;
-        p.tracks.push(ImportTrack { name: "DX".into(), channels: 1, clips: vec![], gain: None, pan: None });
+        p.tracks.push(ImportTrack { name: "DX".into(), channels: 1, clips: vec![], gain: None, pan: None, right: None });
         let s = build_session(p).unwrap().session;
         assert_eq!(s.tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), vec!["DX", "DX"]);
         assert_eq!(s.tracks[0].channels(), 2);

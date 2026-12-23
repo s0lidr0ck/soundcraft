@@ -971,7 +971,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
                 1
             }
         };
-        plan_tracks.push(ImportTrack { name, channels, clips, gain: None, pan: None });
+        plan_tracks.push(ImportTrack { name, channels, clips, gain: None, pan: None, right: None });
     }
     for m in &b.missing {
         b.warnings.push(format!("Missing media: {}; locator={}; {} edit(s) skipped", m.path, m.url, m.edits));
@@ -1007,7 +1007,8 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
 /// so its edits are kept even when no drive that holds it is connected; the turnover's WAVs are
 /// found and checked as [`read_aaf`] does.
 pub fn read_turnover_from(reader: impl Read + Seek + Send + 'static, options: &AafOptions, media: &mut dyn MediaResolver) -> Result<Plan> {
-    let cut = turnover::read_from_with(reader, options.composition, turnover::Options::with_track_mix()).map_err(|e| fail(e.to_string()))?;
+    let cut =
+        turnover::read_from_with(reader, options.composition, turnover::Options::with_track_mix().with_stereo()).map_err(|e| fail(e.to_string()))?;
     turnover_plan(cut, options, media)
 }
 
@@ -1029,6 +1030,8 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
     // Preserve the old WAV-only channel rules. Mixed MXF turnovers already allow
     // editorial channel numbers on independent mono recordings.
     let wav_only = !cut.sources.iter().any(op_atom);
+    // The right channel of a stereo track can be in a file that says it is the second one.
+    let joined: HashSet<_> = cut.tracks.iter().filter(|t| t.side.is_some()).flat_map(|t| t.cuts.iter().map(|c| c.source)).collect();
     let mut warnings = cut.warnings;
     warnings.push("AAF imports audio edits with their levels. Plugins and routing are not transferred, and an AAF has no mute or solo.".into());
     let mut sources: Vec<Media> = Vec::new();
@@ -1052,7 +1055,7 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
             (path, 1, Some(identity))
         } else {
             let locator = locator.ok_or_else(|| fail(format!("{}: no file locator", src.name)))??;
-            if wav_only && src.physical_track.unwrap_or(0) > 1 {
+            if wav_only && src.physical_track.unwrap_or(0) > 1 && !joined.contains(&i) {
                 // Name the linked file, which an unnamed source still has, as the checks below do.
                 let file = locator.display().to_string();
                 let file = if src.name.is_empty() { file } else { format!("{file} ({})", src.name) };
@@ -1131,7 +1134,12 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
             });
         }
         let (gain, pan) = (t.mix.gain.map(ImportGain::from), t.mix.pan.map(ImportGain::from));
-        tracks.push(ImportTrack { name: t.name, channels: channels.unwrap_or(1), clips, gain, pan });
+        let channels = channels.unwrap_or(1);
+        match tracks.last_mut() {
+            // Its left channel came just before. Files that are stereo themselves keep a track each.
+            Some(ImportTrack { right, channels: 1, .. }) if t.side == Some(turnover::Side::Right) && channels == 1 => *right = Some(clips),
+            _ => tracks.push(ImportTrack { name: t.name, channels, clips, gain, pan, right: None }),
+        }
     }
     for (i, path, url) in missing {
         warnings.push(format!("Missing media: {path}; locator={url}; {} edit(s) skipped", skipped.get(i).copied().unwrap_or(0)));

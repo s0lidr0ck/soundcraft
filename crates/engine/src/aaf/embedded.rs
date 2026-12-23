@@ -1,6 +1,7 @@
 //! Map a seekable AAF preview onto editable SoundCraft tracks. Selected tracks share complete decoded sources
 //! and each edit retains its original source offset. The caller commits the completely built session in one undo step.
 use super::level::{self, Level, Levels, Notes, TrackLevel, TrackNotes, samples};
+use super::stereo;
 use super::{bad, selection};
 use crate::Result;
 use craft_aaf::{
@@ -30,7 +31,7 @@ fn open(path: &str, media_dir: &str) -> Result<Option<Opened>> {
     let (file, path) = crate::io::open_aaf(path, media_dir)?;
     let stamp = crate::io::AafStamp::new(&file)?;
     let mut report = craft_aaf::Report::default();
-    let preview = match Preview::open_with_track_mix(file, &Default::default(), &mut report) {
+    let preview = match Preview::open_with_stereo(file, &Default::default(), &mut report) {
         Ok(reader) => reader,
         Err(_) if stamp.bytes <= 512 << 20 => return Ok(None), // Preserve the external reader's diagnostics.
         Err(e) => return Err(bad(e.to_string())),
@@ -204,7 +205,7 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
     // The sources this composition's sound edits use, as the external preview counts them.
     let mut used = HashSet::new();
     let mut refused = Vec::new();
-    let mixes = track_mixes(&opened.preview, c);
+    let (mixes, rights) = (track_mixes(&opened.preview, c), right_channels(&opened.preview, c));
     let (mut notes, mut track_notes) = (Notes::default(), TrackNotes::default());
     let tracks: Vec<_> = c
         .tracks
@@ -212,17 +213,19 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
         .filter(|t| t.kind == CKind::Sound)
         .enumerate()
         .map(|(index, t)| {
+            let right = rights.get(index).copied().flatten();
             let clips = t.items.iter().filter_map(|i| if let CItem::Clip(cl) = i { Some(cl) } else { None });
-            let leaves: Vec<_> = clips.clone().filter_map(|cl| leaf(doc, cl, c.sample_rate).ok()).map(|l| l.index).collect();
+            let others = right.into_iter().flat_map(|t| &t.items).filter_map(|i| if let CItem::Clip(cl) = i { Some(cl) } else { None });
+            let leaves: Vec<_> = clips.clone().chain(others).filter_map(|cl| leaf(doc, cl, c.sample_rate).ok()).map(|l| l.index).collect();
             used.extend(leaves.iter().copied());
-            let channels = leaves.iter().map(|&i| doc.sources[i].channels).max();
+            let channels = if right.is_some() { Some(2) } else { leaves.iter().map(|&i| doc.sources[i].channels).max() };
             // The checks the import makes, from the file's metadata: no audio is read here.
             let name = track_name(t);
-            match check_track(&opened.preview, s.sample_rate.hz(), t, mixes.get(index).copied().flatten()) {
-                Ok(checked) => {
-                    checked.edits.iter().for_each(|e| notes.add(&e.level));
+            match check_channels(&opened.preview, s.sample_rate.hz(), t, right, mixes.get(index).copied().flatten()) {
+                Ok((checked, right)) => {
+                    let alone = note_edits(&checked, right.as_ref(), &mut notes);
                     track_notes.add(&checked.level);
-                    json!({"index":index,"name":name,"channels":channels,"clips":clips.count(),"importable":true})
+                    json!({"index":index,"name":name,"channels":channels,"clips":clips.count() + alone,"importable":true})
                 }
                 Err(e) => {
                     let problem = e.to_string();
@@ -317,7 +320,7 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
     approximations(opened.preview.document(), chosen, &mut opened.warnings);
     let markers: Vec<_> = if super::with_markers(params)? { c.markers.iter().map(ImportMarker::from).collect() } else { Vec::new() };
     omissions(c, &markers, &mut opened.warnings);
-    let mixes = track_mixes(&opened.preview, c);
+    let (mixes, rights) = (track_mixes(&opened.preview, c), right_channels(&opened.preview, c));
     let mut builder = Builder {
         reader: &opened.preview,
         session: {
@@ -330,15 +333,18 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
         samples: 0,
         notes: Notes::default(),
         track_notes: TrackNotes::default(),
+        lefts: Vec::new(),
     };
     for (i, t) in tracks.into_iter().enumerate().filter(|(i, _)| selected.contains(i)) {
-        builder.track(t, mixes.get(i).copied().flatten()).map_err(|e| bad(format!("track {} ({}): {e}", i + 1, track_name(t))))?;
+        let right = rights.get(i).copied().flatten();
+        builder.track(t, right, mixes.get(i).copied().flatten()).map_err(|e| bad(format!("track {} ({}): {e}", i + 1, track_name(t))))?;
     }
     builder.notes.warn_lines(&mut opened.warnings);
     builder.notes.warn_limited(&mut opened.warnings);
     builder.track_notes.warn(&mut opened.warnings);
     // All selected edits and the aggregate pool size are checked; no audio has been read yet.
-    let Builder { session, sources, handles, .. } = builder;
+    let Builder { mut session, sources, handles, lefts, .. } = builder;
+    let joins = stereo::join(&mut session, &lefts, crate::io::MAX_IMPORT_SAMPLES as u64, &mut opened.warnings);
     let Opened { preview, stamp, .. } = opened;
     let read_audio: super::Decode = Box::new(move |incoming: &mut Session| {
         for (index, id) in sources {
@@ -347,7 +353,8 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
         }
         // A save in place during the reads changes the open file's size or modification time;
         // the caller then discards the staged audio.
-        stamp.check_unchanged()
+        stamp.check_unchanged()?;
+        joins.complete(incoming)
     });
     Ok((Imported { session, report: Report { warnings: opened.warnings, handles } }, read_audio))
 }
@@ -378,7 +385,8 @@ struct CheckedTrack<'a> {
 /// channel layout, embedded PCM, the source window and rate, gain and transitions. The preview flags
 /// a track this refuses, and the import checks each selected track with it before reading audio, so
 /// the two agree.
-fn check_track<'a>(reader: &'a Preview, sr: u32, t: &'a CTrack, mix: Option<&TrackMix>) -> Result<CheckedTrack<'a>> {
+/// `joined` is for one channel of a stereo track, whose mix that track has.
+fn check_track<'a>(reader: &'a Preview, sr: u32, t: &'a CTrack, mix: Option<&TrackMix>, joined: bool) -> Result<CheckedTrack<'a>> {
     let doc = reader.document();
     let mut pos = Tick::ZERO;
     let mut edits = Vec::new();
@@ -442,10 +450,42 @@ fn check_track<'a>(reader: &'a Preview, sr: u32, t: &'a CTrack, mix: Option<&Tra
     if full_sources.values().try_fold(0u64, |sum, n| sum.checked_add(*n)).is_none_or(|n| n > crate::io::MAX_IMPORT_SAMPLES as u64) {
         return Err(bad("the track's full sources exceed the decoded import limit"));
     }
-    let end = edits.iter().map(|e: &Edit| e.start + e.len).max().unwrap_or(0);
-    let level = TrackLevel::new(&mut Levels::fader(), mix.unwrap_or(&TrackMix::default()), layout == Some(ChannelFormat::Stereo), end, sr)?;
+    // Both channels of a stereo track have the same lines, wherever their last edits end.
+    let end = if joined { samples(pos, sr) } else { edits.iter().map(|e: &Edit| e.start + e.len).max().unwrap_or(0) };
+    let stereo = joined || layout == Some(ChannelFormat::Stereo);
+    let level = TrackLevel::new(&mut Levels::fader(), mix.unwrap_or(&TrackMix::default()), stereo, end, sr)?;
     edits.iter_mut().for_each(|e| level.lift(&mut e.level));
     Ok(CheckedTrack { layout, edits, level })
+}
+
+/// [`check_track`] for a track and, when it joins two mono channels, its right one.
+fn check_channels<'a>(
+    reader: &'a Preview,
+    sr: u32,
+    t: &'a CTrack,
+    right: Option<&'a CTrack>,
+    mix: Option<&TrackMix>,
+) -> Result<(CheckedTrack<'a>, Option<CheckedTrack<'a>>)> {
+    let left = check_track(reader, sr, t, mix, right.is_some())?;
+    Ok((left, right.map(|right| check_track(reader, sr, right, mix, true)).transpose()?))
+}
+
+/// Notes the levels of a track's edits. One with a left and a right channel counts once when both have
+/// the same to say. Returns how many edits have only a right channel.
+fn note_edits(left: &CheckedTrack, right: Option<&CheckedTrack>, notes: &mut Notes) -> usize {
+    let said = |e: &Edit| (e.start, (e.level.kept, e.level.limited));
+    let lefts: HashMap<_, _> = left.edits.iter().map(said).collect();
+    left.edits.iter().for_each(|e| notes.add(&e.level));
+    let rights = right.into_iter().flat_map(|r| &r.edits);
+    rights.clone().filter(|e| lefts.get(&e.start) != Some(&said(e).1)).for_each(|e| notes.add(&e.level));
+    rights.filter(|e| !lefts.contains_key(&e.start)).count()
+}
+
+/// The right channel of each of a composition's sound tracks that joins two mono ones.
+fn right_channels<'a>(reader: &'a Preview, c: &Composition) -> Vec<Option<&'a CTrack>> {
+    let place = reader.document().compositions.iter().position(|other| std::ptr::eq(other, c));
+    let sound = c.tracks.iter().enumerate().filter(|(_, t)| t.kind == CKind::Sound);
+    sound.map(|(i, _)| place.and_then(|place| reader.right_channel(place, i))).collect()
 }
 
 /// The volume and pan the AAF gives each whole sound track of one of its compositions.
@@ -493,32 +533,39 @@ struct Builder<'a> {
     samples: u64,
     notes: Notes,
     track_notes: TrackNotes,
+    /// The left channels of the stereo tracks to join, each with its right one after it.
+    lefts: Vec<TrackId>,
 }
 impl Builder<'_> {
-    fn track(&mut self, t: &CTrack, mix: Option<&TrackMix>) -> Result<()> {
-        let checked = check_track(self.reader, self.session.sample_rate.hz(), t, mix)?;
+    fn track(&mut self, t: &CTrack, right: Option<&CTrack>, mix: Option<&TrackMix>) -> Result<()> {
+        let (left, right) = check_channels(self.reader, self.session.sample_rate.hz(), t, right, mix)?;
+        note_edits(&left, right.as_ref(), &mut self.notes);
+        self.track_notes.add(&left.level);
+        let id = self.channel(t, left)?;
+        if let Some(right) = right {
+            self.channel(t, right)?;
+            self.lefts.push(id);
+        }
+        Ok(())
+    }
+
+    fn channel(&mut self, t: &CTrack, checked: CheckedTrack) -> Result<TrackId> {
         let mut clips = Vec::with_capacity(checked.edits.len());
         for edit in checked.edits {
             let id = self.source_for_edit(&edit)?;
             let mut clip = Clip::audio(ClipId(self.session.alloc()), &edit.clip.name, id, edit.leaf.first, edit.start, edit.len);
-            self.notes.add(&edit.level);
             edit.level.set(&mut clip);
             clip.fade_in = edit.fade_in;
             clip.fade_out = edit.fade_out;
             clips.push(clip);
         }
-        let mut track = Track::new(
-            TrackId(self.session.alloc()),
-            track_name(t),
-            TrackKind::Audio,
-            checked.layout.unwrap_or(ChannelFormat::Mono),
-            self.session.next_track_color(),
-        );
+        let id = TrackId(self.session.alloc());
+        let mut track =
+            Track::new(id, track_name(t), TrackKind::Audio, checked.layout.unwrap_or(ChannelFormat::Mono), self.session.next_track_color());
         track.playlist_mut().ok_or_else(|| bad("missing playlist"))?.clips = clips;
-        self.track_notes.add(&checked.level);
         checked.level.set(&mut track);
         self.session.tracks.push(track);
-        Ok(())
+        Ok(id)
     }
 
     /// Reports the edit's handles and returns its source, created on first use and counted once
