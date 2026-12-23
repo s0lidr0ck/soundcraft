@@ -12,6 +12,7 @@ use soundcraft_model::{Clip, ClipContent, ClipId, GroupId, Session, SourceId, Tr
 use soundcraft_time::Samples;
 use std::sync::Arc;
 
+mod aaf_export;
 mod audiosuite;
 mod files;
 pub mod memory_location;
@@ -171,6 +172,8 @@ pub enum Dialog {
     SaveChanges {
         then: (String, Value),
     },
+    AafExport(aaf_export::AafExport),
+    AafExported(aaf_export::AafExported),
 }
 
 impl Dialog {
@@ -324,6 +327,8 @@ impl Dialogs {
             Dialog::Unloop { .. } => "unloop",
             Dialog::DeleteTracks { .. } => "delete_tracks",
             Dialog::PathPrompt { .. } => "path",
+            Dialog::AafExport(_) => "aaf_export",
+            Dialog::AafExported(_) => "aaf_exported",
             Dialog::Number { .. } => "number",
             Dialog::TempoChange { .. } => "tempo_change",
             Dialog::Spot(_) => "spot",
@@ -563,6 +568,7 @@ impl Dialogs {
                 return self.open_clear(e, ed.selected_clips.clone(), ed.selected_sources.clone());
             }
             "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
+            "file.export_aaf" => Dialog::AafExport(aaf_export::AafExport::new(e, &home)),
             "track.delete" => return self.open_delete_tracks(e, e.target_tracks()),
             "markers.add" => Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, soundcraft_model::MarkerKind::Marker, None, 1))),
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
@@ -1083,6 +1089,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::NewTracks(_) => "New Tracks",
         Dialog::NewSession { .. } => "New Session",
         Dialog::Bounce { .. } => "Bounce Mix",
+        Dialog::AafExport(_) | Dialog::AafExported(_) => "Export AAF",
         Dialog::ClipGain { .. } => "Clip Gain",
         Dialog::RenameTrack { .. } => "Rename Track",
         Dialog::RenameClip { .. } => "Rename Clip",
@@ -1284,6 +1291,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         }
                     });
                 }
+                Dialog::AafExport(form) => action = form.show(app, ui, enter),
+                Dialog::AafExported(done) => keep &= !done.show(ui, enter),
                 Dialog::PathPrompt { cmd, path, key, .. } => {
                     if let Some(c) = path_prompt_form(app, ui, cmd, path, key, enter) {
                         action = Some(c);
@@ -1466,7 +1475,12 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
     if let Some((cmd, params)) = action {
-        keep = run_dialog_action(app, &d, &cmd, params);
+        keep = if cmd == "file.export_aaf" {
+            let result = run_then(app, &cmd, params);
+            aaf_export::finish(app, &mut d, result)
+        } else {
+            run_dialog_action(app, &d, &cmd, params)
+        };
     }
     if saving
         && let Some((then, params)) = app.dialogs.after_save.take()
