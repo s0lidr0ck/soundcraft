@@ -599,6 +599,11 @@ impl Dialogs {
         true
     }
 
+    /// Whether the save that is asked for is the one before quitting.
+    pub(crate) fn saves_to_quit(&self) -> bool {
+        self.after_save.as_ref().is_some_and(|(id, _)| id == "app.quit")
+    }
+
     /// Open the dialog for a command; false when it opens none: the command has no dialog, or nothing to show in it, or
     /// must wait for the take being recorded (running it then says why). A pending Save-then-continue action is then left
     /// in place.
@@ -1598,6 +1603,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.dialogs.pending_session = None;
         ctx.memory_mut(|m| m.data.remove::<bool>(egui::Id::unique("dlg_cancel")));
     }
+    // Quitting without saving: the session still being read isn't opened. (Save can still be backed out of.)
+    if action.is_some() && matches!(&d, Dialog::SaveChanges { then } if then.0 == "app.quit") {
+        crate::opening::cancel(app);
+    }
     if let Some(strip) = rename_from
         && keep
     {
@@ -1643,9 +1652,13 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     if saving
         && let Some((then, params)) = app.dialogs.after_save.take()
         && !app.engine.is_dirty()
-        && let Err(e) = run_then(app, &then, params)
     {
-        app.ui.status = crate::localization::error_text(&e);
+        if then == "app.quit" {
+            crate::opening::cancel(app);
+        }
+        if let Err(e) = run_then(app, &then, params) {
+            app.ui.status = crate::localization::error_text(&e);
+        }
     }
     if keep {
         app.dialogs.open = Some(d);
@@ -1697,7 +1710,7 @@ fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, Strin
         open_pending_session(app);
         return Ok(Value::Null);
     }
-    app.run(cmd, params)
+    crate::opening::run(app, cmd, params)
 }
 
 /// Cancel/OK row; returns true when OK was pressed (or Enter).

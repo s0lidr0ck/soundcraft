@@ -180,7 +180,7 @@ fn text_has_keyboard(ctx: &egui::Context) -> bool {
 
 /// Whether a dialog that holds back the shortcuts is open.
 fn dialog_open(app: &SoundApp) -> bool {
-    app.dialogs.open.is_some() || app.ui.show_preferences
+    app.dialogs.open.is_some() || app.ui.show_preferences || app.opening.busy()
 }
 
 /// Whether a menu, a list, a dialog or Search is open over the window: it keeps every chord. The framework's own menus
@@ -195,9 +195,10 @@ fn covered(app: &SoundApp, ctx: &egui::Context) -> bool {
             .any(|(id, ..)| overlay::entry(ctx, id).is_some_and(|layer| matches!(layer.keys, OwnerClass::Menu | OwnerClass::PassivePopup)))
 }
 
-/// Whether an open dialog holds back every shortcut: one that does not float, or Preferences.
+/// Whether an open dialog holds back every shortcut: one that does not float, Preferences, or the
+/// progress of a session being opened.
 fn shortcuts_held(app: &SoundApp) -> bool {
-    app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences
+    app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences || app.opening.busy()
 }
 
 /// Whether Tab has something to do in the focused session view: the shortcuts run and `edit.tab` has a stop ahead.
@@ -219,6 +220,9 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     app.dialogs.focus_elsewhere = floating && crate::framework::widget_has_keyboard(ctx) && !in_window;
     app.dialogs.focus_before = ctx.memory(|m| m.focused());
     if shortcuts_held(app) {
+        if app.opening.busy() && !app.ui.show_preferences && app.dialogs.open.as_ref().is_none_or(Dialog::floats) {
+            stop_or_quit(app, ctx);
+        }
         return;
     }
     let wants_keys = crate::framework::widget_has_keyboard(ctx) && !in_window;
@@ -329,6 +333,29 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         } else {
             may_edit |= !chord;
             kept.push((key, mods));
+        }
+    }
+}
+
+/// What still works while a session is being opened: Space stops playback, and Quit asks as ever.
+fn stop_or_quit(app: &mut SoundApp, ctx: &egui::Context) {
+    let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+    let pressed: Vec<(Key, Modifiers)> = ctx.input(|i| {
+        let press = |e: &egui::Event| match e {
+            egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
+            _ => None,
+        };
+        i.events.iter().filter_map(press).collect()
+    });
+    for (key, mods) in pressed {
+        if key == Key::Space && mods.is_none() {
+            // (on the focused Cancel button it is a press)
+            if app.engine.transport.playing && !crate::framework::widget_has_keyboard(ctx) {
+                let _ = app.run("transport.stop", json!({}));
+            }
+        } else if command_for(key, mods, mac) == Some("app.quit") {
+            let _ = crate::dialogs::run_or_ask(app, "app.quit", json!({}));
+            return;
         }
     }
 }
