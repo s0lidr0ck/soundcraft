@@ -51,6 +51,7 @@ pub mod updates_ui;
 pub mod video_track;
 pub mod waveform;
 pub mod widgets;
+pub mod work;
 
 use serde_json::{Value, json};
 use soundcraft_engine::{Engine, TransportRequest};
@@ -825,6 +826,8 @@ pub struct SoundApp {
     pub imports: import::Imports,
     /// Saves writing their audio in the background.
     pub saves: save::Saves,
+    /// The command rendering audio in the background.
+    pub work: work::Works,
     #[cfg(any(unix, windows))]
     pub media: media_catalog::MediaCatalog,
     /// Test-only: owns the process-wide palette lock while this app exists, so frames painted

@@ -170,6 +170,7 @@ impl SoundApp {
             bounce: None,
             imports: import::Imports::default(),
             saves: crate::save::Saves::default(),
+            work: crate::work::Works::default(),
             #[cfg(any(unix, windows))]
             media: Default::default(),
             #[cfg(test)]
@@ -327,6 +328,7 @@ impl SoundApp {
         if ctx.current_pass_index() == 0 {
             bounce::step(self, ctx);
             import::step(self, ctx);
+            crate::work::step(self, ctx);
             crate::save::step(self, ctx);
             #[cfg(any(unix, windows))]
             crate::media_catalog::step(self, ctx);
@@ -349,6 +351,11 @@ impl SoundApp {
             self.last_rev = self.engine.revision;
             self.last_gen_count = self.engine.state_generation_count();
             if let Some(p) = &self.player {
+                // A command during playback can put audio not read from disk yet under the playhead: a
+                // new render, one Redo or unmuting brings back, or the copies Save As plays from.
+                if self.engine.transport.playing {
+                    soundcraft_mix::prime_streams(self.engine.session(), self.engine.transport.position, self.play_loop.map(|l| l.start));
+                }
                 p.update_session(self.engine.session_arc(), self.engine.state_generations());
             }
         }

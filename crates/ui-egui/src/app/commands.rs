@@ -175,6 +175,9 @@ impl SoundApp {
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
         self.add_timeline_width(id, &mut params);
+        if crate::work::refuses(self, id) {
+            return Err(self.ui.status.clone());
+        }
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert")
             && (bounce::refuses_session_switch(self) || crate::save::refuses_session_switch(self))
         {
@@ -270,6 +273,7 @@ impl SoundApp {
                 self.release_autosave_after(id, replacing, keep_take);
                 self.say_warning(id, &v);
                 if id == "app.quit" {
+                    crate::work::cancel(self);
                     self.quit_requested = true;
                 }
                 if id == "options.scrolling" {
