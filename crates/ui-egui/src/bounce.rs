@@ -11,6 +11,11 @@ pub fn start(app: &mut SoundApp, params: &Value) {
         app.ui.status = crate::localization::text("A bounce is already running").into();
         return;
     }
+    // The session being read couldn't take over while the bounce runs. The menu bar of macOS still gets here.
+    if app.opening.busy() {
+        app.ui.status = crate::opening::wait_for_it().into();
+        return;
+    }
     // Third-party plugins keep state the session can't see: store it first.
     app.capture_plugin_states();
     match soundcraft_engine::cmd::bounce_job(&app.engine, params) {
@@ -41,13 +46,15 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     app.bounce = None;
 }
 
-/// Refuses to replace the session while a bounce holds its own copy: two large sessions could run
-/// out of memory. True when refused; the status line says why.
+/// Refuses to replace the session while a bounce holds its own copy, or another session is being
+/// opened: two large sessions could run out of memory. True when refused; the status line says why.
 pub fn refuses_session_switch(app: &mut SoundApp) -> bool {
     if app.bounce.is_some() {
         app.ui.status = crate::localization::text("Finish or cancel the bounce first").into();
+    } else if app.opening.busy() {
+        app.ui.status = crate::opening::wait_for_it().into();
     }
-    app.bounce.is_some()
+    app.bounce.is_some() || app.opening.busy()
 }
 
 /// Whether to render another block in this call: for 30 ms.
