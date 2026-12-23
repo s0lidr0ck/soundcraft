@@ -44,8 +44,10 @@ pub(super) fn build(mut plan: Plan) -> Result<(Imported, Joins)> {
     let gains = plan.tracks.iter_mut().map(|t| t.clips.iter_mut().map(Gained::take).collect::<std::result::Result<Vec<_>, _>>());
     let gains = gains.collect::<std::result::Result<Vec<_>, _>>().map_err(failed)?;
     let mixes: Vec<_> = plan.tracks.iter_mut().map(|t| TrackMix::new(t.gain.take().map(Gain::from), t.pan.take().map(Gain::from))).collect();
+    let rates: Vec<_> = plan.sources.iter().map(|s| s.sample_rate).collect();
     let mut built = build_session(plan).map_err(failed)?;
     let rate = built.session.sample_rate.hz();
+    let converted: HashSet<_> = built.session.sources.iter().zip(rates).filter(|(_, from)| *from != rate).map(|(s, _)| s.id).collect();
     let mut notes = Notes::default();
     let mut equal_power = 0usize;
     // One for the plan, which comes from the caller, so that its bound on points covers all of it.
@@ -100,6 +102,6 @@ pub(super) fn build(mut plan: Plan) -> Result<(Imported, Joins)> {
     notes.warn_limited(warnings);
     track_notes.warn(warnings);
     let lefts: Vec<_> = built.session.tracks.iter().enumerate().filter(|(i, _)| lefts.contains(i)).map(|(_, t)| t.id).collect();
-    let joins = stereo::join(&mut built.session, &lefts, super::held_cost, warnings);
+    let joins = stereo::join(&mut built.session, &lefts, |s| super::held_cost(s, converted.contains(&s.id)), warnings);
     Ok((built, joins))
 }

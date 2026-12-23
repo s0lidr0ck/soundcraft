@@ -269,6 +269,46 @@ impl Joins {
 mod tests {
     use super::*;
 
+    /// Channels at another rate than the song's are converted before they are joined, also when the other
+    /// one plays from disk.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn channels_at_another_rate_are_converted_and_joined() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, rate: u32, value: i16| {
+            let frames = rate / 4;
+            let mut wav = craft_audio::pcm_wav_header(frames * 2, 1, rate, 16);
+            wav.extend((0..frames).flat_map(|_| value.to_le_bytes()));
+            std::fs::write(dir.path().join(format!("{name}.wav")), wav).unwrap();
+        };
+        for (name, value) in [("Keys.L", 8_000), ("Keys.R", -8_000), ("Bass", 0)] {
+            write(name, 48_000, value);
+        }
+        let song = dir.path().join("Song.aaf");
+        std::fs::write(&song, include_bytes!("../../tests/fixtures/stereo-linked.aaf")).unwrap();
+        let mut e = crate::Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": song, "media_dir": dir.path()})).unwrap();
+        // The fixture's descriptors say 48 kHz, so the plan is what changes to the other rate.
+        let mut plan = p["plan"].clone();
+        for (name, value, long) in [("Keys.R", -8_000, true), ("Keys.L", 8_000, true), ("Keys.L", 8_000, false)] {
+            let _long = long.then(|| crate::io::StreamThreshold::set(1));
+            write(name, 96_000, value);
+            let source = plan["sources"].as_array_mut().unwrap().iter_mut().find(|s| s["name"] == format!("{name}.wav")).unwrap();
+            (source["sample_rate"], source["frames"]) = (json!(96_000), json!(24_000));
+            let mut e = crate::Engine::default();
+            e.execute("file.import_aaf", &json!({"plan": plan, "media_dir": dir.path(), "selected": [0, 1]})).unwrap();
+            let s = e.session();
+            assert_eq!((s.sample_rate.hz(), s.tracks[0].channels()), (48_000, 2));
+            let clip = &s.tracks[0].clips()[0];
+            let audio = s.pool.get(clip.source().unwrap()).unwrap();
+            let frames = soundcraft_mix::source_frames(audio);
+            assert!((12_000..13_000).contains(&frames), "a quarter of a second at 48 kHz, plus what one side waits");
+            let heard = soundcraft_mix::source_span(audio, clip.source_offset() as usize + 1_000, 1).unwrap();
+            assert!(heard[0][0] > 0.2 && heard[1][0] < -0.2, "{name} {long}: {heard:?}");
+        }
+    }
+
     /// Recordings that play from disk are joined there too, not in memory, and a save writes the stereo
     /// file.
     #[cfg(any(unix, windows))]

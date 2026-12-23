@@ -131,13 +131,15 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   transitions as fades (linear when the file names that curve, otherwise equal-power) and markers.
 - Edits of mono OP-Atom MXF recordings are linked by file package (#1946). The recording is found in
   the chosen media folder or the Media Folders. One that isn't there keeps its edits and comes online later.
+- Songs whose files have several sample rates come in: WAVs and embedded audio at another rate than
+  the song are converted and named in the notes. An MXF recording at another rate is left out.
 - A stereo track that an AAF stores as two joined mono channels comes in as one stereo track. Recordings
   that stay where they are (MXF) can't be joined, so they become two mono tracks, panned left and right.
 - A track's own volume and pan come in as its fader and pan, or as automation when they move. AAF has
   no mute or solo.
 - **Missing:** for AAFs with external media, split channels (one channel of a stereo file); for embedded media, compressed essence and nested compositions with
   more than one edit or with gaps; for both, marker colors; transition curves other than linear and
-  equal-power, plugin automation, the pan of stereo tracks, mixed-rate AAF import, AAF export; OMF import and export; opening or saving `.ptx`/`.ptf`; Media
+  equal-power, plugin automation, the pan of stereo tracks, AAF export; OMF import and export; opening or saving `.ptx`/`.ptf`; Media
   Composer–compatible sessions (#40). Our session format is `.scraft` JSON.
 - **Impact:** a main-format requirement for beta. AAF support depends on media and edit types. Exporting a session back to editorial remains open.
 - **Estimate:** AAF/OMF import + export ≈ 50–90 h (FilmCraft already writes AAF/OMF; we can learn
