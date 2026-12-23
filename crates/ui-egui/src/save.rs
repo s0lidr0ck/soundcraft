@@ -196,6 +196,10 @@ pub(crate) fn quit_waits(app: &mut SoundApp) -> bool {
 }
 
 fn wait(app: &mut SoundApp, then: Then) {
+    // Quit stops a command that renders, and the save would wait for that one.
+    if then.cmd == "app.quit" {
+        crate::work::cancel(app);
+    }
     if let Some(last) = app.saves.last_mut() {
         last.then = Some(then);
     }
@@ -244,6 +248,10 @@ fn begin(app: &mut SoundApp, job: Job) -> Option<Job> {
 /// Finishes a save whose audio is written, and starts the next. Called every frame from `logic`.
 pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
     app.saves.stopping.retain(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    // While a command renders, the session stays as it is: the save is finished after it, with what it made.
+    if app.work.busy() {
+        return;
+    }
     if let Some(r) = &app.saves.running {
         let done = match r.rx.try_recv() {
             Ok(done) => done,
@@ -431,6 +439,40 @@ mod tests {
         let mut e = soundcraft_engine::Engine::default();
         assert!(soundcraft_engine::io::open_session(&mut e, song).unwrap().is_empty());
         e
+    }
+
+    /// A command that renders audio keeps the session as it is until it is done: a save whose audio is written by
+    /// then waits instead of failing, and Quit stops the command.
+    #[test]
+    fn a_save_waits_for_a_command_that_renders() {
+        for quits in [false, true] {
+            let (mut app, dir, song) = app_with_audio("work");
+            app.work.wait = std::time::Duration::ZERO;
+            let clips = app.engine.session().tracks.iter().flat_map(|t| t.playlist().into_iter().flat_map(|p| &p.clips)).map(|c| c.id).collect();
+            app.engine.session_mut().edit.selected_clips = clips;
+            assert!(start(&mut app, "session.save_as", &json!({"path": song})));
+            let shift = json!({"process": "pitch_shift", "params": {"semitones": 3.0}});
+            assert_eq!(crate::work::run(&mut app, "audiosuite.process", shift), Ok(Value::Null), "{}", app.ui.status);
+            let ctx = egui::Context::default();
+            for _ in 0..50 {
+                step(&mut app, &ctx);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(app.work.busy() && app.saves.busy(), "{}", app.ui.status);
+            if quits {
+                assert!(quit_waits(&mut app));
+                assert!(!app.work.busy(), "the save waits for a command nobody waits for");
+            }
+            while app.work.busy() {
+                crate::work::step(&mut app, &ctx);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            settle(&mut app);
+            assert_eq!(app.quit_requested, quits);
+            assert!(!app.engine.is_dirty(), "{}", app.ui.status);
+            assert_eq!(opened(&song).session().sources.len(), app.engine.session().sources.len());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
