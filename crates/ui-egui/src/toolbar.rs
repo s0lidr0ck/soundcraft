@@ -23,20 +23,46 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let full = ui.max_rect();
     ui.painter().rect_filled(full, 0.0, t.toolbar_bg);
+    // How wide the rest of the toolbar was, to tell whether Input Quantize still fits beside it.
+    let others_id = ui.scope_id().with("without_input_quantize");
+    let others = ui.data(|d| d.get_temp::<f32>(others_id)).unwrap_or(f32::INFINITY);
+    let fits = crate::input_quantize::fits(ui, others, full.width());
+    // Without room it goes behind the transport: switched on, it would push Record off the window.
+    let behind = !fits && crate::input_quantize::in_use(app, ui);
+    let mut now = others;
     // craft-ui's tool bar: the toolbar role and name, and a row too long for the window scrolls under an overlay bar.
     use craft_ui::bars::{Bar, BarKind};
     use craft_ui::contract::ShowContainer as _;
     Bar::new(crate::localization::text("Edit toolbar"), BarKind::Tool).show(ui, |ui, _| {
         ui.spacing_mut().item_spacing.x = 8.0;
+        let start = ui.cursor().min.x;
+        let mut quantize_width = 0.0;
+        let mut quantize = |app: &mut SoundApp, ui: &mut Ui| {
+            let before = ui.cursor().min.x;
+            crate::input_quantize::toolbar_group(app, ui);
+            quantize_width = ui.cursor().min.x - before;
+        };
         edit_modes(app, ui);
         zoom_group(app, ui);
         tools(app, ui);
         counters(app, ui);
         grid_nudge(app, ui);
+        if fits {
+            quantize(app, ui);
+        }
         transport(app, ui);
+        if behind {
+            quantize(app, ui);
+        }
         tempo_meter(app, ui);
         output_meter(app, ui);
+        // With the space behind the last group, which stands for the bar's own padding.
+        now = ui.cursor().min.x - start - quantize_width;
     });
+    if (now - others).abs() > 0.5 || !others.is_finite() {
+        ui.data_mut(|d| d.insert_temp(others_id, now));
+        ui.ctx().request_repaint();
+    }
 }
 
 struct ModeCellState {
