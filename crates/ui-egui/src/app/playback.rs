@@ -164,18 +164,31 @@ impl SoundApp {
             // After Playback never scrolls while playing, so bring the stopped
             // position into view now (only if it is off-screen); every other
             // mode keeps its view.
-            let at = stop_at.max(0);
-            let (scroll, spp) = {
-                let z = &self.engine.session().edit.zoom;
-                (z.scroll, z.samples_per_px.max(0.01))
-            };
-            let width = f64::from(self.edit_layout.timeline[2] - self.edit_layout.timeline[0]).max(0.0);
-            let end = scroll.saturating_add((width * spp) as Samples);
-            if at < scroll || at >= end {
-                let _ = self.engine.execute("view.scroll", &json!({ "to": at }));
-            }
+            self.scroll_into_view(stop_at, 0.0);
         }
         self.edit_layout.follow_hold = false;
+    }
+
+    /// Goes to `at`. When that is the marker a command went to, it stays in view: a stop just before
+    /// may have scrolled back to where playback was.
+    fn locate_showing(&mut self, at: Samples, marker_shown: Option<Samples>) {
+        self.locate_transport(at);
+        if marker_shown == Some(at) && !self.is_playing() {
+            self.scroll_into_view(at, 0.25);
+        }
+    }
+
+    /// Scrolls the timeline to show `at`, unless it is in view already. `lead` is how much of the
+    /// view stays before it: 0.0 puts it at the left edge.
+    pub(super) fn scroll_into_view(&mut self, at: Samples, lead: f64) {
+        let at = at.max(0);
+        let z = &self.engine.session().edit.zoom;
+        let width = f64::from(self.edit_layout.timeline[2] - self.edit_layout.timeline[0]).max(0.0);
+        let shown = width * z.samples_per_px.max(0.01);
+        if at < z.scroll || at >= z.scroll.saturating_add(shown as Samples) {
+            let to = at.saturating_sub((shown * lead) as Samples).max(0);
+            let _ = self.engine.execute("view.scroll", &json!({ "to": to }));
+        }
     }
 
     fn start_recording(&mut self) {
@@ -997,6 +1010,7 @@ impl SoundApp {
         // track they sound on may be new in it. A Play, Stop or Locate the player gets meanwhile
         // cancels those asked for before it, as it would have had they gone out first.
         let mut auditions = Vec::new();
+        let marker_shown = self.marker_shown.take();
         while let Some(r) = reqs.next() {
             let cuts = self.audition_cuts();
             let moved_stopped = matches!(r, TransportRequest::Locate(_) | TransportRequest::ReturnToZero) && !self.is_playing();
@@ -1040,6 +1054,8 @@ impl SoundApp {
                     if self.is_playing() {
                         // The pass's lanes end where the playhead leaves, as at a locate.
                         self.leave_pass(self.engine.transport.position);
+                        // In the departed ride's own undo step, as at a locate.
+                        self.engine.end_merge();
                         // Playing on from `at` drops the end and loop of the earlier selection.
                         if let Some(p) = &self.player {
                             soundcraft_mix::cue_streams(self.engine.session(), &[at]);
@@ -1077,7 +1093,7 @@ impl SoundApp {
                         self.start_recording();
                     }
                 }
-                TransportRequest::Locate(at) => self.locate_transport(at),
+                TransportRequest::Locate(at) => self.locate_showing(at, marker_shown),
                 TransportRequest::ReturnToZero => {
                     self.locate_transport(0);
                     // Decided here, after the earlier requests of this pass: only a stopped Return to Zero
