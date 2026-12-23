@@ -2400,7 +2400,7 @@ fn an_impossible_track_volume_is_refused_and_an_impossible_pan_bypassed() {
         e.execute("file.import_aaf", &json!({"plan": plan, "media_dir": f.dir, "selected": [0]}))
     };
     assert!(import(json!({"level": -1.0}), Value::Null).is_err());
-    let many: Vec<_> = (0..101_000).map(|i| json!([i * 10_000_000i64, i % 2])).collect();
+    let many: Vec<_> = (0..120_000).map(|i| json!([i * 2_000_000i64, i % 2])).collect();
     for pan in
         [json!({"level": 1.5}), json!({"line": {"linear": true, "points": [[0, 0.5], [5, -2.0]]}}), json!({"line": {"linear": true, "points": many}})]
     {
