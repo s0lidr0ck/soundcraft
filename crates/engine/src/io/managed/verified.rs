@@ -1,19 +1,31 @@
 //! Keep the handle that was hashed. Check each block again when fetching it for
-//! playback, so an in-place edit cannot splice different audio into the session.
+//! playback, so an in-place edit cannot splice different audio into the session. When that handle
+//! stops working (its drive was unplugged and is back, say), the file is opened again by its path,
+//! and the same check says whether it is still the same audio.
 use craft_audio::ByteSource;
 use std::{io, sync::Mutex};
 
 pub(super) const BLOCK: usize = 128 * 1024;
 
-pub(super) struct Verified<S> {
+type Reopen<S> = Box<dyn Fn() -> io::Result<S> + Send + Sync>;
+
+/// The file, and the block last read from it.
+struct Open<S> {
     file: S,
+    index: Option<u64>,
+    block: Vec<u8>,
+}
+
+pub(super) struct Verified<S> {
     size: u64,
     hashes: Vec<blake3::Hash>,
-    cached: Mutex<(Option<u64>, Vec<u8>)>,
+    open: Mutex<Open<S>>,
+    reopen: Reopen<S>,
 }
 
 impl<S: ByteSource> Verified<S> {
-    pub(super) fn new(file: S) -> io::Result<(Self, [u8; 32])> {
+    /// `reopen` opens the file again, once `file` can't be read any more.
+    pub(super) fn new(file: S, reopen: Reopen<S>) -> io::Result<(Self, [u8; 32])> {
         let size = file.len();
         let mut hashes = Vec::new();
         let mut hash = blake3::Hasher::new();
@@ -24,7 +36,15 @@ impl<S: ByteSource> Verified<S> {
             hash.update(bytes);
             hashes.push(blake3::hash(bytes));
         }
-        Ok((Self { file, size, hashes, cached: Mutex::new((None, buf)) }, *hash.finalize().as_bytes()))
+        Ok((Self { size, hashes, open: Mutex::new(Open { file, index: None, block: buf }), reopen }, *hash.finalize().as_bytes()))
+    }
+
+    fn read_block(&self, file: &S, index: u64, block: &mut [u8]) -> io::Result<()> {
+        file.read_at(index * BLOCK as u64, block)?;
+        if self.hashes.get(index as usize) != Some(&blake3::hash(block)) {
+            return Err(io::Error::other("recording changed after verification"));
+        }
+        Ok(())
     }
 }
 
@@ -36,20 +56,22 @@ impl<S: ByteSource> ByteSource for Verified<S> {
         if offset.checked_add(dst.len() as u64).is_none_or(|end| end > self.size) {
             return Err(io::Error::other("range outside recording"));
         }
-        let mut cache = self.cached.lock().map_err(|_| io::Error::other("recording cache unavailable"))?;
+        let mut open = self.open.lock().map_err(|_| io::Error::other("recording cache unavailable"))?;
+        let Open { file, index: held, block } = &mut *open;
         while !dst.is_empty() {
             let index = offset / BLOCK as u64;
             let start = index * BLOCK as u64;
-            if cache.0 != Some(index) {
-                cache.0 = None;
-                cache.1.resize((self.size - start).min(BLOCK as u64) as usize, 0);
-                self.file.read_at(start, &mut cache.1)?;
-                if self.hashes.get(index as usize) != Some(&blake3::hash(&cache.1)) {
-                    return Err(io::Error::other("recording changed after verification"));
+            if *held != Some(index) {
+                *held = None;
+                block.resize((self.size - start).min(BLOCK as u64) as usize, 0);
+                if let Err(err) = self.read_block(file, index, block) {
+                    let again = (self.reopen)().ok().filter(|again| again.len() == self.size).ok_or(err)?;
+                    self.read_block(&again, index, block)?;
+                    *file = again;
                 }
-                cache.0 = Some(index);
+                *held = Some(index);
             }
-            let bytes = &cache.1[(offset - start) as usize..];
+            let bytes = &block[(offset - start) as usize..];
             let n = dst.len().min(bytes.len());
             dst[..n].copy_from_slice(&bytes[..n]);
             dst = &mut dst[n..];

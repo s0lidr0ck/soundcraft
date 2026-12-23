@@ -399,7 +399,19 @@ fn load_open(
     described: Option<(u32, u16, u64)>,
 ) -> Result<Loaded> {
     let fail = |why: &dyn std::fmt::Display| error(format!("{}: {why}", path.display()));
-    let (verified, digest) = verified::Verified::new(file).map_err(|e| fail(&e))?;
+    let (again, roots) = (path.to_path_buf(), file_access::current());
+    let reopen = move || {
+        let open = || {
+            file_access::check_read(&again).map_err(std::io::Error::other)?;
+            super::open_regular(&again).map_err(std::io::Error::other)
+        };
+        // What the import was allowed to read, whoever saves or plays the session now.
+        match &roots {
+            Some(roots) => file_access::confine(Some(roots), open),
+            None => file_access::unconfined(open),
+        }
+    };
+    let (verified, digest) = verified::Verified::new(file, Box::new(reopen)).map_err(|e| fail(&e))?;
     if expected.is_some_and(|d| d != digest) {
         return Err(fail(&"its audio changed since the session was saved"));
     }
@@ -714,6 +726,40 @@ mod tests {
             assert_eq!(soundcraft_mix::streamed(&loaded.audio).is_some(), frames >= threshold);
             assert_eq!(linked_cost(frames, 1).unwrap() < frames, frames >= threshold);
         }
+    }
+
+    /// A file that can't be read any more (its drive is unplugged) stops a save of what plays from it, a
+    /// stereo track joined from it too, only until the same recording is back at its path.
+    #[test]
+    fn a_file_that_comes_back_can_be_saved_again() {
+        let _long = crate::io::StreamThreshold::set(1);
+        let dir = tempfile::tempdir().unwrap();
+        // More than is kept of a file at once.
+        let wav = |step: i16| {
+            let mut wav = craft_audio::pcm_wav_header(400_000, 1, 48_000, 16);
+            wav.extend((0..200_000).flat_map(|n| ((n % 1_000) as i16 * step).to_le_bytes()));
+            wav
+        };
+        let [left, right] = [("L.wav", 1), ("R.wav", -1)].map(|(name, step)| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, wav(step)).unwrap();
+            path
+        });
+        let mono = [&left, &right].map(|path| Some((load(path, None, None, 48_000, false).unwrap().audio, 0)));
+        let stereo = soundcraft_mix::open_streamed_channels(48_000, 200_000, mono.to_vec()).unwrap();
+        let stream = soundcraft_mix::streamed(&stereo).unwrap();
+        let save = || super::super::store_streamed(dir.path(), "Joined", &stream, 48_000);
+        std::fs::OpenOptions::new().write(true).open(&right).unwrap().set_len(100).unwrap();
+        assert!(save().is_err());
+        // Another recording of the same length isn't taken for it.
+        for (n, back) in [wav(-2), wav(-1)].into_iter().enumerate() {
+            std::fs::rename(&right, dir.path().join(format!("{n}.gone"))).unwrap();
+            std::fs::write(&right, back).unwrap();
+            assert_eq!(save().is_ok(), n == 1);
+        }
+        let saved = load(&dir.path().join("Joined.wav"), None, None, 48_000, true).unwrap().audio;
+        let [l, r] = saved.buffer.channels.as_slice() else { panic!("stereo") };
+        assert!(l.iter().zip(r).all(|(l, r)| *l == -*r) && l[199_999] > 0.0);
     }
 
     #[test]
