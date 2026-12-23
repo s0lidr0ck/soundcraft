@@ -28,13 +28,15 @@ type Sides = [Option<(SourceId, i64)>; 2];
 
 /// Makes one stereo track of each of these tracks and the one after it, its right channel. Where that
 /// isn't possible the two stay mono, panned left and right, and a warning says so: recordings that stay
-/// where they are can't be joined, one clip can't have a level for each side, and the mono and joined
+/// where they are, or that are missing, can't be joined, one clip can't have a level for each side, and the mono and joined
 /// sources together have to fit in an import's memory. `held` is what a mono source takes of it: less
 /// than its length when it plays from disk, and what is joined from it then does too.
 pub(super) fn join(session: &mut Session, lefts: &[TrackId], held: impl Fn(&Source) -> Option<u64>, warnings: &mut Vec<String>) -> Joins {
     let mut joins: Vec<Joined> = Vec::new();
     let mut known: HashMap<([Option<SourceId>; 2], i64), (SourceId, [i64; 2])> = HashMap::new();
-    let mono: HashMap<_, _> = session.sources.iter().filter(|s| s.channels == 1 && s.media_identity.is_none()).map(|s| (s.id, s.frames)).collect();
+    // One with a location stays where it is, or isn't there.
+    let here = |s: &&Source| s.channels == 1 && s.media_identity.is_none() && s.reference.location.is_none();
+    let mono: HashMap<_, _> = session.sources.iter().filter(here).map(|s| (s.id, s.frames)).collect();
     let limit = crate::io::MAX_IMPORT_SAMPLES as u64;
     let on_disk: HashSet<_> = session.sources.iter().filter(|s| held(s).is_some_and(|n| n < s.frames)).map(|s| s.id).collect();
     // Without a total the import is over its limit, and is refused for that later.

@@ -45,7 +45,11 @@ pub(super) fn build(mut plan: Plan) -> Result<(Imported, Joins)> {
     let gains = gains.collect::<std::result::Result<Vec<_>, _>>().map_err(failed)?;
     let mixes: Vec<_> = plan.tracks.iter_mut().map(|t| TrackMix::new(t.gain.take().map(Gain::from), t.pan.take().map(Gain::from))).collect();
     let rates: Vec<_> = plan.sources.iter().map(|s| s.sample_rate).collect();
+    let missing: HashSet<_> = plan.sources.iter().filter(|m| m.missing && m.file_reference.is_none()).map(|m| m.path.clone()).collect();
     let mut built = build_session(plan).map_err(failed)?;
+    for src in built.session.sources.iter_mut().filter(|s| missing.contains(&s.path)) {
+        src.reference.location = Some(Err(format!("{}: file not found", src.path)));
+    }
     let rate = built.session.sample_rate.hz();
     let converted: HashSet<_> = built.session.sources.iter().zip(rates).filter(|(_, from)| *from != rate).map(|(s, _)| s.id).collect();
     let mut notes = Notes::default();
