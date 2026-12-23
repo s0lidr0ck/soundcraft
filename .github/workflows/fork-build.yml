@@ -137,7 +137,8 @@ jobs:
       - name: Build the tests
         run: |
           set -euo pipefail
-          cargo nextest run --workspace --lib --bins --tests --no-run
+          # Not nextest: even with --no-run it lists the tests, and one with a main of its own can't be listed.
+          cargo test --workspace --lib --bins --tests --no-run
           # Everything is built, so a test that fails must not cost the next run its cache.
           echo "CACHE_ON_FAILURE=true" >>"$GITHUB_ENV"
       - name: Tests
