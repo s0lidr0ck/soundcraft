@@ -1,0 +1,247 @@
+name: Fork build
+
+# Tests one branch of this fork on Windows and macOS, and builds an app to try. It only runs when
+# someone starts it by hand. It lives on a branch of its own that shares no history with the app.
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch of this fork to build
+        required: true
+        type: string
+      what:
+        description: Tests, an app to try, or both
+        type: choice
+        options: [both, tests, app]
+        default: both
+      systems:
+        description: Windows, macOS, or both
+        type: choice
+        options: [both, windows, macos]
+        default: both
+      only:
+        description: Run only tests whose name contains one of these words (empty runs them all)
+        type: string
+        default: ''
+      times:
+        description: How many times to run the tests (1 to 20)
+        type: string
+        default: '1'
+
+run-name: "${{ inputs.branch }}: ${{ inputs.what }}, ${{ inputs.systems }}${{ inputs.only != '' && ', some tests' || '' }}"
+
+permissions:
+  contents: read
+
+# Starting the same thing again for a branch stops its older run.
+concurrency:
+  group: fork-build-${{ inputs.branch }}-${{ inputs.what }}-${{ inputs.systems }}-${{ inputs.only }}-${{ inputs.times }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: 1
+  # The fonts the project's own checks build with (craft-fonts-ref in the shared gate workflow).
+  CRAFT_FONTS_REF: bfcbf714e45a3ea8e98f88ab2b7971372a576414
+
+jobs:
+  # Every job builds the same commit, even if the branch gets a push in between.
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      slug: ${{ steps.plan.outputs.slug }}
+      systems: ${{ steps.plan.outputs.systems }}
+    steps:
+      - id: plan
+        env:
+          BRANCH: ${{ inputs.branch }}
+          SYSTEMS: ${{ inputs.systems }}
+          TIMES: ${{ inputs.times }}
+          ONLY: ${{ inputs.only }}
+        run: |
+          set -euo pipefail
+          [[ -z "$ONLY" || "$ONLY" =~ [^[:space:]] ]] || { echo "::error::only has no words in it"; exit 1; }
+          [[ "$TIMES" =~ ^([1-9]|1[0-9]|20)$ ]] || { echo "::error::times must be 1 to 20"; exit 1; }
+          sha="$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/heads/$BRANCH" | cut -f1)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no such branch on this fork"; exit 1; }
+          case "$SYSTEMS" in
+            windows) systems='["windows-latest"]' ;;
+            macos) systems='["macos-15"]' ;;
+            *) systems='["windows-latest", "macos-15"]' ;;
+          esac
+          slug="$(printf '%s' "$BRANCH" | tr -c 'A-Za-z0-9._-' '-')"
+          {
+            echo "sha=$sha"
+            echo "slug=$slug-${sha:0:9}"
+            echo "systems=$systems"
+          } >>"$GITHUB_OUTPUT"
+          echo "Commit \`$sha\`" >>"$GITHUB_STEP_SUMMARY"
+
+  tests:
+    name: Tests (${{ matrix.os }})
+    needs: plan
+    if: inputs.what != 'app'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.plan.outputs.systems) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: ${{ env.CRAFT_FONTS_REF }}
+          path: craft-fonts
+          persist-credentials: false
+      - name: Rust and nextest
+        env:
+          NEXTEST: 0.9.150
+          NEXTEST_WINDOWS_SHA256: "b7a8bf567140b8b366716f2dea27b32e088dc12f53597315f976d0dbf7c6ade8"
+          NEXTEST_MACOS_SHA256: "82a759b4d218d38359424196ab244c470e8f7c7d149c814fbbeef4d67c3c301a"
+        run: |
+          set -euo pipefail
+          {
+            echo "CRAFT_FONTS_DIR=$GITHUB_WORKSPACE/craft-fonts"
+            echo "CRAFT_FONTS_REQUIRED=1"
+          } >>"$GITHUB_ENV"
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          if [[ "$RUNNER_OS" = Windows ]]; then
+            name="cargo-nextest-$NEXTEST-x86_64-pc-windows-msvc.tar.gz" sum="$NEXTEST_WINDOWS_SHA256"
+          else
+            name="cargo-nextest-$NEXTEST-universal-apple-darwin.tar.gz" sum="$NEXTEST_MACOS_SHA256"
+          fi
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 -O "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST/$name"
+          got="$(if command -v sha256sum >/dev/null; then sha256sum "$name"; else shasum -a 256 "$name"; fi)"
+          [[ "${got%% *}" = "$sum" ]] || { echo "::error::$name has the wrong checksum"; exit 1; }
+          mkdir -p "$HOME/.cargo/bin"
+          tar -xzf "$name" -C "$HOME/.cargo/bin"
+          cargo nextest --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: tests
+      - name: Build the tests
+        run: |
+          set -euo pipefail
+          cargo nextest run --workspace --lib --bins --tests --no-run
+          # Everything is built, so a test that fails must not cost the next run its cache.
+          echo "CACHE_ON_FAILURE=true" >>"$GITHUB_ENV"
+      - name: Tests
+        env:
+          ONLY: ${{ inputs.only }}
+          TIMES: ${{ inputs.times }}
+          NEXTEST_PROFILE: fork-build
+        run: |
+          set -uo pipefail
+          # Go on after a failure, so one run names every test that fails.
+          mkdir -p .config
+          printf '\n[profile.fork-build]\nfail-fast = false\n' >>.config/nextest.toml
+
+          # Tests with a main of their own: "package test" per line. nextest can't list them.
+          own="$(awk '
+            FNR == 1 { pkg = ""; table = "" }
+            /^\[/ { table = $0; name = "" }
+            /^name *=/ { split($0, a, "\""); if (table ~ /^\[package\]/) pkg = a[2]; else name = a[2] }
+            /^harness *= *false/ && table ~ /^\[\[test\]\]/ { print pkg, name }
+          ' crates/*/Cargo.toml apps/*/Cargo.toml)"
+
+          log="$RUNNER_TEMP/tests.log"
+          bad=0
+          run() { "$@" 2>&1 | tee -a "$log"; [[ "${PIPESTATUS[0]}" = 0 ]]; }
+          for ((i = 1; i <= TIMES; i++)); do
+            echo "=== run $i of $TIMES" | tee -a "$log"
+            ok=1
+            if [[ -n "$ONLY" ]]; then
+              read -ra words <<<"$ONLY"
+              skip="$(while read -r p t; do [[ -z "$p" ]] || printf ' and not binary_id(=%s::%s)' "$p" "$t"; done <<<"$own")"
+              run cargo nextest run --workspace --lib --bins --tests -E "all()$skip" -- "${words[@]}" || ok=0
+            elif ! run cargo xtask test; then
+              ok=0
+              # xtask stops before these when another test failed.
+              args=()
+              while read -r p t; do [[ -z "$p" ]] || args+=(-p "$p" --test "$t"); done <<<"$own"
+              [[ "${#args[@]}" = 0 ]] || run cargo test --no-fail-fast "${args[@]}" || true
+            fi
+            [[ "$ok" = 1 ]] || bad=$((bad + 1))
+          done
+
+          {
+            echo "### $RUNNER_OS: $((TIMES - bad)) of $TIMES passed"
+            echo '```'
+            sed $'s/\x1b\\[[0-9;]*m//g' "$log" | grep -E '^ *(=== run|Summary|FAIL|TIMEOUT|SIGABRT|SIGSEGV|ABORT|error)' | awk '!seen[$0]++' | head -100
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+          [[ "$bad" = 0 ]]
+
+  app:
+    name: App (${{ matrix.os }})
+    needs: plan
+    if: inputs.what != 'tests'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.plan.outputs.systems) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: ${{ env.CRAFT_FONTS_REF }}
+          path: craft-fonts
+          persist-credentials: false
+      - name: Rust
+        run: |
+          set -euo pipefail
+          {
+            echo "CRAFT_FONTS_DIR=$GITHUB_WORKSPACE/craft-fonts"
+            echo "CRAFT_FONTS_REQUIRED=1"
+          } >>"$GITHUB_ENV"
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: app
+      - name: Build for Windows
+        if: runner.os == 'Windows'
+        env:
+          # As packaging/windows/package.ps1 builds it: no Visual C++ install needed.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+          SOUNDCRAFT_REQUIRE_WINRES: 1
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p soundcraft -p soundcraft-cli --target x86_64-pc-windows-msvc
+          mkdir out
+          cp target/x86_64-pc-windows-msvc/release/soundcraft{,-cli}.exe NOTICE LICENSE* out/
+          # Keeps this build's settings beside it, away from an installed SoundCraft's.
+          echo 'SoundCraft portable mode: settings and logs are stored in SoundCraftData beside the executable.' >out/portable.txt
+          out/soundcraft-cli.exe --version
+      - name: Build for macOS
+        if: runner.os == 'macOS'
+        env:
+          DIST: ${{ github.workspace }}/out
+        run: bash packaging/macos/package.sh --arch aarch64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SoundCraft-${{ runner.os }}-${{ needs.plan.outputs.slug }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 3
