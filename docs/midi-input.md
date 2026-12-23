@@ -104,6 +104,22 @@ so it cannot remove notes already played in this one.
 Opening the dialog and cancelling it leaves the current filter unchanged. MIDI Thru continues to
 play incoming messages independently of this recording filter.
 
+With **Input Quantize** on, the notes of a take go to the nearest line of its grid when the pass ends,
+or part of the way when its strength is under 100. The grid counts from the start of the session,
+wherever the recording starts. Controllers stay where they were played, and so do a key held into the
+recording and a note that would leave the clip. Repeats of one pitch stay apart: when several would go
+to the same line only the nearest does, and a note ends where the next one starts. **Event › MIDI
+Operations › Restore Performance…** puts the notes of the take back as they were played; do that
+before you trim or split the clip. As with any clip that keeps its performance, Duplicate and Repeat
+take the whole clip, not a piece of it.
+
+Switch it with the **Input Quantize** key in the Edit toolbar. The grid under the key opens the
+settings: Grid, Strength and Swing. Where the window is too narrow for the key it only shows while
+Input Quantize is on, after the transport buttons; **Event › MIDI Operations › Input Quantize…** opens the same settings
+anywhere. Scripts and agents use
+`event.input_quantize {"enabled": true, "grid": "1/16", "strength": 100, "swing": 0}`. The settings
+are saved with the session, and a change during recording applies to the next pass.
+
 ## If something is lost
 
 The path from a device to the engine has a fixed size. If a device sends more than it holds
