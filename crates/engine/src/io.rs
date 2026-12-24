@@ -1633,9 +1633,26 @@ fn write_session(session: &Session, path: &str, overwrite: bool, mut left_out: O
         session_size(p.display(), size, true)?;
         None
     };
+    // The names in the new folder that sources (by their place in the list) play from, on disk or missing.
+    let mut names: HashMap<String, Vec<usize>> = HashMap::new();
+    let to_write: HashSet<usize> = pending.iter().flat_map(|(_, _, sources)| sources.iter().copied()).collect();
+    for (i, (src, before)) in s.sources.iter().zip(&session.sources).enumerate().filter(|(_, (src, _))| !linked(src)) {
+        // A file that went away while the session is open is written again below. Undo can go back to
+        // the name it had, so only its own source gets that name.
+        let (src, here) = if to_write.contains(&i) {
+            (before, same_dir && !before.unsaved)
+        } else {
+            let path = Path::new(&src.path);
+            (src, path.is_relative() || path.parent().is_some_and(|d| same_path(d, &audio_dir)))
+        };
+        if let Some(name) = file_name(src).filter(|_| here) {
+            names.entry(name).or_default().push(i);
+        }
+    }
     let mut written = 0;
     for (stem, audio, sources) in &pending {
-        let (name, new) = match store_long(&audio_dir, stem, session, sources, audio, left_out.as_deref_mut())? {
+        let named = |name: &str| names.get(&fold_case(name)).is_some_and(|by| by.iter().any(|i| !sources.contains(i)));
+        let (name, new) = match store_long(&audio_dir, stem, session, sources, audio, &named, left_out.as_deref_mut())? {
             Some(Ok(stored)) => stored,
             Some(Err(links)) => {
                 for (i, link) in links {
@@ -1650,7 +1667,7 @@ fn write_session(session: &Session, path: &str, overwrite: bool, mut left_out: O
                 let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
                 let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
                 let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
-                store_wav(&audio_dir, stem, &bytes)?
+                store_wav(&audio_dir, stem, &bytes, &named)?
             }
         };
         for &i in sources {
@@ -1954,13 +1971,16 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 /// Store `bytes` as the first of `<stem>.wav`, `<stem>_01.wav`, … in `dir` that is free or already
 /// holds exactly these bytes, so saving never replaces audio; returns the name and whether it was
-/// written. Where the automation roots allow writing in `dir` but not reading (only a write root),
+/// written. A name that is `named` by other audio isn't free while its file is missing. Where the automation roots allow writing in `dir` but not reading (only a write root),
 /// an existing file is never compared, so each save writes a new numbered WAV.
-pub(crate) fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String, bool)> {
+pub(crate) fn store_wav(dir: &Path, stem: &str, bytes: &[u8], named: &dyn Fn(&str) -> bool) -> Result<(String, bool)> {
     use std::io::Write;
     for k in 0..10_000u32 {
         let name = if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
         let path = dir.join(&name);
+        if named(&name) && std::fs::symlink_metadata(&path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
+            continue;
+        }
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut f) => {
                 if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_all()) {
@@ -1997,7 +2017,7 @@ pub(crate) fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String,
 /// free name, through the write roots' check and never over an existing one; a failure removes the
 /// part written. Returns the file's name and whether it is new.
 #[cfg(not(target_arch = "wasm32"))]
-fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, rate: u32) -> Result<(String, bool)> {
+fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, rate: u32, named: &dyn Fn(&str) -> bool) -> Result<(String, bool)> {
     let name = |k: u32| if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
     // A copy already there is reused under the spelling it has on disk, which the session then
     // records, so the folder still opens on a volume that tells names apart by case. The listing
@@ -2046,7 +2066,7 @@ fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, ra
     }
     for k in 0..10_000u32 {
         let path = dir.join(name(k));
-        if std::fs::symlink_metadata(&path).is_ok() {
+        if std::fs::symlink_metadata(&path).is_ok() || named(&name(k)) {
             continue;
         }
         let Some(f) = create_new_file(&path)? else { continue };
@@ -2398,6 +2418,7 @@ fn store_long(
     session: &Session,
     sources: &[usize],
     audio: &Arc<SourceAudio>,
+    named: &dyn Fn(&str) -> bool,
     left_out: Option<&mut LeftOut>,
 ) -> Result<Option<Long>> {
     let Some(st) = soundcraft_mix::streamed(audio) else { return Ok(None) };
@@ -2405,7 +2426,7 @@ fn store_long(
     if let Some(name) = saved_copy(dir, audio, rate) {
         return Ok(Some(Ok((name, false))));
     }
-    let err = match make_dir(dir).and_then(|()| store_streamed(dir, stem, &st, rate)) {
+    let err = match make_dir(dir).and_then(|()| store_streamed(dir, stem, &st, rate, named)) {
         Ok(stored) => return Ok(Some(Ok(stored))),
         Err(err) => err,
     };
@@ -2413,9 +2434,9 @@ fn store_long(
     let Some(links) = links_to_unreadable(&used, &st) else {
         // A stereo track put together from two files has no original to link to. An autosave has a copy.
         let joined = used.first().filter(|src| src.unsaved && src.path.is_empty() && st.files().count() > 1);
-        return joined.and_then(|src| store_stand_in(dir, stem, src, audio, rate)).unwrap_or(Err(err)).map(|stored| Some(Ok(stored)));
+        return joined.and_then(|src| store_stand_in(dir, stem, src, audio, rate, named)).unwrap_or(Err(err)).map(|stored| Some(Ok(stored)));
     };
-    if let Some(stored) = links.first().and_then(|link| store_stand_in(dir, stem, link, audio, rate)) {
+    if let Some(stored) = links.first().and_then(|link| store_stand_in(dir, stem, link, audio, rate, named)) {
         return stored.map(|stored| Some(Ok(stored)));
     }
     let Some(left_out) = left_out else { return Err(err) };
@@ -2429,7 +2450,15 @@ fn store_long(
 
 /// The browser holds all audio in memory.
 #[cfg(target_arch = "wasm32")]
-fn store_long(_: &Path, _: &str, _: &Session, _: &[usize], _: &Arc<SourceAudio>, _: Option<&mut LeftOut>) -> Result<Option<Long>> {
+fn store_long(
+    _: &Path,
+    _: &str,
+    _: &Session,
+    _: &[usize],
+    _: &Arc<SourceAudio>,
+    _: &dyn Fn(&str) -> bool,
+    _: Option<&mut LeftOut>,
+) -> Result<Option<Long>> {
     Ok(None)
 }
 
@@ -2438,12 +2467,19 @@ fn store_long(_: &Path, _: &str, _: &Session, _: &[usize], _: &Arc<SourceAudio>,
 /// unplugged and is back), or from the autosave's copy. `None` when neither can be read, and an
 /// error when one can but its copy can't be written.
 #[cfg(not(target_arch = "wasm32"))]
-fn store_stand_in(dir: &Path, stem: &str, src: &Source, audio: &Arc<SourceAudio>, rate: u32) -> Option<Result<(String, bool)>> {
+fn store_stand_in(
+    dir: &Path,
+    stem: &str,
+    src: &Source,
+    audio: &Arc<SourceAudio>,
+    rate: u32,
+    named: &dyn Fn(&str) -> bool,
+) -> Option<Result<(String, bool)>> {
     let store = |stand_in: Arc<SourceAudio>| {
         let same = soundcraft_mix::source_frames(&stand_in) == soundcraft_mix::source_frames(audio)
             && stand_in.buffer.num_channels() == audio.buffer.num_channels();
         let st = soundcraft_mix::streamed(&stand_in).filter(|_| same)?;
-        match make_dir(dir).and_then(|()| store_streamed(dir, stem, &st, rate)) {
+        match make_dir(dir).and_then(|()| store_streamed(dir, stem, &st, rate, named)) {
             Err(_) if st.for_each_block(&mut |_| Ok(())).is_err() => None,
             stored => Some(stored),
         }
@@ -3305,15 +3341,18 @@ fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, std::colle
 /// route names, "In 3" → 2, wrapped to the device's `input_channels`; with no input,
 /// [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new take file
 /// `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
-/// A name whose first file or any later part is already there is skipped; an error names the track
+/// A name whose first file or any later part is already there, or is played by a source whose file
+/// is missing from that folder, is skipped; an error names the track
 /// when none of the 1,000 names after the session's sources is free.
 pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Result<Vec<(TrackId, Vec<usize>, PathBuf)>> {
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
     let s = e.session();
     let take_no = s.sources.len() + 1;
-    let existing: Vec<String> = std::fs::read_dir(dir.join("Audio Files"))
+    let mut existing: Vec<String> = std::fs::read_dir(dir.join("Audio Files"))
         .map(|entries| entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
         .unwrap_or_default();
+    let named = named_files(s, dir);
+    existing.extend(named.iter().cloned());
     // Names given to tracks earlier in this plan: two names can sanitize alike ("Vox?", "Vox!").
     let mut chosen: Vec<String> = Vec::new();
     let mut plan = Vec::new();
@@ -3331,7 +3370,7 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
         // A name is free only when neither its first file nor any later part of a take by that
         // name is there: an unused first file is deleted while a part kept as a clip's source
         // stays, and the recorder can't go on into a part that exists.
-        let taken = |p: &Path| p.file_name().and_then(OsStr::to_str).is_some_and(|n| chosen.contains(&fold_case(n)));
+        let taken = |p: &Path| p.file_name().and_then(OsStr::to_str).is_some_and(|n| chosen.contains(&fold_case(n)) || named.contains(&fold_case(n)));
         let path = (take_no..take_no + 1_000).map(file).find(|p| !p.exists() && !has_take_parts(&existing, p) && !taken(p)).ok_or_else(|| {
             EngineError::Io(format!("no free take file name for the track \"{}\" in {}", t.name, dir.join("Audio Files").display()))
         })?;
@@ -3339,6 +3378,22 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
         plan.push((t.id, inputs, path));
     }
     Ok(plan)
+}
+
+/// The names of the files the sources of `s` play from the `Audio Files` folder of `dir` (the
+/// session's folder), as [`fold_case`] gives them. One that isn't on disk is missing, not free: a new
+/// file of that name there would play in its place. A source whose file is in another folder (a
+/// missing one still looked for in the folder the session was saved from) keeps no name here.
+fn named_files(s: &Session, dir: &Path) -> std::collections::HashSet<String> {
+    let audio_dir = dir.join("Audio Files");
+    let here = |src: &Source| dir.join(&src.path).parent().is_some_and(|d| same_path(d, &audio_dir));
+    let own = s.sources.iter().filter(|src| !linked(src) && here(src));
+    own.filter_map(file_name).collect()
+}
+
+/// The name of the file `src` plays, as [`fold_case`] gives it.
+fn file_name(src: &Source) -> Option<String> {
+    src.path.rsplit(['/', '\\']).next().map(fold_case)
 }
 
 /// A file name as take names are compared: lowercased on every system, as the folder may be on a

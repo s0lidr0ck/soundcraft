@@ -776,7 +776,7 @@ mod tests {
         let mono = [&left, &right].map(|path| Some((load(path, None, None, 48_000, false).unwrap().audio, 0)));
         let stereo = soundcraft_mix::open_streamed_channels(48_000, 200_000, mono.to_vec()).unwrap();
         let stream = soundcraft_mix::streamed(&stereo).unwrap();
-        let save = || super::super::store_streamed(dir.path(), "Joined", &stream, 48_000);
+        let save = || super::super::store_streamed(dir.path(), "Joined", &stream, 48_000, &|_| false);
         std::fs::OpenOptions::new().write(true).open(&right).unwrap().set_len(100).unwrap();
         assert!(save().is_err());
         // Another recording of the same length isn't taken for it.
