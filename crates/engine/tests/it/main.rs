@@ -34,6 +34,8 @@ mod muted_clip_audio;
 mod new_track_rows;
 mod paste_tracks;
 mod plugin_presets;
+#[cfg(windows)]
+mod preview_online;
 mod processing_keeps_crossfades;
 mod random_edits;
 mod recording;

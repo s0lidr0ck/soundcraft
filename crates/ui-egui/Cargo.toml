@@ -8,6 +8,7 @@ rust-version = "1.95"
 repository.workspace = true
 
 [dependencies]
+craft-i18n.workspace = true
 craft-mime.workspace = true
 craft-ui.workspace = true
 craft-behavior.workspace = true
@@ -33,6 +34,7 @@ soundcraft-video.workspace = true
 # `FontDefinitions::default()`, and kittest never supplies fonts to this root.
 egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
 egui_extras = { workspace = true }
+chrono = { workspace = true, features = ["clock"] }
 web-time.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -45,6 +47,7 @@ unicode-segmentation = "1.13"
 zbus = "5"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+craft-browse.workspace = true
 craft-update = { workspace = true }
 # Agents in the open window: the ArtCraft Launcher's switch, the link host (control server, token,
 # connection file) and the Agents page of Preferences.
