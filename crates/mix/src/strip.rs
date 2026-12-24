@@ -445,7 +445,8 @@ impl ArmedInput {
     }
 }
 
-/// The block being rendered: where it starts, its length, and whether the solo mutes the strip it is for.
+/// The block being rendered: where it starts, its length, and, for the strip it is for, whether the solo mutes it and
+/// the place in the session of the active VCA master its track belongs to.
 #[derive(Clone, Copy)]
 pub(crate) struct Block {
     pub(crate) pos: Samples,
@@ -453,6 +454,7 @@ pub(crate) struct Block {
     pub(crate) start: Samples,
     pub(crate) frames: usize,
     pub(crate) soloed_out: bool,
+    pub(crate) vca: Option<usize>,
 }
 
 impl Block {
@@ -743,7 +745,8 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
 }
 
 /// Fader gain (volume, trim and VCA automation), read at every sample of the block.
-fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, frames: usize) {
+fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
+    let Block { frames, vca, .. } = blk;
     // Trim automation (an offset on top of the volume curve).
     let trim = t
         .automation
@@ -753,9 +756,7 @@ fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, frames: usize) {
         .map_or(Level::Fixed(0.0), |l| Level::Lane(l, 0.0));
     // An active VCA master: its fader offsets the member's, and its mute mutes the member.
     let mut vca_level = Level::Fixed(0.0);
-    if let Some(vid) = t.mixer.vca
-        && let Some(vca) = s.tracks.iter().find(|x| x.id.0 == vid && x.kind == TrackKind::Vca && !x.inactive)
-    {
+    if let Some(vca) = vca.and_then(|i| s.tracks.get(i)) {
         vca_level = volume_level(vca);
         if vca.mixer.mute {
             strip.muted = true;
@@ -887,7 +888,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         }
     }
     strip.clock = blk.clock(strip.send_post_age);
-    apply_fader(s, t, strip, frames);
+    apply_fader(s, t, strip, blk);
     gate_mute_automation(t, strip, frames);
 }
 
