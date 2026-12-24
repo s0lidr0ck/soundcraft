@@ -513,7 +513,7 @@ fn midi_take_problem(gaps: usize, uncollected: u64, confirmed: bool) -> Option<S
 
 #[cfg(test)]
 mod tests {
-    use super::{MidiInputs, SoundApp};
+    use super::MidiInputs;
     use super::{
         MidiPass, MidiTakeEvent, PassStop, Range, RecordedMidi, Samples, SoundApp, midi_pass_waits, midi_take_problem, midi_take_span, pass_stop,
         pass_with_known_stop, span_keeping_captured,
