@@ -63,6 +63,37 @@ fn absolute_mapping_preserves_source_window_and_is_one_undo_step() {
     e.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(e.session().to_json().unwrap(), before);
 }
+/// An app reads the audio on a thread of its own: the import then adds the tracks to the session as it is
+/// by then, without reading a file again. Offered audio is for the same import only.
+#[test]
+fn an_import_read_ahead_is_placed_in_the_session_as_it_is_by_then() {
+    use soundcraft_engine::aaf::AafImport;
+    let f = Fixture::new();
+    let mut e = existing();
+    let read = |e: &Engine, stop: bool| {
+        let import = AafImport::new(e, &f.params).unwrap();
+        std::thread::spawn(move || import.run(|| stop)).join().unwrap()
+    };
+    assert!(read(&e, true).is_err());
+    let (first, second) = (read(&e, false).unwrap(), read(&e, false).unwrap());
+    std::fs::remove_file(f.dir.join("Source á with spaces.wav")).unwrap();
+    e.execute("track.new", &json!({"kind": "audio", "name": "Meanwhile"})).unwrap();
+    e.offer_aaf(first);
+    e.execute("file.import_aaf", &f.params).unwrap();
+    assert_eq!(e.session().tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Keep", "Meanwhile", "DX"]);
+    let c = &e.session().tracks[2].clips()[0];
+    assert_eq!((c.start, c.length, c.source_offset()), (172848000, 96000, 96000));
+    assert_eq!(e.session().pool.get(c.source().unwrap()).unwrap().channel(0).unwrap()[96000], 0.5);
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(e.session().tracks.len(), 2, "one step");
+
+    e.offer_aaf(second);
+    let mut other = f.params.clone();
+    other["mapping"] = json!("relative");
+    assert!(e.execute("file.import_aaf", &other).is_err(), "its file is gone");
+    other["offset_samples"] = json!(-172900000);
+    assert!(AafImport::new(&e, &other).is_err(), "refused before anything is read");
+}
 #[test]
 fn relative_mapping_and_track_selection_do_not_replace_existing_tracks() {
     let mut f = Fixture::new();

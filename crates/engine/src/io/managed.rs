@@ -646,6 +646,9 @@ fn load_open(
             }
             let mut audio = craft_audio::AudioBuffer { sample_rate: info.sample_rate, channels: vec![Vec::new(); usize::from(info.channels)] };
             while let Some(block) = dec.next_block().map_err(|e| fail(&e))? {
+                if stop() {
+                    return Err(fail(&"stopped"));
+                }
                 if block.num_channels() != audio.num_channels()
                     || audio.frames().saturating_add(block.frames()).saturating_mul(audio.channels.len()) > MAX_IMPORT_SAMPLES
                 {
@@ -674,9 +677,9 @@ pub(crate) fn load_source(src: &Source, path: &Path, want: Want<'_>) -> Result<L
 
 /// [`load_source`] for a WAV of an AAF import, which must have this sample rate, channel count and
 /// length in frames. One at another rate than the session's is read whole and converted.
-pub(crate) fn load_described(src: &Source, path: &Path, rate: u32, described: (u32, u16, u64)) -> Result<Loaded> {
+pub(crate) fn load_described(src: &Source, path: &Path, rate: u32, described: (u32, u16, u64), stop: &dyn Fn() -> bool) -> Result<Loaded> {
     file_access::check_read(path).map_err(error)?;
-    let how = How { described: Some(described), ..How::default() };
+    let how = How { described: Some(described), stop };
     let loaded = load_open(super::open_regular(path)?, path, None, None, Want::streamed(rate), how)?;
     check_source(src, path, rate, loaded)
 }
@@ -941,7 +944,7 @@ mod tests {
         for (bytes, ok) in [(wav, true), (caf, false)] {
             std::fs::write(&path, bytes).unwrap();
             assert!(load(&path, None, None, Want::streamed(48_000)).is_ok(), "both are readable audio");
-            assert_eq!(load_described(src, &path, 48_000, (48_000, 1, 1000)).is_ok(), ok);
+            assert_eq!(load_described(src, &path, 48_000, (48_000, 1, 1000), &|| false).is_ok(), ok);
         }
     }
 
