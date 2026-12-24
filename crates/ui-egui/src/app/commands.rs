@@ -400,6 +400,7 @@ impl SoundApp {
             "vca" => text("VCA"),
             "sends" => text("sends"),
             "automation" => text("automation mode"),
+            "inactive" => text("inactive"),
             _ => text("timebase"),
         });
         let fresh = names.collect::<Vec<_>>().join(", ");

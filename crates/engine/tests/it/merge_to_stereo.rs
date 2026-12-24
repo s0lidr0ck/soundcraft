@@ -2,7 +2,7 @@
 use craft_audio::AudioBuffer;
 use serde_json::json;
 use soundcraft_engine::{Engine, io};
-use soundcraft_model::{AutoParam, AutomationMode, ChannelFormat, Clip, FileFormat, Session, TrackId, TrackKind};
+use soundcraft_model::{AutoParam, AutomationLane, AutomationMode, AutomationPoint, ChannelFormat, Clip, FileFormat, Session, TrackId, TrackKind};
 use soundcraft_time::Range;
 
 /// Two mono tracks with these names, each with its own audio and (start, length) clips.
@@ -213,4 +213,80 @@ fn a_fader_under_the_same_automation_does_not_count_as_different() {
         let new = e.session().track(TrackId(out["track"].as_u64().unwrap())).unwrap();
         assert_eq!(new.automation.iter().any(|lane| lane.param == AutoParam::Volume), !off);
     }
+}
+
+/// A mute button is heard under its automation, and in Write the fader is heard under the volume automation: where those
+/// differ, the merge says so. Trim is judged on its own, whatever the level does.
+#[test]
+fn what_the_mixer_hears_decides_what_counts_as_different() {
+    use AutomationMode::{Read, Write};
+    // (automated, modes, right fader, right mute, what differs)
+    for (param, modes, fader, mute, fresh) in [
+        ("mute", [Read, Read], 0.0, true, json!(["mute"])),
+        ("volume", [Write, Write], -11.0, false, json!(["level"])),
+        ("volume", [Write, Read], 0.0, false, json!(["automation"])),
+        ("volume", [Read, Read], -11.0, false, json!([])),
+    ] {
+        let (mut e, tracks) = fixture(["Pad.L", "Pad.R"], [&[(0, 900)], &[(0, 900)]]);
+        for (t, mode) in tracks.into_iter().zip(modes) {
+            e.execute("automation.set_point", &json!({"track": t.0, "param": param, "at": 400, "value": 0.0})).unwrap();
+            e.session_mut().track_mut(t).unwrap().mixer.automation_mode = mode;
+        }
+        let right = &mut e.session_mut().track_mut(tracks[1]).unwrap().mixer;
+        (right.volume_db, right.mute) = (fader, mute);
+        let out = e.execute("track.merge_to_stereo", &json!({"tracks": tracks.map(|t| t.0)})).unwrap();
+        assert_eq!(out["started_fresh"], fresh, "{param} {modes:?}");
+    }
+}
+
+/// Trim is judged on its own: its automation doesn't take the level along, nor the other way round.
+#[test]
+fn trim_automation_does_not_take_the_level_along() {
+    let trim = AutoParam::Plugin { slot: u8::MAX, param: "trim".into() };
+    for (right_has_it, fader, fresh) in [(false, -6.0, json!(["trim"])), (true, -11.0, json!(["level"]))] {
+        let (mut e, tracks) = fixture(["Pad.L", "Pad.R"], [&[(0, 900)], &[(0, 900)]]);
+        let s = e.session_mut();
+        for (t, (db, has_it)) in tracks.into_iter().zip([(-6.0, true), (fader, right_has_it)]) {
+            let track = s.track_mut(t).unwrap();
+            track.mixer.volume_db = db;
+            if has_it {
+                let points = vec![AutomationPoint { at: 400, value: 3.0 }];
+                track.automation.push(AutomationLane { param: trim.clone(), points, enabled: true });
+            }
+        }
+        let out = e.execute("track.merge_to_stereo", &json!({"tracks": tracks.map(|t| t.0)})).unwrap();
+        assert_eq!(out["started_fresh"], fresh);
+        let new = e.session().track(TrackId(out["track"].as_u64().unwrap())).unwrap();
+        assert_eq!((new.mixer.volume_db == -6.0, new.lane(&trim).is_some()), (!right_has_it, right_has_it));
+    }
+}
+
+/// Two mono ambiences on the rear speakers of a 5.1 mix: the stereo track plays there too, LFE send included.
+#[test]
+fn merging_a_rear_pair_stays_in_the_rear() {
+    let (mut e, tracks) = fixture(["Amb.L", "Amb.R"], [&[(0, 900)], &[(0, 900)]]);
+    e.execute("setup.main_format", &json!({"format": "5.1"})).unwrap();
+    for (t, x) in tracks.into_iter().zip([-1.0, 1.0]) {
+        e.execute("mix.surround_pan", &json!({"tracks": [t.0], "x": x, "y": -1.0, "lfe_db": -16.0})).unwrap();
+    }
+    let peaks = |e: &Engine, off: &[TrackId]| {
+        let mut s = e.session().clone();
+        off.iter().for_each(|t| s.track_mut(*t).unwrap().inactive = true);
+        let mix = soundcraft_mix::render_range(&s, Range::new(0, 900), 64);
+        mix.iter().map(|ch| ch.iter().fold(0.0f32, |m, v| m.max(v.abs()))).collect::<Vec<_>>()
+    };
+    let before = peaks(&e, &[]);
+    merge(&mut e, tracks);
+    let after = peaks(&e, &tracks);
+    assert!(before.iter().zip(&after).all(|(a, b)| (a - b).abs() < 1e-4), "L R C LFE Ls Rs\n before {before:?}\n after  {after:?}");
+}
+
+/// Two tracks that are switched off don't come back as one that plays.
+#[test]
+fn merging_inactive_tracks_stays_silent() {
+    let (mut e, tracks) = fixture(["A", "B"], [&[(0, 100)], &[(0, 100)]]);
+    e.execute("track.make_inactive", &json!({"tracks": tracks.map(|t| t.0), "inactive": true})).unwrap();
+    merge(&mut e, tracks);
+    let mix = soundcraft_mix::render_range(e.session(), Range::new(0, 100), 64);
+    assert!(mix.iter().flatten().all(|x| *x == 0.0));
 }

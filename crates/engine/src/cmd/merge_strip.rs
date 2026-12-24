@@ -1,7 +1,7 @@
 //! The mixer strip of the track that Merge into Stereo makes: what the two mono tracks have in common.
 
 use serde::Serialize;
-use soundcraft_model::{AutoParam, AutomationLane, SendSlot, Track};
+use soundcraft_model::{AutoParam, AutomationLane, AutomationMode, SendSlot, SurroundPan, Track};
 
 /// What the two tracks had set differently, so that the new track starts with its default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -17,11 +17,31 @@ pub(super) enum Fresh {
     Sends,
     Timebase,
     Automation,
+    Inactive,
 }
 
 /// The lane of `param`; an empty one changes nothing, so it counts as none.
 fn lane<'a>(t: &'a Track, param: &AutoParam) -> Option<&'a AutomationLane> {
     t.automation.iter().find(|lane| lane.param == *param && !lane.points.is_empty())
+}
+
+/// The surround position of a stereo track whose sides stand at `left` and `right`: the mixer puts them one step to each
+/// side of it, with half of its LFE send each. `None` when no stereo track can stand like that.
+fn between(left: SurroundPan, right: SurroundPan) -> Option<SurroundPan> {
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+    let x = left.x + right.x;
+    let fits = near((x - 1.0).clamp(-1.0, 1.0), left.x) && near((x + 1.0).clamp(-1.0, 1.0), right.x);
+    let lfe_db = if left.lfe_db > -143.9 { left.lfe_db + 6.0206 } else { -144.0 };
+    (fits && lfe_db < 12.01 && SurroundPan { x: right.x, ..left } == right).then_some(SurroundPan { x, lfe_db, ..left })
+}
+
+/// [`between`] for positions that may not be set: `Ok(None)` when neither is, `Err` when the two don't go together.
+fn joined(left: Option<SurroundPan>, right: Option<SurroundPan>) -> Result<Option<SurroundPan>, ()> {
+    match (left, right) {
+        (None, None) => Ok(None),
+        (Some(left), Some(right)) => between(left, right).map(Some).ok_or(()),
+        _ => Err(()),
+    }
 }
 
 /// Sets up the stereo track `new`. What the mono tracks `left` and `right` share, automation included, it keeps; each
@@ -40,13 +60,14 @@ pub(super) fn join(new: &mut Track, left: &Track, right: &Track) -> Vec<Fresh> {
         kept
     };
     let (l, r) = (&left.mixer, &right.mixer);
-    // Where both tracks play a lane of `param`, the value under it isn't heard and may differ.
-    let read = l.automation_mode.reads() && r.automation_mode.reads();
-    let played = |param| read && [left, right].iter().all(|t| lane(t, &param).is_some_and(|lane| lane.enabled));
-    if same(Fresh::Level, l.volume_db == r.volume_db || played(AutoParam::Volume), &[AutoParam::Volume, super::track_more::trim_param()]) {
+    // Where both tracks play their volume automation, as they do in every mode but Off and Write, the fader isn't heard
+    // and may differ. A mute button is heard under its automation too.
+    let plays_volume = |mode: AutomationMode| mode.reads() && mode != AutomationMode::Write;
+    let automated = [left, right].iter().all(|t| plays_volume(t.mixer.automation_mode) && lane(t, &AutoParam::Volume).is_some());
+    if same(Fresh::Level, l.volume_db == r.volume_db || automated, &[AutoParam::Volume]) {
         new.mixer.volume_db = l.volume_db;
     }
-    if same(Fresh::Mute, l.mute == r.mute || played(AutoParam::Mute), &[AutoParam::Mute]) {
+    if same(Fresh::Mute, l.mute == r.mute, &[AutoParam::Mute]) {
         new.mixer.mute = l.mute;
     }
     if same(Fresh::Solo, (l.solo, l.solo_safe) == (r.solo, r.solo_safe), &[]) {
@@ -55,26 +76,37 @@ pub(super) fn join(new: &mut Track, left: &Track, right: &Track) -> Vec<Fresh> {
     if same(Fresh::Polarity, l.phase_invert == r.phase_invert, &[]) {
         new.mixer.phase_invert = l.phase_invert;
     }
-    if same(Fresh::Trim, l.trim_db == r.trim_db, &[]) {
+    if same(Fresh::Trim, l.trim_db == r.trim_db, &[super::track_more::trim_param()]) {
         new.mixer.trim_db = l.trim_db;
     }
     if same(Fresh::Vca, l.vca == r.vca, &[]) {
         new.mixer.vca = l.vca;
     }
-    // A send of a stereo track puts its sides hard left and right, whatever its own pan says.
-    let plain = |send: &SendSlot| SendSlot { pan: 0.0, surround: None, follow_main_pan: true, ..send.clone() };
+    if same(Fresh::Inactive, left.inactive == right.inactive, &[]) {
+        new.inactive = left.inactive;
+    }
+    let place = joined(l.surround, r.surround);
+    new.mixer.surround = place.unwrap_or_default();
+    let placed = new.mixer.surround.is_some();
+    // A send of a stereo track puts its sides hard left and right, whatever its own pan says. Following the track's pan
+    // only means something when the track has a surround position.
+    let plain = |send: &SendSlot| SendSlot { pan: 0.0, surround: None, follow_main_pan: send.follow_main_pan || !placed, ..send.clone() };
     for i in 0..l.sends.len().max(r.sends.len()) {
-        let [a, b] = [l, r].map(|m| m.sends.get(i).and_then(Option::as_ref).map(plain));
+        let sends = [l, r].map(|m| m.sends.get(i).and_then(Option::as_ref));
+        let [a, b] = sends.map(|send| send.map(plain));
         if a.is_none() && b.is_none() {
             continue;
         }
+        let [left_at, right_at] = sends.map(|send| send.and_then(|send| send.surround));
+        let at = joined(left_at, right_at);
         let slot = u8::try_from(i).unwrap_or(u8::MAX);
-        if same(Fresh::Sends, a == b, &[AutoParam::SendLevel(slot), AutoParam::SendMute(slot)])
-            && let Some(send) = a
+        if same(Fresh::Sends, a == b && at.is_ok(), &[AutoParam::SendLevel(slot), AutoParam::SendMute(slot)])
+            && let Some(mut send) = a
         {
             if new.mixer.sends.len() <= i {
                 new.mixer.sends.resize(i + 1, None);
             }
+            send.surround = at.unwrap_or_default();
             new.mixer.sends[i] = Some(send);
         }
     }
@@ -84,8 +116,9 @@ pub(super) fn join(new: &mut Track, left: &Track, right: &Track) -> Vec<Fresh> {
     }
     if l.automation_mode == r.automation_mode {
         new.mixer.automation_mode = l.automation_mode;
-    } else if l.automation_mode.reads() != r.automation_mode.reads()
-        && [left, right].iter().any(|t| t.automation.iter().any(|lane| !lane.points.is_empty()))
+    } else if (l.automation_mode.reads() != r.automation_mode.reads()
+        && [left, right].iter().any(|t| t.automation.iter().any(|lane| !lane.points.is_empty())))
+        || (plays_volume(l.automation_mode) != plays_volume(r.automation_mode) && [left, right].iter().any(|t| lane(t, &AutoParam::Volume).is_some()))
     {
         // Only one of them played its automation, so the new track can't sound like both.
         fresh.push(Fresh::Automation);
@@ -99,7 +132,7 @@ pub(super) fn join(new: &mut Track, left: &Track, right: &Track) -> Vec<Fresh> {
             lanes.extend(lane(side, &pan).map(|lane| AutomationLane { param: AutoParam::Pan(panner), ..lane.clone() }));
         }
     }
-    if l.surround.is_some() || r.surround.is_some() {
+    if place.is_err() {
         fresh.push(Fresh::Pan);
     }
     new.automation = lanes;
