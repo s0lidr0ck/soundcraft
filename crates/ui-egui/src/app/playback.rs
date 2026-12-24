@@ -58,6 +58,17 @@ impl SoundApp {
         if self.engine.transport.playing { self.engine.transport.position } else { self.engine.session().edit.selection.start }
     }
 
+    /// Has the files that play at `positions` read from disk, before the Play or Locate that goes
+    /// there. Playback waits for them and the window doesn't, except for a recording: its take is
+    /// lined up with a transport that starts at once.
+    fn cue_disk(&self, player: &soundcraft_playback::Player, positions: &[Samples]) {
+        if self.engine.transport.recording {
+            soundcraft_mix::cue_streams(self.engine.session(), positions);
+        } else {
+            player.wait_for_disk(soundcraft_mix::cue_streams_soon(self.engine.session(), positions));
+        }
+    }
+
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
         // A manual value entered while stopped is the static fader level. Once playback starts,
         // Read automation takes control again.
@@ -74,8 +85,8 @@ impl SoundApp {
             p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
             // One round for both places: a second call would replace the first one's cues.
             match looped {
-                Some(l) => soundcraft_mix::cue_streams(self.engine.session(), &[from, l.start]),
-                None => soundcraft_mix::cue_streams(self.engine.session(), &[from]),
+                Some(l) => self.cue_disk(p, &[from, l.start]),
+                None => self.cue_disk(p, &[from]),
             }
             p.play(from, end, looped);
         } else {
@@ -106,8 +117,8 @@ impl SoundApp {
             if let Some(p) = &self.player {
                 // One round for both places, so the loop start keeps the destination's cue.
                 match self.play_loop.filter(|looped| looped.start != at) {
-                    Some(looped) => soundcraft_mix::cue_streams(self.engine.session(), &[at, looped.start]),
-                    None => soundcraft_mix::cue_streams(self.engine.session(), &[at]),
+                    Some(looped) => self.cue_disk(p, &[at, looped.start]),
+                    None => self.cue_disk(p, &[at]),
                 }
                 p.locate(at);
             }
@@ -1131,7 +1142,7 @@ impl SoundApp {
                         self.leave_pass(self.engine.transport.position);
                         // Playing on from `at` drops the end and loop of the earlier selection.
                         if let Some(p) = &self.player {
-                            soundcraft_mix::cue_streams(self.engine.session(), &[at]);
+                            self.cue_disk(p, &[at]);
                             p.play(at, None, None);
                         }
                         if let Some(sim) = &mut self.sim {

@@ -5,7 +5,20 @@ use std::sync::Arc;
 
 pub const STREAM_BLOCK: usize = 1 << 15;
 pub const STREAM_CACHE_BLOCKS: usize = 32;
+pub const STREAM_CACHE_MIN: u64 = 128 << 20;
+pub const STREAM_CACHE_MAX: u64 = 64 << 30;
+pub const STREAM_CACHE_DEFAULT: u64 = 1 << 30;
 pub const OVERVIEW_FRAMES: usize = 256;
+
+pub fn stream_cache_limit() -> u64 {
+    STREAM_CACHE_DEFAULT
+}
+
+pub fn stream_cache_used() -> u64 {
+    0
+}
+
+pub fn set_stream_cache_limit(_: u64) {}
 
 #[derive(Debug)]
 pub struct StreamedAudio(Infallible);
@@ -79,6 +92,16 @@ pub fn source_span(audio: &SourceAudio, start: usize, len: usize) -> Result<Vec<
 }
 
 pub fn cue_streams(_: &soundcraft_model::Session, _: &[soundcraft_time::Samples]) {}
+
+pub const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+pub fn cue_streams_soon(_: &soundcraft_model::Session, _: &[soundcraft_time::Samples]) -> u64 {
+    0
+}
+
+pub fn streams_cued(_: u64) -> bool {
+    true
+}
 
 pub fn open_streamed(_: &Path, _: u32, _: u64) -> Result<Option<Arc<SourceAudio>>, String> {
     Ok(None)
