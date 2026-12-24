@@ -1761,7 +1761,7 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool) -> Result<(S
         // A file that went away while the session is open is written again below. Undo can go back to
         // the path it had, so only its own source gets that name.
         let (src, kept) = if to_write.contains(&i) { (before, same_dir && !before.unsaved) } else { (src, true) };
-        if let Some(name) = file_name(src).filter(|_| kept && in_audio_files(&dir, &src.path)) {
+        if let Some(name) = file_name(&src.path).filter(|_| kept && in_audio_files(&dir, &src.path)) {
             names.entry(name).or_default().push(i);
         }
     }
@@ -3312,7 +3312,7 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
     let mut existing: Vec<String> = std::fs::read_dir(dir.join("Audio Files"))
         .map(|entries| entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
         .unwrap_or_default();
-    let named = named_files(s, dir);
+    let named = named_files(e, dir);
     existing.extend(named.iter().cloned());
     // Names given to tracks earlier in this plan: two names can sanitize alike ("Vox?", "Vox!").
     let mut chosen: Vec<String> = Vec::new();
@@ -3341,13 +3341,41 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
     Ok(plan)
 }
 
-/// The names of the files the sources of `s` play from the `Audio Files` folder of `dir` (the
-/// session's folder), as [`fold_case`] gives them. One that isn't on disk is missing, not free: a new
-/// file of that name there would play in its place. A source whose file is in another folder (a
-/// missing one still looked for in the folder the session was saved from) keeps no name here.
-fn named_files(s: &Session, dir: &Path) -> std::collections::HashSet<String> {
-    let own = s.sources.iter().filter(|src| !linked(src) && in_audio_files(dir, &src.path));
-    own.filter_map(file_name).collect()
+/// The names of the files that the open session, the one last saved and those Undo and Redo can bring
+/// back play from the `Audio Files` folder of `dir` (the session's folder), as [`fold_case`] gives
+/// them. One that isn't on disk is missing, not free: a new file of that name there would play in its
+/// place. A source whose file is in another folder (a missing one still looked for in the folder the
+/// session was saved from) keeps no name here.
+fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
+    // The versions share most of their files and folders, so each path is put together once.
+    let mut paths = std::collections::HashSet::new();
+    let mut others: std::collections::HashMap<&Path, std::collections::HashSet<&str>> = std::collections::HashMap::new();
+    for s in std::iter::once(e.session()).chain(e.kept_docs()) {
+        // An older version can be from before Save As, with its files beside the session it was then,
+        // or from before the first save, when only a file with a full path is on disk.
+        let open = std::ptr::eq(s, e.session());
+        let own = open || s.folder.as_deref() == Some(dir);
+        let mut other = s.folder.as_deref().filter(|_| !own).map(|folder| others.entry(folder).or_default());
+        for src in s.sources.iter().filter(|src| !linked(src)) {
+            if own || Path::new(&src.path).is_absolute() {
+                paths.insert(std::borrow::Cow::Borrowed(src.path.as_str()));
+            } else if let Some(other) = &mut other {
+                other.insert(src.path.as_str());
+            }
+        }
+    }
+    for (folder, files) in others {
+        // A relative folder is taken from the one this program runs in, not from `dir`.
+        let folder = std::path::absolute(Path::new(".").join(folder)).unwrap_or_else(|_| folder.to_path_buf());
+        paths.extend(files.into_iter().map(|file| std::borrow::Cow::Owned(folder.join(file).to_string_lossy().into_owned())));
+    }
+    // Hundreds of files share a folder, and looking one up goes to the disk.
+    let mut folders = std::collections::HashMap::new();
+    let mut here = |path: &str| {
+        let folder = path.rsplit_once(['/', '\\']).map_or("", |(folder, _)| folder);
+        *folders.entry(folder.to_owned()).or_insert_with(|| in_audio_files(dir, path))
+    };
+    paths.into_iter().filter(|path| here(path)).filter_map(|path| file_name(&path)).collect()
 }
 
 /// Whether `file`, a path a session stores (a relative one is taken from `dir`, the session's
@@ -3394,9 +3422,9 @@ fn leads_to_audio_files(_: &Path, _: &str) -> bool {
     false
 }
 
-/// The name of the file `src` plays, as [`fold_case`] gives it.
-fn file_name(src: &Source) -> Option<String> {
-    src.path.rsplit(['/', '\\']).next().map(fold_case)
+/// The name of the file at the stored `path`, as [`fold_case`] gives it.
+fn file_name(path: &str) -> Option<String> {
+    path.rsplit(['/', '\\']).next().map(fold_case)
 }
 
 /// A file name as take names are compared: lowercased on every system, as the folder may be on a
