@@ -190,19 +190,28 @@ impl SoundApp {
             self.ui.status = crate::localization::text("Stop recording before recovering other work.").into();
             return;
         }
+        // Held until it is recovered and autosaved again, so no other window recovers it too.
+        let claim = match soundcraft_engine::autosave::claim(left) {
+            Ok(claim) => claim,
+            Err(e) => {
+                self.ui.status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e);
+                return;
+            }
+        };
         let Ok((keep_current_take, take_note)) = self.preserve_unplaced_take() else { return };
         if !keep_current_take {
             self.close_autosave();
         }
-        match soundcraft_engine::autosave::recover_with_status(&mut self.engine, left) {
+        match soundcraft_engine::autosave::recover_with_status(&mut self.engine, left, &claim) {
             Ok((missing, keep_plan)) => {
                 if keep_current_take {
                     self.release_autosave(true);
                 }
                 self.document_replaced();
                 // One with a take on a drive that isn't connected is kept to be recovered again.
+                let mut unprotected = None;
                 if self.write_autosave() && keep_plan.is_none() {
-                    soundcraft_engine::autosave::discard(left);
+                    unprotected = soundcraft_engine::autosave::retire(claim, self.engine.session()).err();
                 }
                 let mut status = match missing.len() {
                     0 => crate::localized_format!("Recovered “{name}”. Save it to keep the changes.", name = left.name),
@@ -212,6 +221,13 @@ impl SoundApp {
                         n = n
                     ),
                 };
+                if let Some(folder) = unprotected {
+                    let copy_it = crate::localized_format!(
+                        "The audio that couldn't be loaded may be deleted at a later start: copy the folder “{folder}” to a safe place now.",
+                        folder = folder.display()
+                    );
+                    status = format!("{status} {copy_it}");
+                }
                 if let Some(why) = keep_plan {
                     use soundcraft_engine::autosave::PlanKept;
                     let kept = match why {
