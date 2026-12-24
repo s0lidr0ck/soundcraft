@@ -3607,6 +3607,7 @@ fn render_clips_full_span(s: &Session, track: TrackId, range: Range) -> Vec<Vec<
         crate::clips::render_clip(s, c, range.start, len, &mut tmp, &mut scratch);
         let mut fx = crate::clips::ClipFx::new(48_000.0, tmp.len());
         fx.configure(params);
+        fx.reset();
         for done in (0..len).step_by(4096) {
             let n = (len - done).min(4096);
             let mut block: Vec<Vec<f32>> = tmp.iter().map(|ch| ch[done..done + n].to_vec()).collect();
@@ -3647,8 +3648,8 @@ fn consolidate_clip_effects_cover_the_clip_and_its_tail() {
     }
 }
 
-/// A clip that starts a few frames into the selection, while the EQ's smoothers are still settling: the
-/// effect's 32-frame chunks must line up with the full-span render's.
+/// A clip that starts a few frames into the selection: it sounds as in a render of the full span, whose
+/// 32-frame effect chunks the clip's own line up with.
 #[test]
 fn consolidate_clip_effects_keep_the_reference_chunk_grid() {
     for offset in [1i64, 31, 32, 33, 1000] {

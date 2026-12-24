@@ -76,6 +76,8 @@ pub(crate) struct PluginSlot {
     /// rest of the session, so a plugin that always fails stops oscillating the track's latency
     /// (and the compensation reallocations that go with it) on every stop or seek (#919).
     pub(crate) retried: bool,
+    /// The strip starts too (`Strip::running`), so the next values the plugin gets are where it starts from.
+    pub(crate) starting: bool,
     /// The pool audio last handed to the plugin with `load_impulse` (effects that play an impulse
     /// response).
     pub(crate) impulse: Option<Arc<SourceAudio>>,
@@ -100,6 +102,7 @@ impl PluginSlot {
             solo_sent: None,
             failed: false,
             retried: false,
+            starting: true,
             impulse: None,
         }
     }
@@ -142,6 +145,9 @@ pub(crate) struct Strip {
     pub(crate) fader_db: Option<FaderEnd>,
     /// Per-clip effect chains (Clip Effects) and a scratch buffer to render clips into.
     pub(crate) clip_fx: HashMap<u64, ClipFx>,
+    /// A block went by since the strip was made, reset or given another number of channels, also when
+    /// its track was inactive and had no part in it.
+    pub(crate) running: bool,
     clipbuf: Vec<Vec<f32>>,
     /// Total latency of the active inserts (samples).
     pub(crate) latency: usize,
@@ -312,6 +318,7 @@ impl Strip {
             gr: 0.0,
             fader_db: None,
             clip_fx: HashMap::new(),
+            running: false,
             clipbuf: Vec::new(),
             latency: 0,
             input_age: SignalAge::Known(0),
@@ -525,6 +532,12 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
                 render_clip(s, clip, pos, frames, &mut strip.clipbuf, &mut strip.scratch);
                 let fx = strip.clip_fx.entry(clip.id.0).or_insert_with(|| ClipFx::new(s.sample_rate.as_f64() as f32, nch));
                 fx.configure(params);
+                // Where the sound starts there is nothing to glide from. Effects added while the clip plays
+                // do glide in. A loop goes on with what the effects hold, as if there were no seam.
+                if fx.starting && (!strip.running || clip.start >= pos) {
+                    fx.reset();
+                }
+                fx.starting = false;
                 fx.process(&mut strip.clipbuf, frames);
                 for (d, c) in strip.buf.iter_mut().zip(strip.clipbuf.iter()) {
                     for (x, y) in d.iter_mut().zip(c.iter()).take(frames) {
@@ -934,6 +947,15 @@ pub(crate) fn note_insert_latency(t: &Track, strip: &mut Strip, blk: Block, age:
 }
 
 pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, pos: Samples) {
+    push_params(slot, ins, t, i, pos);
+    // A built-in plugin glides to a new value, and a reset ends the glide. Nothing has played yet
+    // here, so there is nothing to glide from. Hosted plugins smooth, or don't, as they like.
+    if std::mem::take(&mut slot.starting) && !crate::is_third_party(&slot.id) {
+        slot.plugin.reset();
+    }
+}
+
+fn push_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, pos: Samples) {
     // Automation lanes address insert slots by index and the instrument (`INSTRUMENT_SLOT`) by
     // `INSTRUMENT_AUTO_SLOT`, so the instrument never picks up slot A's lanes.
     // Out-of-range inserts still apply stored values, but release all holds and skip audition.
