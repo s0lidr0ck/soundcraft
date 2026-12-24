@@ -127,11 +127,15 @@ pub(crate) fn trim_level(t: &Track) -> Level<'_> {
 
 /// Whether the sum of `levels` is above silence anywhere in `range`. Lanes are linear between their
 /// points and flat outside them, so the sum is highest at a point of one of them or an end of the range.
+/// Two points at one sample make a jump, and the lane reads one of them there, so the samples beside a
+/// point count too.
 pub(crate) fn ever_opens(levels: &[Level<'_>], range: Range) -> bool {
     let points = levels.iter().flat_map(|l| if let Level::Lane(l, _) = l { l.points.as_slice() } else { &[] });
     let open = |at: Samples| soundcraft_dsp::db_to_gain(levels.iter().map(|l| l.at(at)).sum()) > 0.0;
     let last = range.end.saturating_sub(1).max(range.start);
-    open(range.start) || open(last) || points.map(|p| p.at).filter(|at| range.start < *at && *at < last).any(open)
+    open(range.start)
+        || open(last)
+        || points.flat_map(|p| [p.at.saturating_sub(1), p.at, p.at.saturating_add(1)]).filter(|at| range.start < *at && *at < last).any(open)
 }
 
 /// Calls `f(i, j, d0, d1)` for each stretch `i..=j` of the block at `pos` over which the sum of

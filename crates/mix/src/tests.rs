@@ -2827,6 +2827,22 @@ fn volume_lane(points: &[(i64, f32)]) -> soundcraft_model::AutomationLane {
     l
 }
 
+/// Two breakpoints at one sample make a lane jump. A lane is heard up to the jump, or from it, even when the other side
+/// is silent and both ends of the range are too.
+#[test]
+fn a_lane_that_opens_only_beside_a_jump_is_heard() {
+    use crate::automation::{Level, ever_opens};
+    let opens = |points: &[(i64, f32)]| {
+        let mut l = volume_lane(&[]);
+        l.points = points.iter().map(|&(at, value)| soundcraft_model::AutomationPoint { at, value }).collect();
+        ever_opens(&[Level::Lane(&l, 0.0)], Range::new(0, 1000))
+    };
+    let off = soundcraft_dsp::MIN_DB;
+    assert!(opens(&[(100, off), (200, 0.0), (200, off)]), "a fade in that is cut off");
+    assert!(opens(&[(100, off), (100, 0.0), (200, off)]), "a jump up at the first breakpoint, then a fade out");
+    assert!(!opens(&[(100, off), (200, off), (200, off)]));
+}
+
 /// Volume automation is read at every sample: a breakpoint acts on its own sample, and between
 /// breakpoints the gain follows the lane (linear in dB), whatever size the render blocks are. A
 /// 480-sample crossfade used to be resolved once per block, so it moved by up to a block and left
