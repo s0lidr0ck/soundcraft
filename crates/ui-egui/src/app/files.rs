@@ -77,10 +77,13 @@ impl SoundApp {
         }
     }
 
-    /// Says that autosave failed, once: a failure that stays is found again every frame.
+    /// Shows that autosave failed. Screen readers hear it once: a disk that stays unwritable fails again after every edit.
     fn say_autosave_failed(&mut self, e: impl std::fmt::Display) {
         let message = crate::localized_format!("Autosave failed: {e}", e = e);
-        if self.ui.status != message {
+        if self.autosave_failure_heard.as_ref() == Some(&message) {
+            self.ui.status = message;
+        } else {
+            self.autosave_failure_heard = Some(message.clone());
             self.ui.say(message);
         }
     }
@@ -97,8 +100,10 @@ impl SoundApp {
         self.queue_autosave(root.to_path_buf());
         let Some(w) = &self.autosaver else { return false };
         let written = w.flush();
-        if let Err(e) = &written {
-            self.say_autosave_failed(e);
+        match &written {
+            // It works again, so the next failure is news.
+            Ok(()) => self.autosave_failure_heard = None,
+            Err(e) => self.say_autosave_failed(e),
         }
         written.is_ok()
     }
