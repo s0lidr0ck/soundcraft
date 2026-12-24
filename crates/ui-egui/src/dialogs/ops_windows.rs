@@ -279,7 +279,7 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
             }
         }
     }
-    egui::Window::new(crate::localization::text("Beat Analysis"))
+    let shown = egui::Window::new(crate::localization::text("Beat Analysis"))
         .id(egui::Id::unique("Beat Analysis"))
         .open(&mut open)
         .default_size(vec2(360.0, 220.0))
@@ -320,6 +320,7 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
                 ui.label(egui::RichText::new(clip(s, 300)).small());
             }
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_beat_detective = open;
 }
 
@@ -345,7 +346,7 @@ fn tempo_ops(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    egui::Window::new(crate::localization::text("Tempo Operations"))
+    let shown = egui::Window::new(crate::localization::text("Tempo Operations"))
         .id(egui::Id::unique("Tempo Operations"))
         .open(&mut open)
         .default_size(vec2(360.0, 200.0))
@@ -377,6 +378,7 @@ fn tempo_ops(app: &mut SoundApp, ctx: &egui::Context) {
                 result_line(ui, &r);
             }
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_tempo_ops = open;
 }
 
@@ -387,7 +389,7 @@ fn time_ops(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    egui::Window::new(crate::localization::text("Time Operations"))
+    let shown = egui::Window::new(crate::localization::text("Time Operations"))
         .id(egui::Id::unique("Time Operations"))
         .open(&mut open)
         .default_size(vec2(360.0, 200.0))
@@ -433,6 +435,7 @@ fn time_ops(app: &mut SoundApp, ctx: &egui::Context) {
                 result_line(ui, &r);
             }
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_time_ops = open;
 }
 
@@ -441,7 +444,7 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    egui::Window::new(crate::localization::text("MIDI Operations"))
+    let shown = egui::Window::new(crate::localization::text("MIDI Operations"))
         .id(egui::Id::unique("MIDI Operations"))
         .open(&mut open)
         .default_size(vec2(360.0, 220.0))
@@ -485,6 +488,7 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
                 result_line(ui, &r);
             }
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_midi_ops = open;
 }
 
@@ -495,7 +499,7 @@ fn rtp(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let targets = app.engine.target_tracks();
     sync_rtp_form(&mut app.ops, app.engine.session(), targets, ctx.dragged_id().is_some());
-    egui::Window::new(crate::localization::text("MIDI Real-Time Properties"))
+    let shown = egui::Window::new(crate::localization::text("MIDI Real-Time Properties"))
         .id(egui::Id::unique("MIDI Real-Time Properties"))
         .open(&mut open)
         .default_size(vec2(340.0, 200.0))
@@ -525,6 +529,7 @@ fn rtp(app: &mut SoundApp, ctx: &egui::Context) {
                 }
             });
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_rtp = open;
 }
 
@@ -552,7 +557,7 @@ fn midi_track_offsets(app: &mut SoundApp, ctx: &egui::Context) {
     if app.ops.offset_drag.is_some_and(|(track, _)| rows.iter().all(|(id, ..)| *id != track)) {
         app.ops.forget_offset_drag();
     }
-    egui::Window::new(crate::localization::text("MIDI Track Offsets"))
+    let shown = egui::Window::new(crate::localization::text("MIDI Track Offsets"))
         .id(egui::Id::unique("MIDI Track Offsets"))
         .open(&mut open)
         .default_size(vec2(400.0, 260.0))
@@ -589,6 +594,7 @@ fn midi_track_offsets(app: &mut SoundApp, ctx: &egui::Context) {
                 });
             });
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_midi_offsets = open;
 }
 
