@@ -150,8 +150,14 @@ impl GuiLink {
             }
         }
         if g.created {
-            self.bring_forward(&mut g, vt);
-            return if g.visible { Ok(()) } else { Err("the plugin could not show its editor".into()) };
+            if self.bring_forward(&mut g, vt) {
+                return Ok(());
+            }
+            // The plugin would not hide or show it: a fresh one comes to the front all the same.
+            GuiLink::close_gui(&mut g);
+            if g.closing {
+                return Err("the editor is still closing".into());
+            }
         }
         let api = window_api().ok_or_else(|| "plugin editors are not supported on this platform".to_string())?;
         let (Some(supported), Some(create)) = (vt.is_api_supported, vt.create) else { return Err("incomplete clap.gui extension".into()) };
@@ -165,6 +171,7 @@ impl GuiLink {
         }
         self.host.gui_closed.store(false, Ordering::Relaxed);
         self.host.gui_destroyed.store(false, Ordering::Relaxed);
+        self.host.gui_hide.store(false, Ordering::Relaxed);
         // SAFETY: as above; no GUI exists yet.
         if !unsafe { create(g.plugin, api.as_ptr(), true) } {
             return Err("the plugin could not create its editor".into());
@@ -197,14 +204,22 @@ impl GuiLink {
     /// Shows a created editor that is hidden, or brings one that is on screen to the front. `show` is
     /// never called twice in a row: some plugins start their editor's thread in it, and then crash when
     /// the editor closes because only one of the two is stopped. A floating window belongs to the
-    /// plugin, so hiding it first is the only way to raise it. Main thread only.
-    fn bring_forward(&self, g: &mut GuiInner, vt: clap_plugin_gui) {
+    /// plugin, so hiding it first is the only way to raise it. False when the plugin would not do either.
+    /// Main thread only.
+    fn bring_forward(&self, g: &mut GuiInner, vt: clap_plugin_gui) -> bool {
         if g.visible
             && g.window.is_none()
             && let Some(hide) = vt.hide
         {
-            // SAFETY: live plugin with a created GUI; main thread. One that declines is still on screen.
-            g.visible = !unsafe { hide(g.plugin) };
+            // SAFETY: live plugin with a created GUI; main thread.
+            let hidden = unsafe { hide(g.plugin) };
+            // What the plugin asks for or reports from inside `hide` is this very hide.
+            self.host.gui_hide.store(false, Ordering::Relaxed);
+            if !hidden || self.host.gui_destroyed.load(Ordering::Relaxed) {
+                return false;
+            }
+            self.host.gui_closed.store(false, Ordering::Relaxed);
+            g.visible = false;
         }
         if !g.visible {
             g.visible = match vt.show {
@@ -218,6 +233,7 @@ impl GuiLink {
         if let Some(w) = &g.window {
             w.raise();
         }
+        g.visible
     }
 
     /// Embeds the editor in a host window of ours (plugins that offer no floating editor).
@@ -225,6 +241,7 @@ impl GuiLink {
         let (Some(create), Some(set_parent)) = (vt.create, vt.set_parent) else { return Err("incomplete clap.gui extension".into()) };
         self.host.gui_closed.store(false, Ordering::Relaxed);
         self.host.gui_destroyed.store(false, Ordering::Relaxed);
+        self.host.gui_hide.store(false, Ordering::Relaxed);
         self.host.gui_resize.store(0, Ordering::Relaxed);
         // SAFETY: live plugin; `api` is a static NUL-terminated string; main thread; no GUI yet.
         if !unsafe { create(g.plugin, api.as_ptr(), false) } {
@@ -432,14 +449,16 @@ impl GuiLink {
                 self.host.gui_destroyed.store(false, Ordering::Relaxed);
                 GuiLink::close_gui(&mut g);
             } else if let Some(vt) = GuiLink::vt(&g) {
-                if self.host.gui_show.swap(false, Ordering::Relaxed) {
+                // A floating editor on screen is where the plugin wants it: hidden and shown again, it would
+                // blink for as long as a plugin asks each time its window comes up.
+                if self.host.gui_show.swap(false, Ordering::Relaxed) && (!g.visible || g.window.is_some()) {
                     self.bring_forward(&mut g, vt);
                 }
                 if self.host.gui_hide.swap(false, Ordering::Relaxed)
                     && let Some(f) = vt.hide
                 {
-                    // SAFETY: as above.
-                    g.visible = !unsafe { f(g.plugin) };
+                    // SAFETY: as above. One that declines may be hidden already.
+                    g.visible &= !unsafe { f(g.plugin) };
                 }
             }
         }
