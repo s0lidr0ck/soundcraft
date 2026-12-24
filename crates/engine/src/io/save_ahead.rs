@@ -6,7 +6,7 @@
 //! always does, on the session as it is by then, finds those files and only has the session file to
 //! write. A stop at any point before that leaves the session last saved as it was.
 
-use super::{LeftOut, PathBuf, Result, Session, SourceAudio, note_copied, plan_save, saved_copy, stamp, store_audio, sync_dir};
+use super::{LeftOut, PathBuf, Result, Session, SourceAudio, Storing, note_copied, plan_save, saved_copy, stamp, store_audio, sync_dir};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -17,7 +17,7 @@ pub(crate) struct Follow {
     /// Frames of the files done, and of the one being written.
     done: AtomicU64,
     at: AtomicU64,
-    /// The files the session, Undo and Redo name ([`super::named_files`]), as [`super::fold_case`] gives them.
+    /// The files the session, Undo and Redo name ([`super::files_named_anywhere`]), as [`super::fold_case`] gives them.
     named: std::collections::HashSet<String>,
 }
 
@@ -128,7 +128,9 @@ impl SaveAhead {
             self.follow.restart();
             self.follow.step(0).map_err(super::EngineError::Io)?;
             let mut left_out = LeftOut::default();
-            let stored = store_audio(&self.dir, stem, &self.session, sources, audio, Some(&mut left_out), Some(&self.follow))?;
+            // No name the session, Undo or Redo has is given away here, so nobody has to know the names used.
+            let mut how = Storing { named: &|name| self.follow.keeps(name), made: &mut |_, _| {}, follow: Some(&self.follow) };
+            let stored = store_audio(&self.dir, stem, &self.session, sources, audio, &mut how, Some(&mut left_out))?;
             if let Ok((name, _)) = stored {
                 // Its name too is on disk before a save may use it.
                 sync_dir(&self.dir);

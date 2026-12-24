@@ -339,10 +339,10 @@ impl DecodedImport {
         self.in_place.is_some()
     }
 
-    /// Whether it holds audio in memory that is long enough to play from disk, which [`decode_import_into`] converts.
-    pub fn held_long(&self) -> bool {
-        let channels = self.audio.buffer.channels.len() as u64;
-        !self.plays_original() && (self.frames() as u64).saturating_mul(channels) >= super::session::stream_min_samples()
+    /// Whether it holds audio in memory that is long enough to play from disk ([`decode_import_into`]
+    /// converts such a file).
+    pub fn long_in_memory(&self) -> bool {
+        soundcraft_mix::streamed(&self.audio).is_none() && !super::in_memory::is_short(&self.audio)
     }
 
     /// Frames at the session rate it was decoded for.
@@ -364,6 +364,8 @@ pub struct LargeImport {
     /// Set (from any thread) to stop a conversion: it stops within a block, removes the part
     /// written and fails as cancelled.
     pub cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// The files the session names in that folder, on disk or missing: none of them is a name for the new file.
+    pub named: std::collections::HashSet<String>,
 }
 
 impl LargeImport {
@@ -375,7 +377,8 @@ impl LargeImport {
             Some(d) => (d.to_path_buf(), false),
             None => (unsaved_dir?.to_path_buf(), true),
         };
-        Some(LargeImport { dir: dir.join("Audio Files"), owner_only, cancel: Arc::default() })
+        let named = super::named_files(e.session(), &dir);
+        Some(LargeImport { dir: dir.join("Audio Files"), owner_only, cancel: Arc::default(), named })
     }
 }
 
@@ -465,18 +468,21 @@ pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) ->
     WHOLE_READS.with(|n| n.set(n.get() + 1));
     let bytes = read_file(path)?;
     match (decode_in_memory(name, &bytes, rate), large) {
-        (Ok((info, audio)), _) => Ok(DecodedImport {
-            key,
-            rate,
-            metadata: metadata(&info, rate),
-            audio,
-            link: None,
-            #[cfg(any(unix, windows))]
-            copy: None,
-            converted: None,
-            in_place: None,
-            held,
-        }),
+        (Ok((info, audio)), _) => {
+            super::in_memory::note(&audio, &info, rate);
+            Ok(DecodedImport {
+                key,
+                rate,
+                metadata: metadata(&info, rate),
+                audio,
+                link: None,
+                #[cfg(any(unix, windows))]
+                copy: None,
+                converted: None,
+                in_place: None,
+                held,
+            })
+        }
         // It turned out longer than its header said: convert it after all.
         (Err(Decoded::TooLarge(_)), Some(large)) => {
             drop(bytes);
@@ -611,7 +617,9 @@ pub(super) fn metadata(info: &craft_audio::AudioInfo, rate: u32) -> (FileFormat,
 }
 
 fn decode_import_bytes(name: &str, bytes: &[u8], rate: u32) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>)> {
-    decode_in_memory(name, bytes, rate).map_err(EngineError::from)
+    let (info, audio) = decode_in_memory(name, bytes, rate)?;
+    super::in_memory::note(&audio, &info, rate);
+    Ok((info, audio))
 }
 
 fn decode_in_memory(name: &str, bytes: &[u8], rate: u32) -> std::result::Result<(craft_audio::AudioInfo, Arc<SourceAudio>), Decoded> {
@@ -686,12 +694,15 @@ fn length_at(path: &Path, rate: u32) -> Length {
     Length::Fits
 }
 
-/// A new file in `dir` named after `stem`, never one that exists already.
+/// A new file in `dir` named after `stem`, never one that exists already or is in `named`.
 #[cfg(not(target_arch = "wasm32"))]
-fn new_wav(dir: &Path, stem: &str) -> Result<(PathBuf, super::OpenFile)> {
+fn new_wav(dir: &Path, stem: &str, named: &std::collections::HashSet<String>) -> Result<(PathBuf, super::OpenFile)> {
     let stem = sanitize_name(stem);
     for n in 1..=10_000u32 {
         let path = if n == 1 { dir.join(format!("{stem}.wav")) } else { dir.join(format!("{stem}-{n}.wav")) };
+        if path.file_name().and_then(OsStr::to_str).is_some_and(|name| named.contains(&super::fold_case(name))) {
+            continue;
+        }
         if let Some(f) = super::create_new_file(&path)? {
             return Ok((path, f));
         }
@@ -724,7 +735,7 @@ impl WavSink {
             super::make_dir(&large.dir)?
         }
         let stem = Path::new(name).file_stem().and_then(OsStr::to_str).unwrap_or(name);
-        let (path, f) = new_wav(&large.dir, stem)?;
+        let (path, f) = new_wav(&large.dir, stem, &large.named)?;
         // 32-bit float, as the engine writes every other imported or in-memory audio: an integer
         // file clamps decoded audio that goes over full scale, which a short import keeps.
         let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
@@ -782,8 +793,8 @@ impl WavSink {
 /// within `hold` samples at `rate` (and [`import_limit`] at its own) it is kept in memory, and the
 /// result is what an in-memory decode gives; past that (or from the first block when `hold` is 0) everything is
 /// converted to `rate` and written to a WAV file in `large.dir`, never holding more than a few
-/// blocks, and the audio plays from that file (its path is returned). A failure or a cancel
-/// removes the part written.
+/// blocks, and the audio plays from that file (its path is returned). A failure, a cancel or a file
+/// that ends before its length removes the part written.
 #[cfg(not(target_arch = "wasm32"))]
 fn decode_streaming(
     path: &Path,
@@ -807,12 +818,16 @@ fn decode_streaming(
     let mut held: Vec<Vec<f32>> = Vec::new();
     let mut sink: Option<WavSink> = None;
     let (mut width, mut damaged) = (0usize, 0u64);
+    // The frames that the file held when it was opened and that are still to come. PCM alone says so exactly.
+    let pcm = matches!(info.container, craft_audio::Container::Wav | craft_audio::Container::Aiff) && info.codec == craft_audio::CodecId::Pcm;
+    let mut left = if pcm && dec.length_known() { info.frames } else { 0 };
     let cancelled = || large.cancel.load(std::sync::atomic::Ordering::Relaxed);
     let run = (|| -> Result<()> {
         while let Some(b) = dec.next_block().map_err(|e| io(e.to_string()))? {
             if cancelled() {
                 return Err(io(CANCELLED.into()));
             }
+            left = left.saturating_sub(b.frames() as u64);
             if width == 0 {
                 if b.channels.is_empty() {
                     continue;
@@ -846,6 +861,10 @@ fn decode_streaming(
                 s.push(&block).map_err(io)?;
             }
         }
+        // The length of a file whose drive went away can read as 0, which looks like the end of the audio.
+        if left > 0 {
+            return Err(io("the file ended early; check that its drive is still connected".into()));
+        }
         Ok(())
     })();
     info.damaged += damaged;
@@ -861,7 +880,9 @@ fn decode_streaming(
         if buf.frames() == 0 {
             return Err(io("no audio".into()));
         }
-        return Ok((info, Arc::new(SourceAudio::new(buf)), None));
+        let audio = Arc::new(SourceAudio::new(buf));
+        super::in_memory::note(&audio, &info, rate);
+        return Ok((info, audio, None));
     };
     let out = s.path.clone();
     // A cancel is checked up to the end: while the last of the file is written, and through the
@@ -1095,7 +1116,7 @@ mod tests {
     #[test]
     fn a_cancel_stops_a_spill_between_chunks() {
         let dir = std::env::temp_dir().join(format!("sc-spill-cancel-{}", std::process::id()));
-        let large = LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Arc::default() };
+        let large = LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Arc::default(), named: Default::default() };
         let mut sink = WavSink::create(&large, "held.flac", 48_000, 48_000, 1).unwrap();
         let held = vec![vec![0.0f32; 10_000]];
         assert!(sink.push_chunked(&held, &large.cancel).is_ok());
