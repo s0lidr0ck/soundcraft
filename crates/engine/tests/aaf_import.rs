@@ -1981,10 +1981,124 @@ fn the_embedded_preview_counts_only_the_sources_its_sound_edits_use() {
     assert_eq!(p["sources"].as_u64(), Some(sound.len() as u64), "{p}");
 }
 
+/// A song with sound inside the AAF, in a WAV, in an MXF recording and, on its last track, both inside and in the WAV.
+fn mixed_storage() -> DocAaf {
+    use craft_aaf::model::{CItem, CKind, CTrack, CTransition, Document, Gain};
+    use craft_aaf::time::{FrameRate, Tick};
+    let f = DocAaf::new();
+    let mut take = f.source("Take.mxf", 1, false);
+    std::fs::remove_file(f.dir.join("Take.mxf")).unwrap();
+    take.length = Tick::from_units(96_000, 48000);
+    let sources = vec![f.source("Inside", 96_000, true), f.source("Beside.wav", 96_000, false), take];
+    let track = |n: u32, name: &str, items| CTrack { kind: CKind::Sound, name: name.into(), number: n, channels: 1, items };
+    let dissolve = CItem::Transition(CTransition { len: Tick::from_units(4, 25), cut: Tick::from_units(2, 25), effect: String::new() });
+    let mut c = sound_composition("Mixed storage", FrameRate::FPS_25, vec![cut(0, 4800, 10)]);
+    c.tracks.extend([
+        track(2, "Wav", vec![CItem::Filler(Tick::from_units(5, 25)), with_gain(cut(1, 9600, 10), Gain::Constant(0.5))]),
+        track(3, "Mxf", vec![cut(2, 19_200, 10)]),
+        track(4, "Both", vec![cut(0, 0, 10), dissolve, cut(1, 9600, 10), cut(0, 24_000, 5)]),
+    ]);
+    f.write(&Document { compositions: vec![c], sources, ..Default::default() });
+    f
+}
+
+/// A song that has some of its audio inside the AAF and some in separate files comes in whole: each clip at its place,
+/// with its handles, gain and fades, also where one track has both. The MXF recording stays linked.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_song_with_audio_inside_and_beside_the_aaf_brings_in_every_track() {
+    use craft_media::mxf::{OpAtomPcm, PackageIds, Umid, write_opatom_pcm};
+    let f = mixed_storage();
+    let named = craft_aaf::aaf::read_with_file_references(&std::fs::read(f.path()).unwrap(), &Default::default(), &mut Default::default()).unwrap();
+    let at = named.document.sources.iter().position(|s| s.name.starts_with("Take")).unwrap();
+    let ids = PackageIds { file: Umid(named.file_references[&at].file_package_umid), ..PackageIds::from_seed("mixed", "take") };
+    let opts = OpAtomPcm { sample_rate: 48000, bits: 24, channels: 1, edit_rate: None, ids, timecode: None };
+    std::fs::write(f.dir.join("Take.mxf"), write_opatom_pcm(&opts, &vec![-2_097_152; 96_000]).unwrap()).unwrap();
+
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    let tracks = p["tracks"].as_array().unwrap();
+    assert!(tracks.iter().all(|t| t["importable"] == json!(true)), "{p}");
+    assert_eq!(tracks[3]["storage"], json!({"embedded": 2, "wav": 1, "mxf": 0, "offline": 0}), "{p}");
+    let report = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0, 1, 2, 3]})).unwrap();
+    assert_eq!((&report["linked"], &report["offline"], &report["sources"]), (&json!(1), &json!([]), &json!(3)), "{report}");
+    assert!(report["warnings"].to_string().contains("Clips of Both: 2 inside the AAF, 1 in WAV files"), "{report}");
+
+    let s = e.session();
+    let clips = |t: usize| s.tracks[t].clips().iter().map(|c| (c.start, c.length, c.source_offset())).collect::<Vec<_>>();
+    assert_eq!(clips(0), [(0, 19_200, 4800)]);
+    assert_eq!(clips(1), [(9600, 19_200, 9600)]);
+    assert_eq!(clips(2), [(0, 19_200, 19_200)]);
+    assert_eq!(clips(3), [(0, 19_200, 0), (11_520, 19_200, 9600), (30_720, 9600, 24_000)]);
+    let both = s.tracks[3].clips();
+    assert_eq!((both[0].fade_out.len, both[1].fade_in.len), (7680, 7680), "the crossfade goes from one to the other");
+    assert!((s.tracks[1].clips()[0].gain_db + 6.02).abs() < 0.01);
+    // What each clip plays: the sound inside counts up, the WAV holds 0.25 and the recording -0.25.
+    let first = |t: usize, c: usize| {
+        let clip = &s.tracks[t].clips()[c];
+        s.pool.get(clip.source().unwrap()).unwrap().buffer.channels[0][clip.source_offset() as usize]
+    };
+    assert!((first(0, 0) - 4800.0 / 32768.0).abs() < 1e-3 && (first(3, 2) - 24_000.0 / 32768.0).abs() < 1e-3);
+    assert!((first(1, 0) - 0.25).abs() < 1e-3 && first(1, 0) == first(3, 1) && (first(2, 0) + 0.25).abs() < 1e-3);
+}
+
+/// A file that isn't there never holds back the tracks whose audio is inside the AAF: its clips stay, say so, and play once
+/// it is back.
+#[test]
+fn missing_files_never_hold_back_the_audio_inside_the_aaf() {
+    let f = mixed_storage();
+    let (wav, away) = (f.dir.join("Beside.wav"), f.dir.join("Away.wav"));
+    std::fs::rename(&wav, &away).unwrap();
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    let tracks = p["tracks"].as_array().unwrap();
+    let state: Vec<_> = tracks.iter().map(|t| (t["importable"] == json!(true), t["storage"]["offline"].as_u64())).collect();
+    assert_eq!(state, [(true, Some(0)), (true, Some(1)), (true, Some(1)), (true, Some(1))], "{p}");
+    let report = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0, 1, 2, 3]})).unwrap();
+    assert_eq!(report["offline"].as_array().unwrap().len(), 2, "{report}");
+    let s = e.session();
+    assert_eq!(s.tracks.iter().map(|t| t.clips().len()).collect::<Vec<_>>(), [1, 1, 1, 3]);
+    let there = |s: &Session, t: usize, c: usize| s.pool.contains(s.tracks[t].clips()[c].source().unwrap());
+    assert!(there(s, 0, 0) && there(s, 3, 0) && !there(s, 3, 1) && !there(s, 2, 0));
+
+    std::fs::create_dir(f.dir.join("Saved")).unwrap();
+    let session = json!({"path": f.dir.join("Saved").join("Song.scraft")});
+    e.execute("session.save", &session).unwrap();
+    std::fs::rename(&away, &wav).unwrap();
+    let mut back = Engine::default();
+    let opened = back.execute("session.open", &session).unwrap();
+    assert!(there(back.session(), 1, 0) && there(back.session(), 3, 1), "{opened}");
+}
+
+/// Two tracks that each mean one channel of a stereo WAV don't come in as the whole file twice. The rest does.
+#[test]
+fn one_channel_of_a_separate_stereo_file_is_not_taken_for_the_whole_file() {
+    use craft_aaf::model::{CKind, CTrack, Document};
+    use craft_aaf::time::FrameRate;
+    let f = DocAaf::new();
+    let pair = [0, 1].map(|channel| {
+        let mut s = f.source("Pair.wav", 48_000, false);
+        (s.channel, s.file_channels) = (Some(channel), 2);
+        s
+    });
+    let audio = AudioBuffer { sample_rate: 48000, channels: vec![vec![0.25; 48_000], vec![-0.25; 48_000]] };
+    let options = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int16);
+    std::fs::write(f.dir.join("Pair.wav"), craft_audio::encode(&audio, &options).unwrap()).unwrap();
+    let mut c = sound_composition("Pair", FrameRate::FPS_25, vec![cut(0, 0, 10)]);
+    for (n, name) in [(1, "Left"), (2, "Right")] {
+        c.tracks.push(CTrack { kind: CKind::Sound, name: name.into(), number: n + 1, channels: 1, items: vec![cut(n as usize, 0, 10)] });
+    }
+    let [left, right] = pair;
+    f.write(&Document { compositions: vec![c], sources: vec![f.source("Inside", 48_000, true), left, right], ..Default::default() });
+    let p = Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    let importable: Vec<_> = p["tracks"].as_array().unwrap().iter().map(|t| t["importable"] == json!(true)).collect();
+    assert_eq!(importable, [true, false, false], "{p}");
+}
+
 /// The embedded preview flags each sound track the import would refuse, with the import's own
 /// reason, from the file's metadata, and the supported track stays importable on its own. The
-/// generated tracks: a supported edit; a nested composition of several edits; an external WAV in a
-/// composition that otherwise embeds its audio; an embedded source at a sample rate that can't be
+/// generated tracks: a supported edit; a nested composition of several edits; a separate WAV that isn't
+/// as long as the AAF says; an embedded source at a sample rate that can't be
 /// converted; mono and stereo sources on one track.
 #[test]
 fn the_embedded_preview_flags_the_tracks_the_import_refuses_and_keeps_the_rest_importable() {
@@ -1998,7 +2112,9 @@ fn the_embedded_preview_flags_the_tracks_the_import_refuses_and_keeps_the_rest_i
     let mut stereo = f.source("Stereo", 48000, true);
     (stereo.channels, stereo.file_channels) = (2, 2);
     stereo.embedded = Some((0..2 * 48000).flat_map(|n| (n as i16).to_le_bytes()).collect());
-    let sources = vec![f.source("Embedded", 48000, true), nested, f.source("External.wav", 48000, false), other_rate, stereo];
+    let mut external = f.source("External.wav", 48000, false);
+    external.length = Tick::from_units(24000, 48000);
+    let sources = vec![f.source("Embedded", 48000, true), nested, external, other_rate, stereo];
     let track = |n: u32, items| CTrack { kind: CKind::Sound, name: format!("A{n}"), number: n, channels: 1, items };
     let mut c = sound_composition("Mixed", FrameRate::FPS_25, vec![cut(0, 0, 10)]);
     c.tracks.extend([
@@ -2017,7 +2133,7 @@ fn the_embedded_preview_flags_the_tracks_the_import_refuses_and_keeps_the_rest_i
     assert_eq!(tracks[0]["importable"], json!(true), "{p}");
     assert!(tracks[0].get("problem").is_none(), "{p}");
     let warnings: Vec<_> = p["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    let expected = ["nested sequence", "requires supported embedded PCM", "can't be converted", "mixed channel layouts"];
+    let expected = ["nested sequence", "lengths differ", "can't be converted", "mixed channel layouts"];
     for (t, reason) in tracks[1..].iter().zip(expected) {
         assert_eq!(t["importable"], json!(false), "{t}");
         let problem = t["problem"].as_str().unwrap();
