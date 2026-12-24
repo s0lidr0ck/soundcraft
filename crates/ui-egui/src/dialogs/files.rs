@@ -1,7 +1,8 @@
 use super::{Dialog, SoundApp, Value, json};
 
 /// When `id` would close a session with unsaved changes, ask first; true when the question is
-/// open instead. A take in progress is stopped first, so it counts as a change.
+/// open instead. A take in progress is stopped first, so it counts as a change, as does what was last
+/// changed in a plugin's own window.
 pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     if !matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit" | OPEN_PENDING)
         || soundcraft_engine::find_command(id).is_some_and(|c| (c.enabled)(&app.engine).is_err())
@@ -12,6 +13,19 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
         app.stop_play_unasked();
     }
     if !app.engine.is_dirty() {
+        // An insert edit an export held back, or one not polled yet, reaches the session first.
+        app.editor_poll_due = true;
+        app.apply_editor_edits();
+    }
+    if !app.engine.is_dirty() && (app.has_unsaved_changes() || !app.unstored_plugins.is_empty()) {
+        // A plugin changed in its own window: the session takes that change now. One that can't be read is asked about.
+        // (Another plugin that can't be read but reported no change isn't a reason to ask.)
+        app.capture_plugin_states();
+        if app.unstored_plugins.is_empty() && !app.engine.is_dirty() {
+            app.editor_states.clear();
+            return false;
+        }
+    } else if !app.engine.is_dirty() {
         return false;
     }
     app.dialogs.set(Dialog::SaveChanges { then: (id.into(), params.clone()) });
