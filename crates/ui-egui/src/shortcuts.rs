@@ -1276,6 +1276,11 @@ pub(crate) fn deletes_notes(Press { key, mods, .. }: Press, mac: bool) -> bool {
     mods.is_none() && matches!(key, Key::Delete | Key::Backspace) && rebound_for(key, mods, mac).is_none_or(|id| id == "edit.clear")
 }
 
+/// Whether a press adds a note after the focused one: plain Enter, unless the person gave it to a command.
+pub(crate) fn adds_note(press: Press, mac: bool) -> bool {
+    press.mods.is_none() && press.key == Key::Enter && !given_to_command(press, mac)
+}
+
 /// Whether the person gave these keys to a command. They run only that then, and the MIDI editor leaves them.
 fn given_to_command(Press { key, physical, mods }: Press, mac: bool) -> bool {
     rebound_for(rebound_key(key, physical, mods, mac), mods, mac).is_some()

@@ -5,7 +5,7 @@
 //! published, each with its place in the whole clip, so a clip of thousands of notes costs no more than a short one.
 use super::{MidiEditorState, ROW_H, Roll, announce};
 use crate::SoundApp;
-use crate::shortcuts::pressed_for_itself;
+use crate::shortcuts::{Press, adds_note, pressed_for_itself};
 use crate::theme::Tokens;
 use egui::accesskit::{self, Action};
 use egui::{EventFilter, Id, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui};
@@ -36,6 +36,9 @@ pub(super) fn roll_id(ui: &Ui, clip: ClipId) -> Id {
 fn note_id(ui: &Ui, clip: ClipId, index: usize) -> Id {
     ui.scope_id().with(("roll_note", clip.0, index))
 }
+
+/// How far one press changes the velocity.
+const VELOCITY_STEP: i64 = 5;
 
 /// The arrows edit and step through notes; Tab and Escape leave the roll.
 const KEPT_KEYS: EventFilter = EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: false };
@@ -181,12 +184,12 @@ fn note_words(s: &Session, base_tick: i64, n: &Note) -> String {
     )
 }
 
-/// The keys of the focused roll, for the header and for screen readers.
+/// The keys of the focused roll, for the header and for screen readers. The edits come first: a narrow header cuts the end off.
 pub(super) fn key_help(ctx: &egui::Context) -> String {
     let mac = ctx.os().is_mac();
     let key = |k| crate::shortcuts::display_shortcut(k, mac);
     crate::localized_format!(
-        "{left} / {right} / Home / End: go to a note, Shift: select more · {all}: select all · arrows: move · Delete: remove",
+        "arrows: move · Enter: add a note after it · Page Up / Page Down: velocity · Delete: remove · {left} / {right} / Home / End: go to a note, Shift: select more · {all}: select all",
         left = key("Cmd+Left"),
         right = key("Cmd+Right"),
         all = key("Cmd+A")
@@ -200,6 +203,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, clip: ClipId, 
         if ui.memory(|m| m.has_focus(roll_id(ui, clip))) {
             outline(ui.painter(), g.roll.shrink(5.0));
         }
+        ui.ctx().accesskit_node_builder(roll_id(ui, clip), |node| node.set_description(crate::localization::text("Enter: add a note")));
         return;
     };
     let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("roll_notes", clip.0)).max_rect(g.roll));
@@ -302,11 +306,103 @@ fn step(ui: &Ui, current: usize, last: usize) -> Option<(usize, bool)> {
     })
 }
 
-/// The keys of the focused roll: go to a note and select it (with Shift, add it to the selection), select all, move and
-/// delete. An edit is announced, since the note it changed may be spoken only when the focus reaches it.
+/// The velocity step Page Up or Page Down asks for. Alt with the arrows is taken: Previous and Next Pattern, and the notes' ends.
+fn velocity_pressed(ui: &Ui) -> Option<i64> {
+    let mac = ui.ctx().os().is_mac();
+    ui.input(|i| {
+        let press = |key| pressed_for_itself(i, key, mac, |m| m.is_none()).is_some();
+        if press(Key::PageUp) { Some(VELOCITY_STEP) } else { press(Key::PageDown).then_some(-VELOCITY_STEP) }
+    })
+}
+
+/// Whether a key that adds a note was pressed. A held one counts once, or it would fill the clip with notes.
+fn add_pressed(ui: &Ui) -> bool {
+    let mac = ui.ctx().os().is_mac();
+    ui.input(|i| i.events.iter().filter_map(Press::of).any(|(press, repeat)| !repeat && adds_note(press, mac)))
+}
+
+/// The first grid line at or after `tick`.
+fn grid_line_after(tick: i64, grid: i64) -> i64 {
+    let grid = grid.max(1);
+    let over = tick.rem_euclid(grid);
+    if over == 0 { tick } else { tick.saturating_add(grid - over) }
+}
+
+/// The note Enter adds: like the current one, on the first grid line after it where no note of its pitch sounds.
+/// `None` when that is past the clip's end.
+fn note_after(g: &Roll<'_>, current: &Note) -> Option<Note> {
+    let end = |n: &Note| n.start.saturating_add(n.length);
+    let mut start = grid_line_after(end(current), g.grid_ticks);
+    // In order of their starts, so one pass finds the gap.
+    for n in g.sequence.notes.iter().filter(|n| (n.pitch, n.channel) == (current.pitch, current.channel)) {
+        if n.start < start.saturating_add(current.length) && end(n) > start {
+            start = grid_line_after(end(n), g.grid_ticks);
+        }
+    }
+    let room = g.len_ticks.saturating_sub(start);
+    (room > 0).then(|| Note { start, length: current.length.min(room), ..*current })
+}
+
+/// The first note of an empty clip: at the insertion point when that is in the clip, else at its start, on the piano key
+/// the keyboard chose last.
+fn first_note(app: &SoundApp, g: &Roll<'_>, base_tick: i64) -> Note {
+    let s = app.engine.session();
+    let at = s.tempo.samples_to_ticks(s.edit.selection.start, s.sample_rate).saturating_sub(base_tick);
+    let grid = g.grid_ticks.max(1);
+    let start = if (0..g.len_ticks).contains(&at) { at - at % grid } else { 0 };
+    Note { pitch: app.midi.key.unwrap_or(60), velocity: 100, release_velocity: 64, channel: 0, start, length: grid.min(g.len_ticks - start) }
+}
+
+/// Add `note`, go to it and select it.
+fn add_note(app: &mut SoundApp, g: &Roll<'_>, clip: ClipId, base_tick: i64, note: Note) {
+    let added = app.run_note_edit(
+        "midi.note_add",
+        json!({"clip": clip.0, "pitch": note.pitch, "start_ticks": note.start, "length_ticks": note.length, "velocity": note.velocity, "channel": note.channel}),
+    );
+    let at = match added {
+        Ok(reply) => reply["index"].as_u64().and_then(|i| usize::try_from(i).ok()).unwrap_or(0),
+        Err(e) => return announce(app, e),
+    };
+    app.midi.seen_notes = super::clip_notes(app.engine.session(), clip).unwrap_or_default().to_vec();
+    app.midi.note_cursor = at;
+    app.midi.selected = vec![at];
+    reveal(&mut app.midi.scroll, g, note.pitch);
+    let words = crate::localized_format!("Note added: {note}", note = note_words(app.engine.session(), base_tick, &note));
+    announce(app, words);
+}
+
+/// Change the velocity of the edited notes by `add`, and say the current one's.
+fn change_velocity(app: &mut SoundApp, g: &Roll<'_>, clip: ClipId, base_tick: i64, add: i64) {
+    let notes = &g.sequence.notes;
+    let edited = app.midi.edited_notes(notes.len());
+    // At the end of the range nothing changes: no command, so no empty undo step.
+    let changes = |n: &Note| (i64::from(n.velocity) + add).clamp(1, 127) != i64::from(n.velocity);
+    if edited.iter().filter_map(|&i| notes.get(i)).any(changes) {
+        let reply = match app.run_note_edit("midi.notes_velocity", json!({"clip": clip.0, "indices": edited, "add": add})) {
+            Ok(reply) => reply,
+            Err(e) => return announce(app, e),
+        };
+        // Notes stored out of order are sorted by this.
+        app.midi.follow_moves(&reply);
+        app.midi.seen_notes = super::clip_notes(app.engine.session(), clip).unwrap_or_default().to_vec();
+    }
+    let Some(n) = app.midi.seen_notes.get(app.midi.note_cursor).copied() else { return };
+    let words = note_words(app.engine.session(), base_tick, &n);
+    let words =
+        if edited.len() > 1 { crate::localized_format!("Velocity changed, notes: {n}. {note}", n = edited.len(), note = words) } else { words };
+    announce(app, words);
+}
+
+/// The keys of the focused roll: go to a note and select it (with Shift, add it to the selection), select all, add a note,
+/// move, change the velocity and delete. An edit is announced, since the note it changed may be spoken only when the focus reaches it.
 pub(super) fn keys(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, clip: ClipId, base_tick: i64) {
     let notes = &g.sequence.notes;
-    let Some(current) = app.midi.current_note(notes.len()) else { return };
+    let Some(current) = app.midi.current_note(notes.len()) else {
+        if app.midi.drag.is_none() && add_pressed(ui) {
+            add_note(app, g, clip, base_tick, first_note(app, g, base_tick));
+        }
+        return;
+    };
     if let Some((next, extend)) = step(ui, current, notes.len() - 1) {
         if !extend {
             app.midi.selected.clear();
@@ -357,6 +453,17 @@ pub(super) fn keys(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, clip: ClipId, base
         if let Some(words) = words {
             let words = if edited.len() > 1 { crate::localized_format!("Notes moved: {n}. {note}", n = edited.len(), note = words) } else { words };
             announce(app, words);
+        }
+        return;
+    }
+    if let Some(add) = velocity_pressed(ui) {
+        change_velocity(app, g, clip, base_tick, add);
+        return;
+    }
+    if add_pressed(ui) {
+        match note_after(g, &notes[current]) {
+            Some(note) => add_note(app, g, clip, base_tick, note),
+            None => announce(app, crate::localization::text("No room for another note before the clip's end").to_owned()),
         }
         return;
     }
