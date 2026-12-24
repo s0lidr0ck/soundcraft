@@ -606,6 +606,9 @@ pub struct SoundApp {
     recorder_failed: bool,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
+    /// What the status line was told when the audio output or input stopped, until the devices are
+    /// opened again. MIDI news leaves the line alone while it still says this.
+    audio_problem: Option<String>,
     /// Key presses of this pass that wait for the panels (`shortcuts::run_after_panels`).
     presses_after_panels: Vec<shortcuts::Press>,
     /// No frame has looked for the output device's answer yet: the status line may hold notices

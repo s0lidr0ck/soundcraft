@@ -172,9 +172,14 @@ impl SoundApp {
     }
 
     /// Tell the user on the status line about MIDI input devices that went away or came back: a
-    /// keyboard knocked out mid-take goes silent, and this says why.
+    /// keyboard knocked out mid-take goes silent, and this says why. An audio interface with MIDI
+    /// ports takes both away: what the line says about the audio, and how to get it back, then
+    /// stays, and the MIDI news is in the log only.
     fn say_midi_news(&mut self) {
         let Some(news) = self.midi_inputs.as_mut().map(MidiInputs::take_news).filter(|n| !n.is_empty()) else { return };
+        if self.audio_problem.as_ref().is_some_and(|said| *said == self.ui.status) {
+            return;
+        }
         let quoted = |names: &[String]| names.iter().map(|n| format!("“{n}”")).collect::<Vec<_>>().join(", ");
         let mut said = Vec::new();
         match news.gone.len() {
@@ -342,10 +347,35 @@ fn midi_take_problem(gaps: usize, uncollected: u64, confirmed: bool) -> Option<S
 
 #[cfg(test)]
 mod tests {
+    use super::{MidiInputs, SoundApp};
     use super::{
         MidiPass, MidiTakeEvent, PassStop, Range, Samples, midi_pass_waits, midi_take_problem, midi_take_span, pass_stop, pass_with_known_stop,
         span_keeping_captured,
     };
+
+    /// An interface with MIDI ports is unplugged while recording: its MIDI port goes up to 2 s after
+    /// the audio, and that must not hide that the recording stopped.
+    #[test]
+    fn midi_news_leaves_what_the_line_says_about_the_audio() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Interface".into()]));
+        let scan = |app: &mut SoundApp, ports: &[&str]| {
+            let m = app.midi_inputs.as_mut().unwrap();
+            m.set_port_names(ports.iter().map(|p| (*p).to_string()).collect());
+            m.rescan();
+            app.service_midi(0.0);
+            app.ui.status.clone()
+        };
+        app.say_audio_problem("the audio stopped".into());
+        assert_eq!(scan(&mut app, &[]), "the audio stopped");
+        assert_eq!(scan(&mut app, &["Interface"]), "the audio stopped", "the audio still waits for Reconnect");
+        // Anything else on the line is replaced, and so is the audio message once the devices are open again.
+        app.ui.status = "Saved".into();
+        assert!(scan(&mut app, &[]).contains("disconnected"));
+        app.say_audio_problem("the audio stopped".into());
+        app.set_player(None);
+        assert!(scan(&mut app, &["Interface"]).contains("connected again"));
+    }
 
     #[test]
     fn the_stop_of_a_loop_pass_is_not_used_when_entries_of_the_take_went_missing() {
