@@ -183,7 +183,9 @@ fn detached_exports_keep_the_current_file_gateway_authority() {
 }
 #[test]
 fn document_freeze_edits_the_active_track_without_consulting_stale_export_capture() {
-    let (mut app, track) = fixture();
+    // Freeze renders the track, so it needs one with sound and only plugins that are there.
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let track = app.engine.session().tracks.iter().find(|t| t.name == "Kick").unwrap().id;
     app.captured_states_for_test = Some(vec![(TrackId(u64::MAX), 0, b"stale export state".to_vec())]);
     let original = app.engine.session_arc();
     let revision = app.engine.revision;
@@ -193,7 +195,7 @@ fn document_freeze_edits_the_active_track_without_consulting_stale_export_captur
     assert!(app.engine.revision > revision);
     assert!(app.engine.undo());
     assert!(!app.engine.session().track(track).unwrap().frozen);
-    assert_eq!(app.engine.session().track(track).unwrap().mixer.inserts[0].as_ref().unwrap().state_bytes().unwrap(), b"stored insert");
+    assert_eq!(app.engine.session().track(track), original.track(track));
 }
 
 #[test]
