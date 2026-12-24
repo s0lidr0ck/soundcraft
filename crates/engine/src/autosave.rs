@@ -1100,7 +1100,9 @@ mod tests {
     }
 
     /// A folder saved in before can be one that full paths aren't followed into (a network share other
-    /// than the origin's; here a reserved device name). Its audio comes back all the same.
+    /// than the origin's; here a reserved device name). Its audio comes back all the same. Windows makes
+    /// no folder of that name.
+    #[cfg(not(windows))]
     #[test]
     fn a_session_undone_to_a_folder_full_paths_are_refused_for_keeps_its_audio() {
         let dir = Gone(folder("autosave-undone-refused"));
