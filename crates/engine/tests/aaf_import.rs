@@ -537,6 +537,45 @@ fn a_missing_wav_keeps_its_clips_and_plays_once_it_is_back() {
     assert!(err.contains("outside the media folder"), "{err}");
 }
 
+/// A WAV missing from the AAF's audio folder plays again once it is put back there, whether the AAF names that
+/// folder or it is the one named after the AAF.
+#[test]
+fn a_wav_missing_from_the_aafs_audio_folder_plays_once_it_is_back_there() {
+    use craft_aaf::model::{CKind, CTrack, Document};
+    use craft_aaf::time::FrameRate;
+    for (name, by_locator) in [("Song Audio Files", true), ("Doc Audio Files", false)] {
+        let f = DocAaf::new();
+        let folder = f.dir.join(name);
+        std::fs::create_dir(&folder).unwrap();
+        let sources = ["Drums.wav", "Vocal.wav"].map(|wav| {
+            let mut source = f.source(wav, 96000, false);
+            std::fs::rename(f.dir.join(wav), folder.join(wav)).unwrap();
+            if by_locator {
+                source.path = Some(folder.join(wav).display().to_string());
+            }
+            source
+        });
+        let mut c = sound_composition("Song", FrameRate::FPS_25, vec![cut(0, 0, 25)]);
+        c.tracks.push(CTrack { kind: CKind::Sound, name: "Vocal".into(), number: 2, channels: 1, items: vec![cut(1, 0, 25)] });
+        f.write(&Document { compositions: vec![c], sources: sources.into(), ..Default::default() });
+        let (vocal, away) = (folder.join("Vocal.wav"), f.dir.join("Away.wav"));
+        std::fs::rename(&vocal, &away).unwrap();
+
+        let mut e = Engine::default();
+        let preview = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+        let report = e.execute("file.import_aaf", &json!({"plan": preview["plan"], "media_dir": f.dir, "selected": [0, 1]})).unwrap();
+        assert_eq!(report["offline"].as_array().unwrap().len(), 1, "{report}");
+        std::fs::create_dir(f.dir.join("Saved")).unwrap();
+        let session = json!({"path": f.dir.join("Saved").join("Song.scraft")});
+        e.execute("session.save", &session).unwrap();
+        std::fs::rename(&away, &vocal).unwrap();
+        let mut back = Engine::default();
+        let opened = back.execute("session.open", &session).unwrap();
+        let source = back.session().tracks[1].clips()[0].source().unwrap();
+        assert!(back.session().pool.contains(source), "{name}: {opened}");
+    }
+}
+
 /// A missing WAV at another rate than the song's keeps its clips too, says nothing about the song's
 /// rate, and is converted once it is back.
 #[test]

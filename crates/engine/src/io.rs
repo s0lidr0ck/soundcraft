@@ -4688,15 +4688,18 @@ impl soundcraft_interchange::aaf::MediaResolver for BesideAaf {
         // The folder the locator names comes first: a file of the same name beside the AAF is another one.
         // Off Windows a backslash can be part of a folder's name, so the whole name between slashes is tried before its end.
         let folders = locator.to_str().map(|text| [text.rsplit('/').nth(1), text.rsplit(['/', '\\']).nth(1)]);
+        // Where a file found nowhere belongs: in the first of these folders that is there.
+        let mut belongs = None;
         if let Some(mut folder) = folders.into_iter().flatten().flatten().find_map(|name| self.folder(name)) {
             match folder.resolve(locator) {
-                Err(MediaError::Missing(_)) => {}
+                Err(MediaError::Missing(there)) => belongs = Some(there),
                 found => return found,
             }
         }
         match chosen.resolve(locator) {
             Err(MediaError::Missing(path)) => match self.folder(after_aaf).map(|mut folder| folder.resolve(locator)) {
-                None | Some(Err(MediaError::Missing(_))) => Err(MediaError::Missing(path)),
+                None => Err(MediaError::Missing(belongs.unwrap_or(path))),
+                Some(Err(MediaError::Missing(there))) => Err(MediaError::Missing(belongs.unwrap_or(there))),
                 Some(found) => found,
             },
             found => found,
