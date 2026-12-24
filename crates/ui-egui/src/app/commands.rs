@@ -251,6 +251,12 @@ impl SoundApp {
             "edit.redo" => Some("redone"),
             _ => None,
         };
+        let history_label = match id {
+            "edit.undo" => self.engine.undo_label(),
+            "edit.redo" => self.engine.redo_label(),
+            _ => None,
+        }
+        .map(str::to_owned);
         let send_history = history_result.map(|result| (result, self.engine.session_arc()));
         // A send moved or copied onto a used slot can change that slot's pre/post: announce it as
         // Undo and Redo of the same move do.
@@ -276,6 +282,14 @@ impl SoundApp {
                 if let Some((result, before)) = send_history
                     && v[result] == true
                 {
+                    // The message on show can be about the step that just went (#1822).
+                    if let Some(step) = history_label.as_deref().map(crate::localization::text) {
+                        self.ui.say(if id == "edit.undo" {
+                            crate::localized_format!("Undid {step}", step = step)
+                        } else {
+                            crate::localized_format!("Redid {step}", step = step)
+                        });
+                    }
                     self.queue_restored_send_pre_fader(&before);
                     self.announce_restored_group_suspension(&before);
                 }

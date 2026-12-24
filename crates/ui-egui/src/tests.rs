@@ -3934,3 +3934,17 @@ fn exporting_tracks_as_a_session_stores_the_plugins_settings_first() {
     assert_eq!(cutoff(&part), Some(440.0));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The status line stops describing a step once Undo takes it back, and names the step instead (#1822).
+#[test]
+fn undo_and_redo_replace_the_status_message() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"kind": "audio"})).unwrap();
+    let step = app.engine.undo_label().unwrap().to_owned();
+    app.ui.status = "Recorded 1 clip(s)".into();
+    app.run("edit.undo", json!({})).unwrap();
+    let undone = app.ui.status.clone();
+    assert!(undone.contains(&step) && !undone.contains("Recorded"), "{undone}");
+    app.run("edit.redo", json!({})).unwrap();
+    assert!(app.ui.status.contains(&step) && app.ui.status != undone, "{}", app.ui.status);
+}
