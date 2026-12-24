@@ -527,6 +527,10 @@ fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool, here: Opti
         // Revealed, not only activated: a column collapsed to icons opens too.
         checked(workspace, |next| next.apply(Action::reveal(Panel::PluginSlot), false, permissions).map(drop))?;
     }
+    // Its heading says what the Mix window is narrowed to.
+    if !edit && app.mix_find.reveal && workspace.layout().panel_state(&Panel::Tracks) == PanelState::Open {
+        checked(workspace, |next| next.apply(Action::reveal(Panel::Tracks), false, permissions).map(drop))?;
+    }
     // Opened on request (the menu, Full browser) while a tab behind another: brought to the front.
     if app.plugin_browser.reveal && workspace.layout().panel_state(&Panel::PluginBrowser) == PanelState::Open {
         checked(workspace, |next| next.apply(Action::reveal(Panel::PluginBrowser), false, permissions).map(drop))?;
@@ -545,6 +549,17 @@ fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool, here: Opti
 fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bool, here: Option<egui::ViewportId>) {
     let layout = workspace.layout();
     app.ui.show_tracks_list = layout.contains(&Panel::Tracks);
+    // `sync` has opened a panel asked for by now, so one that isn't there was closed since.
+    app.mix_find.reveal &= app.ui.show_tracks_list;
+    if !edit {
+        app.mix_find.out_of_sight = layout.panel_state(&Panel::Tracks) != PanelState::Front;
+    }
+    // A picker that isn't drawn can't have the keyboard: the mark its last draw left must not hold Escape back.
+    let other = layout_shown(app, !edit).then(|| if edit { app.ui.mix_docking.layout() } else { app.ui.docking.layout() });
+    let in_front = |p: Panel| layout.panel_state(&p) == PanelState::Front || other.is_some_and(|l| l.panel_state(&p) == PanelState::Front);
+    let (browser, slot) = (in_front(Panel::PluginBrowser), in_front(Panel::PluginSlot));
+    app.plugin_browser.line_focused &= browser;
+    app.plugin_slot.item_focused &= slot;
     app.ui.show_memory_locations = layout.contains(&Panel::Memory);
     app.ui.show_undo_history = layout.contains(&Panel::History);
     // A plugin window put back by docking reads the marks again, as opening it from the menu does.
