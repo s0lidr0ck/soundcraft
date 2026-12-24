@@ -247,6 +247,7 @@ impl SoundApp {
         // automation that goes with it): a drag in progress drops nothing after either.
         if matches!(id, "edit.undo" | "edit.redo") {
             self.drag_origin = None;
+            self.take_waiting_edits();
             // Undo can remove a track and a later one take its id: a MIDI Track Offset still being dragged is the
             // old track's.
             self.ops.forget_offset_drag();
@@ -319,6 +320,7 @@ impl SoundApp {
                     && v[result] == true
                 {
                     self.queue_restored_send_pre_fader(&before);
+                    self.show_restored_params(&before);
                     self.announce_restored_group_suspension(&before);
                 }
                 #[cfg(any(unix, windows))]

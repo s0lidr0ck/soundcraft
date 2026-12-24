@@ -18,7 +18,7 @@ mod plugins;
 
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
-pub(crate) use plugins::LinkEchoes;
+pub(crate) use plugins::{HistoryMove, LinkEchoes, PluginTurn};
 #[cfg(test)]
 pub(crate) use plugins::{editor_changes, editor_states_due, failed_plugin_status};
 
@@ -166,11 +166,15 @@ impl SoundApp {
             write_pass: crate::WritePass::default(),
             editor_states: Vec::new(),
             linked_echoes: LinkEchoes::default(),
+            history_moves: Vec::new(),
+            plugin_turn: None,
             panel_corrections: std::collections::HashSet::new(),
             editor_poll_due: true,
             export_edits: Vec::new(),
             #[cfg(test)]
             editor_poll_fixture: None,
+            #[cfg(test)]
+            resent_params: Vec::new(),
             #[cfg(test)]
             live_generation_fixture: None,
             editor_instrument_params: Vec::new(),
@@ -520,7 +524,10 @@ impl SoundApp {
         }
         // Input preparation: remember this pass's real pointer/keyboard state, which `logic` (run
         // before `ui` in each pass and alone on hidden ticks) uses for gestures and automation.
-        self.pointer_down = ctx.input(|i| i.pointer.any_down());
+        let was_down = std::mem::replace(&mut self.pointer_down, ctx.input(|i| i.pointer.any_down()));
+        if self.pointer_down && !was_down {
+            self.end_plugin_turn();
+        }
         self.wants_keyboard = crate::framework::widget_has_keyboard(&ctx);
         // What is typed in a field is one undo step until the field is left, also when text in it is selected with a
         // drag. A drag of anything else leaves the field open, but is a step of its own, from the press on.

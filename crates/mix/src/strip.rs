@@ -82,6 +82,14 @@ pub(crate) struct PluginSlot {
 }
 
 impl PluginSlot {
+    /// Forgets that the value of `id` was sent, so that the next block sends it again.
+    pub(crate) fn send_again(&mut self, id: &str) {
+        let name = name_key(id);
+        if let Some((_, sent)) = self.applied.iter_mut().find(|(n, _)| *n == name) {
+            *sent = f32::NAN;
+        }
+    }
+
     pub(crate) fn new(id: String, ch: usize, plugin: Box<dyn Plugin>) -> Self {
         let params = &plugin.info().params;
         let id_at = |i: usize| params.get(i).map_or("", |p| p.id);
