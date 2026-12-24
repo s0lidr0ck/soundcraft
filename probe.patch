@@ -1,0 +1,105 @@
+diff --git a/crates/mix/src/stream.rs b/crates/mix/src/stream.rs
+index a24ea83df..8e8919f86 100644
+--- a/crates/mix/src/stream.rs
++++ b/crates/mix/src/stream.rs
+@@ -36,6 +36,20 @@ const CUE_READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(20
+ /// Times the audio thread tries the two views of a stream's cache before it plays silence.
+ const VIEW_TRIES: usize = 8;
+ 
++/// Probe only.
++#[cfg(test)]
++mod probe {
++    use std::sync::atomic::AtomicU64;
++    pub static WRITES: AtomicU64 = AtomicU64::new(0);
++    pub static TRIES: [AtomicU64; 65] = [const { AtomicU64::new(0) }; 65];
++    pub static LOST_AFTER: [AtomicU64; 65] = [const { AtomicU64::new(0) }; 65];
++    pub fn var(name: &str, or: usize) -> usize {
++        std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or)
++    }
++    pub static LIMIT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| var("RACE_TRIES", super::VIEW_TRIES));
++    pub static FENCE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| var("RACE_FENCE", 1) == 1);
++}
++
+ type Block = Arc<Vec<Vec<f32>>>;
+ 
+ struct Cache {
+@@ -261,6 +275,11 @@ impl StreamedAudio {
+         for (n, slot) in [1 - front, front].into_iter().enumerate() {
+             let Some(view) = self.view.get(slot) else { continue };
+             // Pairs with the fence in `reader`: a reader that finds this view busy sees the other one free.
++            #[cfg(test)]
++            if *probe::FENCE {
++                fence(Ordering::SeqCst);
++            }
++            #[cfg(not(test))]
+             fence(Ordering::SeqCst);
+             {
+                 let mut v = view.write().unwrap_or_else(PoisonError::into_inner);
+@@ -270,6 +289,8 @@ impl StreamedAudio {
+             if n == 0 {
+                 self.front.store(slot, Ordering::Release);
+             }
++            #[cfg(test)]
++            probe::WRITES.fetch_add(1, Ordering::Release);
+         }
+     }
+ 
+@@ -402,8 +423,12 @@ impl StreamedAudio {
+             // A publisher writes one view at a time, and the other is at the front by then: a
+             // view busy being written means the other one is readable.
+             let front = self.front.load(Ordering::Acquire);
+-            for n in 0..VIEW_TRIES {
+-                if n > 0 {
++            #[cfg(test)]
++            let (tries, fenced, wrote) = (*probe::LIMIT, *probe::FENCE, probe::WRITES.load(Ordering::Acquire));
++            #[cfg(not(test))]
++            let (tries, fenced) = (VIEW_TRIES, true);
++            for n in 0..tries {
++                if n > 0 && fenced {
+                     // Without this a processor may look at the views in any order, and all the tries at
+                     // one moment (as on ARM). With it, each try sees at least what the publisher did
+                     // before the last one failed.
+@@ -411,9 +436,17 @@ impl StreamedAudio {
+                 }
+                 let slot = (front + n) & 1;
+                 if let Some(view) = self.try_view(slot) {
++                    #[cfg(test)]
++                    probe::TRIES[n.min(64)].fetch_add(1, Ordering::Relaxed);
+                     return Reader::Live { st: self, view, slot, last: usize::MAX };
+                 }
+             }
++            #[cfg(test)]
++            {
++                fence(Ordering::SeqCst);
++                let passed = probe::WRITES.load(Ordering::Acquire) - wrote;
++                probe::LOST_AFTER[(passed as usize).min(64)].fetch_add(1, Ordering::Relaxed);
++            }
+             Reader::Busy(self)
+         } else {
+             Reader::Blocking { st: self, cur: None }
+@@ -1501,10 +1534,16 @@ mod tests {
+         let publisher = {
+             let (st, stop, published) = (Arc::clone(&st), Arc::clone(&stop), Arc::clone(&published));
+             std::thread::spawn(move || {
++                let pause = probe::var("RACE_PAUSE_NS", 0) as u128;
+                 while !stop.load(Ordering::Relaxed) {
+                     let cache = lock(&st.cache);
+                     st.publish(&cache);
++                    drop(cache);
+                     published.fetch_add(1, Ordering::Relaxed);
++                    let t = std::time::Instant::now();
++                    while pause > 0 && t.elapsed().as_nanos() < pause {
++                        std::hint::spin_loop();
++                    }
+                 }
+             })
+         };
+@@ -1523,6 +1562,8 @@ mod tests {
+         }
+         stop.store(true, Ordering::Relaxed);
+         publisher.join().unwrap();
++        let shown = |h: &[AtomicU64]| h.iter().enumerate().map(|(i, v)| (i, v.load(Ordering::Relaxed))).filter(|v| v.1 > 0).map(|(i, v)| format!("{i}:{v}")).collect::<Vec<_>>().join(" ");
++        println!("PROBE reads {reads} raced {raced} | found at try {} | lost while this many views were written {}", shown(&probe::TRIES), shown(&probe::LOST_AFTER));
+         assert!(reads >= least_reads && raced >= least_raced, "{reads} reads raced {raced} publications");
+         assert_eq!((wrong, st.misses() - before), (0, 0), "every read found the block");
+     }

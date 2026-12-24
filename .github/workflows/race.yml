@@ -1,5 +1,5 @@
 name: Stream race on a Mac
-# One test of soundcraft-mix, many times: main as it is, main with only the changed test, and with the fix.
+# One test of soundcraft-mix, many times, with a count of the tries each read needs and the writes that pass beside a miss.
 on:
   push:
     branches: [test/stream-race]
@@ -25,43 +25,54 @@ jobs:
           path: race
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: storytold/soundcraft
-          ref: 72b64b53819a817f79827e033fc9f1d833f420f6
+          repository: s0lidr0ck/soundcraft
+          ref: c9ba8a83764472b9f9a458a0d74fdc7ca98f0ef5
           persist-credentials: false
           path: src
-      - name: Build the three
+      - name: Build the probe
         run: |
           set -euo pipefail
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
           uname -m; sysctl -n hw.ncpu machdep.cpu.brand_string; rustc -V
           cd src
-          for v in main new-test-only fix; do
-            git checkout -q -- .
-            [ "$v" = main ] || git apply "../race/$v.patch"
-            touch crates/mix/src/stream.rs
-            cargo test -p soundcraft-mix --lib --no-run --message-format=json >"../$v.json"
-            exe="$(jq -r 'select(.executable != null and .target.name == "soundcraft_mix") | .executable' "../$v.json" | tail -1)"
-            [ -x "$exe" ]
-            cp "$exe" "../$v.bin"
-          done
-          cd ..; shasum -a 256 *.bin
-      - name: Run each 2,000 times
+          git apply ../race/probe.patch
+          cargo test -p soundcraft-mix --lib --no-run --message-format=json >../probe.json
+          exe="$(jq -r 'select(.executable != null and .target.name == "soundcraft_mix") | .executable' ../probe.json | tail -1)"
+          [ -x "$exe" ]
+          cp "$exe" ../probe.bin
+      - name: Run each way 1,000 times
         run: |
           set -uo pipefail
           t=stream::tests::a_reader_racing_publications_always_finds_a_cached_block
           root="$PWD"; cd src/crates/mix
-          for v in main new-test-only fix; do echo 0 >"$root/$v.failed"; : >"$root/$v.log"; done
-          # In turns of 200, so all three meet the same machine.
+          ways="8-1-0 8-0-0 64-1-0 8-1-500 8-1-5000"
+          for w in $ways; do echo 0 >"$root/$w.failed"; : >"$root/$w.log"; done
           for round in 1 2 3 4 5 6 7 8 9 10; do
-            for v in main new-test-only fix; do
-              n="$(cat "$root/$v.failed")"
-              for _ in $(seq 200); do
-                "$root/$v.bin" --exact "$t" >"$root/one.log" 2>&1 || { n=$((n + 1)); grep -E 'left:|raced' "$root/one.log" >>"$root/$v.log"; }
+            for w in $ways; do
+              IFS=- read -r tries fenced pause <<<"$w"
+              n="$(cat "$root/$w.failed")"
+              for _ in $(seq 100); do
+                RACE_TRIES="$tries" RACE_FENCE="$fenced" RACE_PAUSE_NS="$pause" "$root/probe.bin" --exact "$t" --nocapture >"$root/one.log" 2>&1 || n=$((n + 1))
                 grep -qE '1 passed|1 failed' "$root/one.log" || { echo "the test did not run"; cat "$root/one.log"; exit 1; }
+                grep -o 'PROBE.*' "$root/one.log" >>"$root/$w.log"
               done
-              echo "$n" >"$root/$v.failed"
-              echo "$(date +%T) after $((round * 200)) runs: $v failed $n"
+              echo "$n" >"$root/$w.failed"
             done
+            echo "$(date +%T) round $round done"
           done
-          for v in main new-test-only fix; do echo "RESULT $v: $(cat "$root/$v.failed") of 2000 failed"; head -40 "$root/$v.log"; done
+          python3 - "$root" $ways <<'PY'
+          import re, sys
+          from collections import Counter
+          root, *ways = sys.argv[1:]
+          for w in ways:
+              found, lost, reads, raced = Counter(), Counter(), 0, 0
+              for line in open(f"{root}/{w}.log"):
+                  a, b, c = line.split("|")
+                  reads += int(re.search(r"reads (\d+)", a)[1]); raced += int(re.search(r"raced (\d+)", a)[1])
+                  for h, part in ((found, b), (lost, c)):
+                      for k, v in re.findall(r"(\d+):(\d+)", part): h[int(k)] += int(v)
+              print(f"RESULT tries-fence-pause {w}: {open(f'{root}/{w}.failed').read().strip()} of 1000 failed, {reads} reads beside {raced} publications")
+              print("   found at try", dict(sorted(found.items())))
+              print("   missed while this many views were written", dict(sorted(lost.items())))
+          PY
