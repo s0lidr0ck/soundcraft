@@ -1638,14 +1638,9 @@ fn write_session(session: &Session, path: &str, overwrite: bool, mut left_out: O
     let to_write: HashSet<usize> = pending.iter().flat_map(|(_, _, sources)| sources.iter().copied()).collect();
     for (i, (src, before)) in s.sources.iter().zip(&session.sources).enumerate().filter(|(_, (src, _))| !linked(src)) {
         // A file that went away while the session is open is written again below. Undo can go back to
-        // the name it had, so only its own source gets that name.
-        let (src, here) = if to_write.contains(&i) {
-            (before, same_dir && !before.unsaved)
-        } else {
-            let path = Path::new(&src.path);
-            (src, path.is_relative() || path.parent().is_some_and(|d| same_path(d, &audio_dir)))
-        };
-        if let Some(name) = file_name(src).filter(|_| here) {
+        // the path it had, so only its own source gets that name.
+        let (src, kept) = if to_write.contains(&i) { (before, same_dir && !before.unsaved) } else { (src, true) };
+        if let Some(name) = file_name(src).filter(|_| kept && in_audio_files(&dir, &src.path)) {
             names.entry(name).or_default().push(i);
         }
     }
@@ -3385,10 +3380,52 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
 /// file of that name there would play in its place. A source whose file is in another folder (a
 /// missing one still looked for in the folder the session was saved from) keeps no name here.
 fn named_files(s: &Session, dir: &Path) -> std::collections::HashSet<String> {
-    let audio_dir = dir.join("Audio Files");
-    let here = |src: &Source| dir.join(&src.path).parent().is_some_and(|d| same_path(d, &audio_dir));
-    let own = s.sources.iter().filter(|src| !linked(src) && here(src));
+    let own = s.sources.iter().filter(|src| !linked(src) && in_audio_files(dir, &src.path));
     own.filter_map(file_name).collect()
+}
+
+/// Whether `file`, a path a session stores (a relative one is taken from `dir`, the session's
+/// folder), is directly in the `Audio Files` folder of `dir`. The text of the paths is compared
+/// first, as [`fold_case`] gives it, after resolving `.` and `..`, with `\` separating folders on
+/// every system as when the file is opened: the folder may be gone. A path that names the folder
+/// another way ([`leads_to_audio_files`]) counts too.
+fn in_audio_files(dir: &Path, file: &str) -> bool {
+    let normal = |path: &Path| {
+        let full = std::path::absolute(Path::new(".").join(path)).unwrap_or_else(|_| path.to_path_buf());
+        let mut out = PathBuf::new();
+        for part in full.components() {
+            match part {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                part => out.push(part),
+            }
+        }
+        fold_case(&out.to_string_lossy())
+    };
+    let text = normal(&dir.join(file.replace('\\', std::path::MAIN_SEPARATOR_STR)));
+    let audio_dir = normal(&dir.join("Audio Files"));
+    Path::new(&text).parent() == Some(Path::new(&audio_dir)) || leads_to_audio_files(dir, file)
+}
+
+/// Whether the stored path `file` reaches the `Audio Files` folder of `dir` under another name, such
+/// as through a link. Only a path that opening the session would follow is looked up
+/// ([`stored_path`]), and only when none of its links leads to another computer.
+#[cfg(not(target_arch = "wasm32"))]
+fn leads_to_audio_files(dir: &Path, file: &str) -> bool {
+    let dir = std::path::absolute(Path::new(".").join(dir)).unwrap_or_else(|_| dir.to_path_buf());
+    let Ok(path) = stored_path(file, &dir.join("session.scraft")) else { return false };
+    let Some(folder) = path.parent().filter(|folder| may_look_up_in(folder, &[&dir])) else { return false };
+    let audio_files = folder.file_name().and_then(OsStr::to_str).is_some_and(|name| fold_case(name) == "audio files");
+    // `Audio Files` itself can be gone, or be a link to a folder of another name.
+    same_path(folder, &dir.join("Audio Files")) || audio_files && folder.parent().is_some_and(|parent| same_path(parent, &dir))
+}
+
+/// The browser has no folders.
+#[cfg(target_arch = "wasm32")]
+fn leads_to_audio_files(_: &Path, _: &str) -> bool {
+    false
 }
 
 /// The name of the file `src` plays, as [`fold_case`] gives it.
