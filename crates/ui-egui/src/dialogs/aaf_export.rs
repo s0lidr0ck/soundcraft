@@ -60,7 +60,7 @@ impl AafExport {
             {
                 match unicode(&p) {
                     Ok(text) => self.path = text.to_owned(),
-                    Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+                    Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
                 }
             }
         });
@@ -163,7 +163,7 @@ pub(super) fn finish(app: &mut SoundApp, dialog: &mut Dialog, result: Result<Val
             true
         }
         Err(error) => {
-            app.ui.status = crate::localization::error_text(&error);
+            app.ui.say(crate::localization::error_text(&error));
             let Dialog::AafExport(form) = dialog else { return false };
             form.error = Some(app.ui.status.clone());
             true
