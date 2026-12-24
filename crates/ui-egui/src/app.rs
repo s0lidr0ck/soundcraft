@@ -590,6 +590,7 @@ impl SoundApp {
         aaf_import::show(self, &ctx);
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);
+        crate::panels::midi_editor::patterns::keep_hidden_name(self);
         mix_window::announce_send_pre_fader_changes(self, &ctx);
         // Last of the windows: a text field focused anywhere in this pass keeps the next Escape.
         panels::floating_end(&ctx);
