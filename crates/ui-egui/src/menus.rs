@@ -328,6 +328,15 @@ pub fn tree() -> Vec<MenuNode> {
         let at = track.children.iter().position(|n| n.path == "Track > Split into Mono").map_or(track.children.len(), |i| i + 1);
         track.children.insert(at, MenuNode { label: label.into(), path: format!("Track > {label}"), children: Vec::new() });
     }
+    // Not in the observed catalog: these two rulers share their name with a submenu, so the ruler's
+    // own item leads it.
+    if let Some(rulers) = roots.iter_mut().find(|n| n.path == "View").and_then(|n| n.children.iter_mut().find(|n| n.path == "View > Rulers")) {
+        for (menu, label) in [("Tempo", "Tempo Ruler"), ("Key Signature", "Key Signature Ruler")] {
+            if let Some(menu) = rulers.children.iter_mut().find(|n| n.label == menu) {
+                menu.children.insert(0, MenuNode { label: label.into(), path: format!("{} > {label}", menu.path), children: Vec::new() });
+            }
+        }
+    }
     for (path, _) in MENU_WINDOWS {
         insert_path(&mut roots, path);
     }
@@ -660,10 +669,10 @@ fn ruler_id(label: &str) -> &'static str {
         "Timecode" => "timecode",
         "Feet+Frames" => "feet_frames",
         "Samples" => "samples",
-        "Tempo" => "tempo",
+        "Tempo Ruler" => "tempo",
         "Meter" => "meter",
         "Markers" => "markers",
-        "Key Signature" => "key",
+        "Key Signature Ruler" => "key",
         "Chord Symbols" => "chords",
         _ => "",
     }

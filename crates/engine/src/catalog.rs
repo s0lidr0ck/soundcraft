@@ -54,7 +54,9 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("View > Rulers > Timecode", "view.ruler"),
     ("View > Rulers > Feet+Frames", "view.ruler"),
     ("View > Rulers > Samples", "view.ruler"),
+    ("View > Rulers > Tempo > Tempo Ruler", "view.ruler"),
     ("View > Rulers > Meter", "view.ruler"),
+    ("View > Rulers > Key Signature > Key Signature Ruler", "view.ruler"),
     ("View > Rulers > Markers", "view.ruler"),
     ("View > Rulers > Chord Symbols", "view.ruler"),
 ];
