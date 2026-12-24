@@ -190,13 +190,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_tracks,
             move_track
         ),
-        cmd!("track.freeze", "Freeze", ["Track"], None, "{tracks?}", has_selection, |e, p| flag(
-            e,
-            p,
+        cmd!(
             "track.freeze",
-            |t, v| t.frozen = v,
-            |t| t.frozen
-        )),
+            "Freeze",
+            ["Track"],
+            None,
+            "{tracks?, value?: bool} (toggles when omitted) — plays the tracks from a render of their clips and plugins; editing those unfreezes them",
+            has_selection,
+            crate::freeze::command
+        ),
         cmd!("track.commit", "Commit...", ["Track"], Some("Alt+Shift+C"), "{tracks?}", has_selection, commit),
         cmd!("track.bounce", "Bounce...", ["Track"], Some("Cmd+Alt+Shift+B"), "{tracks?}", has_selection, commit),
         cmd!("track.bypass_inserts", "All", ["Track", "Bypass Inserts"], Some("Shift+A"), "{tracks?, bypass?: bool}", has_selection, bypass_inserts),
@@ -1062,6 +1064,7 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         let Some(idx) = s.track_index(t) else { continue };
         let Some(mut nt) = s.tracks.get(idx).cloned() else { continue };
         nt.id = soundcraft_model::TrackId(s.alloc());
+        nt.frozen = false;
         nt.name = s.unique_track_name(&format!("{}.dup", nt.name));
         if !pl {
             for p in &mut nt.playlists {
@@ -1508,12 +1511,14 @@ fn remove_from_folder(e: &mut Engine, p: &Value) -> Result<Value> {
 fn change_width(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.change_width", p)?;
     let f = str_param(p, "format").and_then(ChannelFormat::from_id).ok_or_else(|| bad("track.change_width", "`format` required"))?;
+    let before = e.session_arc();
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
             set_width(tr, f);
         }
     }
+    e.replace_rewidened_states(&before);
     Ok(json!({"format": f}))
 }
 

@@ -220,6 +220,48 @@ impl SoundApp {
         result
     }
 
+    /// A freeze from a script or an agent, while the window renders another: it would read the
+    /// plugins' states, which the running one no longer compares with.
+    fn refuse_second_freeze(&mut self, id: &str) -> Result<(), String> {
+        if id != "track.freeze" || self.freeze.is_none() || self.freeze_storing {
+            return Ok(());
+        }
+        let refused = crate::localization::text("Finish or cancel the freeze first").to_string();
+        self.ui.say(refused.clone());
+        Err(refused)
+    }
+
+    /// Before a freeze: `params` with the value it sets, and the plugins' states taken.
+    fn ready_to_freeze(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        if id != "track.freeze" || self.freeze_storing {
+            return Ok(params);
+        }
+        let params = soundcraft_engine::freeze::with_value(&self.engine, params);
+        if let Err(e) = self.capture_plugin_states_to_freeze(&params) {
+            self.ui.say(e.clone());
+            return Err(e);
+        }
+        Ok(params)
+    }
+
+    /// Stores the live state of the plugins the command `id` copies, replaces, removes or makes again: a copy is made
+    /// from the stored state, and Undo brings a plugin back with it. Refuses a width change whose plugins' state can't
+    /// be stored, as those made for the new width would go back to older settings.
+    fn store_taken_plugin_states(&mut self, id: &str, params: &Value) -> Result<(), String> {
+        let slots = self.engine.plugin_slots_taken(id, params);
+        let rewidens = matches!(id, "track.change_width" | "setup.main_format");
+        let before = if rewidens { self.plugin_states_in(&slots) } else { Default::default() };
+        let unstored = self.capture_plugin_states_of(&slots);
+        // Also when the change is refused below: what was stored is then what the next try finds.
+        self.keep_replaced_states(before);
+        if rewidens && !unstored.is_empty() {
+            let why = "couldn't store the plugins' current settings, so the width wasn't changed";
+            self.ui.status = crate::localization::text(why).to_string();
+            return Err(why.to_string());
+        }
+        Ok(())
+    }
+
     fn run_following(&mut self, id: &str, mut params: Value, follow_notes: bool) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
         // Every direct control command takes this path. Do not let one adopt media or open
@@ -234,6 +276,7 @@ impl SoundApp {
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
         }
+        self.refuse_second_freeze(id)?;
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             if id == "ui.set" && r.is_ok() && params.get("status").is_some() {
                 self.document_command_status = None;
@@ -261,12 +304,9 @@ impl SoundApp {
             self.apply_editor_edits();
             self.capture_plugin_states();
         } else {
-            // A copy is made from the stored state, and Undo brings a replaced or removed plugin
-            // back with it.
-            let slots = self.engine.plugin_slots_taken(id, &params);
-            self.capture_plugin_states_of(&slots);
+            self.store_taken_plugin_states(id, &params)?;
         }
-        let mut params = params;
+        let mut params = self.ready_to_freeze(id, params)?;
         if id == "view.zoom_toggle" {
             crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
         }
