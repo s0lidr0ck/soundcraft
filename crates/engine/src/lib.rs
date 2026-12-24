@@ -1122,6 +1122,24 @@ impl Engine {
         }
     }
 
+    /// The plugin slots whose instance Undo makes again from older settings: a host stores their live state first, so
+    /// Redo brings it back. Not after a step taken back since had other parameters there: a knob turned back need not
+    /// leave the plugin with exactly the settings it had.
+    pub(crate) fn plugin_slots_undone(&self) -> Vec<(TrackId, usize)> {
+        fn plugin(s: &Session, (t, slot): (TrackId, usize)) -> Option<&soundcraft_model::Insert> {
+            let tr = s.track(t)?;
+            if slot == soundcraft_mix::INSTRUMENT_SLOT { tr.instrument.as_ref() } else { tr.mixer.inserts.get(slot)?.as_ref() }
+        }
+        let Some(back) = self.undo.last() else { return Vec::new() };
+        let made_again = |at, generation: u64| {
+            let now = plugin(&self.doc, at)?;
+            let same = |h: &HistoryEntry| h.gens.get(&at).copied().unwrap_or(0) == generation;
+            let as_made = self.redo.iter().rev().take_while(|h| same(h)).all(|h| plugin(&h.doc, at).is_some_and(|i| i.params == now.params));
+            (!same(back) && as_made && plugin(&back.doc, at)?.plugin == now.plugin).then_some(at)
+        };
+        self.state_gens.iter().filter_map(|(at, g)| made_again(*at, *g)).collect()
+    }
+
     /// Which send a send slot holds: it changes when the send in the slot is taken out or replaced by another one (a
     /// removed send, a deleted bus, a preset that takes it out, a send moved or copied onto it), and not when the
     /// same send is given a level or another destination. Never reused, and Undo and Redo bring back the one that

@@ -185,3 +185,27 @@ fn undo_of_a_width_change_brings_back_the_plugin_settings_from_before_it() {
     assert_eq!(live(&app), gain_state(1.5), "Redo");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Settings changed in the plugin's own window after a width change, with a fader move in between.
+#[test]
+fn redo_past_a_width_change_brings_back_the_settings_made_after_it() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-redo-{}", std::process::id()));
+    let (mut app, [first, _]) = two_sessions(&dir);
+    app.run("session.open", json!({"path": first})).unwrap();
+    next_frame(&app);
+    let vox = app.engine.session().tracks[0].id;
+    app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).unwrap();
+    next_frame(&app);
+    app.run("mix.volume", json!({"track": "Vox", "db": -3.0})).unwrap();
+    next_frame(&app);
+    app.player().unwrap().set_state_reader(vox, 0, Box::new(|| Some(gain_state(1.5))));
+    app.run("session.save", json!({})).unwrap();
+    assert_eq!(stored(&app), Some(gain_state(1.5)));
+    for id in ["edit.undo", "edit.undo", "edit.redo", "edit.redo"] {
+        app.run(id, json!({})).unwrap();
+        next_frame(&app);
+    }
+    app.run("session.save", json!({})).unwrap();
+    assert_eq!(stored(&app), Some(gain_state(1.5)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
