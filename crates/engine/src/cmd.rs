@@ -33,6 +33,7 @@ mod mix;
 pub(crate) mod more_util;
 mod options;
 mod param_key;
+mod patterns;
 mod plugin_params;
 mod plugin_presets;
 mod plugin_state;
@@ -99,6 +100,7 @@ pub use midi::{
     MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, midi_editor_note_names, midi_reference_tracks, scientific_note_name,
 };
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute};
+pub use patterns::{Pattern, edited_midi_clip, patterns};
 
 pub(crate) use edit::remember_selection;
 pub(crate) use mix::current_value;
@@ -191,6 +193,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(audiosuite::specs());
         v.extend(audio_midi::specs());
         v.extend(midi::specs());
+        v.extend(patterns::specs());
         v.extend(midi_range::specs());
         v.extend(midi_clipboard::specs());
         v.extend(midi_overlaps::specs());
