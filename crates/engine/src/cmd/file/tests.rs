@@ -388,6 +388,47 @@ fn saving_missing_audio_from_a_folder_that_is_not_unicode_is_refused() {
 }
 
 #[test]
+fn session_open_refuses_to_discard_unsaved_changes() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-open-dirty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Song.scraft").to_string_lossy().into_owned();
+    let mut e = Engine::default();
+    e.execute("session.save_as", &json!({"path": path})).unwrap();
+    e.execute("track.new", &json!({"count": 1, "name": "Keys", "format": "mono"})).unwrap();
+    assert!(e.is_dirty());
+
+    let err = e.execute("session.open", &json!({"path": path})).unwrap_err();
+    assert!(err.to_string().contains("unsaved changes"), "{err}");
+    assert!(e.is_dirty());
+    assert_eq!(e.session().tracks.len(), 1, "the dirty session must not have been replaced");
+
+    e.execute("session.open", &json!({"path": path, "replace": true})).unwrap();
+    assert!(!e.is_dirty());
+    assert_eq!(e.session().tracks.len(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// New and Close put another session in place of the open one, as Open does (#3446).
+#[test]
+fn new_and_close_refuse_to_discard_unsaved_changes() {
+    for (id, params) in [("session.new", json!({"name": "Next"})), ("session.close", json!({}))] {
+        let mut e = Engine::default();
+        e.execute(id, &params).unwrap_or_else(|err| panic!("{id} on a session without changes: {err}"));
+        e.execute("track.new", &json!({"name": "Keys"})).unwrap();
+
+        let err = e.execute(id, &params).unwrap_err().to_string();
+        assert!(err.contains("unsaved changes"), "{id}: {err}");
+        assert!(e.session().track_by_name("Keys").is_some() && e.can_undo(), "{id} kept the session and its history");
+
+        let mut discard = params.clone();
+        discard["replace"] = json!(true);
+        e.execute(id, &discard).unwrap();
+        assert!(e.session().tracks.is_empty() && !e.is_dirty(), "{id}");
+    }
+}
+
+#[test]
 fn saving_a_session_without_audio_creates_its_folder() {
     let dir = std::env::temp_dir().join(format!("soundcraft-new-folder-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -689,7 +730,11 @@ fn new_sessions_show_clip_gain_info_and_opened_ones_keep_their_choice() {
     let info = |e: &Engine| e.session().edit.flag("view.clip.gain_info");
     let mut e = Engine::default();
     assert!(info(&e));
-    for (id, p) in [("session.new", json!({})), ("session.new", json!({"template": "demo"})), ("session.close", json!({}))] {
+    for (id, p) in [
+        ("session.new", json!({"replace": true})),
+        ("session.new", json!({"template": "demo", "replace": true})),
+        ("session.close", json!({"replace": true})),
+    ] {
         e.execute("view.clip_gain_info", &json!({"value": false})).unwrap();
         e.execute(id, &p).unwrap();
         assert!(info(&e), "{id} {p}");
