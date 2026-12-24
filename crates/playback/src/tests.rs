@@ -1521,6 +1521,63 @@ fn a_first_move_undone_in_the_callback_that_brings_the_plugin_goes_back() {
     }
 }
 
+/// The first move of a knob, then the audio device opened again (twice) or another width: the new
+/// instance is made from settings that hold the moved value, and Undo still gives the plugin the
+/// value it had before. So it does when the device was gone at the move and nothing played it.
+#[test]
+fn a_first_move_undone_after_the_plugin_was_made_again_goes_back_to_its_own_value() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let (own, moved) = (gain_state(0.5), gain_state(1.5));
+    for (case, (reopened, played)) in [(true, true), (true, false), (false, true)].into_iter().enumerate() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let gens = StateGenerations::from([((t, 0), 1)]);
+        let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+        ins.set_state_bytes(&own);
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+        let insert = |s: &mut Session, f: &dyn Fn(&mut Insert)| f(s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap());
+        let open = || {
+            let ((tx, rx), (gtx, grx)) = (channel(), channel());
+            (tx, Side::new(48_000.0, grx), AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, gtx))
+        };
+        let block = |st: &mut AudioState| (0..2).for_each(|_| st.fill(&mut [0.0; 2 * BLOCK], 2));
+        let (mut tx, mut side, mut st) = open();
+        side.publish_session(&tx, Arc::new(s.clone()), &gens, None);
+        block(&mut st);
+        insert(&mut s, &|i| i.params.extend([("7".into(), 1.5)]));
+        if played {
+            side.publish_session(&tx, Arc::new(s.clone()), &gens, None);
+            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+            block(&mut st);
+            assert_eq!(side.capture_states(), [(t, 0, moved.clone())], "case {case}: moved");
+        }
+        if reopened {
+            insert(&mut s, &|i| i.set_state_bytes(&moved));
+            for _ in 0..2 {
+                let before = side.own_values();
+                (tx, side, st) = open();
+                side.before = before;
+                side.publish_session(&tx, Arc::new(s.clone()), &gens, None);
+                side.before = OwnValues::default();
+                block(&mut st);
+            }
+        } else {
+            s.track_mut(t).unwrap().format = ChannelFormat::Mono;
+            side.publish_session(&tx, Arc::new(s.clone()), &gens, None);
+            block(&mut st);
+        }
+        assert_eq!(side.capture_states(), [(t, 0, moved.clone())], "case {case}: made again");
+        // As the window does on Undo.
+        insert(&mut s, &|i| i.params.clear());
+        tx.send(Cmd::GiveOwn(t, 0, "7")).unwrap();
+        side.publish_session(&tx, Arc::new(s.clone()), &gens, None);
+        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        block(&mut st);
+        assert_eq!(side.capture_states(), [(t, 0, own.clone())], "case {case}: undone");
+    }
+}
+
 /// The settings of now go to the plugin made again for another width; when it refuses them, it
 /// starts from what the session holds, as it would have without them: that state, or its defaults.
 #[test]
