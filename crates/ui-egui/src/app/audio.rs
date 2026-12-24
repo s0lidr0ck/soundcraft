@@ -86,13 +86,14 @@ impl SoundApp {
         if recording || playing {
             self.stop_play_unasked();
         }
-        self.ui.status = if recording {
+        let said = if recording {
             crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then)
         } else if playing {
             crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then)
         } else {
             crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then)
         };
+        self.say_audio_problem(said);
     }
 
     /// Stop recording, keeping the take, when the input device or the disk fails, and say as soon
@@ -119,11 +120,18 @@ impl SoundApp {
             }
             Trouble::Disk(what) => (what, crate::localization::text("Check the disk, then record again.")),
         };
-        self.ui.status = if recording {
+        let said = if recording {
             crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then)
         } else {
             crate::localized_format!("Audio input: {what} {then}", what = what, then = then)
         };
+        self.say_audio_problem(said);
+    }
+
+    /// Put on the status line that the audio stopped, and what to do about it.
+    pub(super) fn say_audio_problem(&mut self, said: String) {
+        self.ui.status.clone_from(&said);
+        self.audio_problem = Some(said);
     }
 
     /// Reopen the audio devices, keeping a take in progress.

@@ -138,7 +138,11 @@ late, by up to about a tenth of a second, as long as no more than about 1,000 me
 during one buffer and no more than about 2,000 are waiting at once. Input that stays above that
 rate fills the waiting list in the end. When either limit is passed, SoundCraft drops the excess
 and then ends every note that device is holding, so nothing is left sounding. Press the keys again
-to go on. The same happens when a device is unplugged with keys down.
+to go on. The same happens when a device is unplugged with keys down. Whenever a device in use is
+unplugged, the status line names it and says the notes held on it were released; when it is plugged
+in again, the status line says it is connected again. Switching a device off in Setup › Playback
+Engine says nothing. When an audio interface with MIDI ports is unplugged, the status line keeps
+what it says about the audio.
 
 If that happens during a record pass, the status line says the take is incomplete, and the notes
 that were held end at that point in the clip. The status line also says so when the audio engine
