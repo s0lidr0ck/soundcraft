@@ -4609,6 +4609,14 @@ fn a_spot_mode_trim_past_the_other_edge_marks_one_sample_in() {
             .any(|c| matches!(&c.shape, Shape::LineSegment { points, stroke } if stroke.color == Color32::WHITE && (points[0].x - x).abs() < 0.5))
     };
     assert!(line_at(clip_x(&h, old_a.start + 1)), "the line stops a sample after the clip's start, where the dialog opens");
+    println!("LOOK row {:?} timeline {:?} to {to:?} edge {}", row(&h, 0), timeline(&h), clip_x(&h, old_a.start + 1));
+    for c in &h.output().shapes {
+        if let Shape::LineSegment { points, stroke } = &c.shape
+            && stroke.color == Color32::WHITE
+        {
+            println!("LOOK {points:?} width {} clip {:?} hit {}", stroke.width, c.clip_rect, (points[0].x - to.x).abs() < 0.5);
+        }
+    }
     assert!(!line_at(to.x), "not at the pointer");
     h.drop_at(to);
     h.step();
