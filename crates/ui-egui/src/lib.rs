@@ -607,6 +607,8 @@ pub struct SoundApp {
     midi_take: Vec<soundcraft_playback::midi::RecordedMidi>,
     /// Recorded MIDI events of the current pass that were dropped before they got here.
     midi_take_lost: u64,
+    /// Where the playhead of the current pass is, as noted beside the autosave.
+    midi_playhead: app::PassPlayhead,
     /// What each record-enabled MIDI and instrument track had selected when the current pass
     /// started (its input, the recording filter and Input Quantize), for the tracks that record
     /// from the start to the end.
