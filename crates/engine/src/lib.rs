@@ -532,6 +532,9 @@ pub struct Engine {
     saved: Arc<Session>,
     /// Whether the session's file no longer holds `saved`: a command replaced it with something else.
     file_replaced: bool,
+    /// What the session's file held when this session was last opened from it or saved to it, for
+    /// [`io::changed_on_disk`].
+    pub(crate) file_seen: Option<blake3::Hash>,
     /// `is_dirty` as of a revision.
     dirty_at: Cell<(u64, bool)>,
     /// Gesture key for undo coalescing (see `execute_merged`).
@@ -739,6 +742,7 @@ impl Engine {
             revision: 1,
             dirty: false,
             file_replaced: false,
+            file_seen: None,
             dirty_at: Cell::new((0, false)),
             merge_key: None,
             merge_hold: None,
@@ -980,6 +984,7 @@ impl Engine {
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
         self.file_replaced = false;
+        self.file_seen = None;
         self.serial = next_session_serial();
     }
 
@@ -1025,11 +1030,20 @@ impl Engine {
     /// this session was opened from or saved to, only a save brings the rest back.
     /// In the browser a save is a download, which replaces nothing.
     pub(crate) fn wrote_other_session(&mut self, file: &std::path::Path) {
-        if !cfg!(target_arch = "wasm32") && self.path.as_ref().is_some_and(|own| io::same_path(std::path::Path::new(own), file)) {
+        if self.saw_own_file(file) {
             self.file_replaced = true;
             // (the app autosaves on a new revision)
             self.revision = self.revision.wrapping_add(1);
         }
+    }
+    /// Call after a command wrote `file`: when that is this session's own file, the next save doesn't
+    /// take that for a change made elsewhere. Returns whether it is.
+    pub(crate) fn saw_own_file(&mut self, file: &std::path::Path) -> bool {
+        let own = !cfg!(target_arch = "wasm32") && self.path.as_ref().is_some_and(|own| io::same_path(std::path::Path::new(own), file));
+        if own {
+            self.file_seen = io::held_by(file);
+        }
+        own
     }
     pub fn mark_clean(&mut self) {
         self.dirty = false;

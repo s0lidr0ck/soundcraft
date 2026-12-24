@@ -18,7 +18,7 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     }
     separate_clashing_files(e, &super::session_file(path));
     let gone = gone_files(e, &super::session_file(path));
-    let (fresh, written, p) = write_session(e.session(), path, false)?;
+    let (fresh, written, p, fingerprint) = write_session(e.session(), path, false)?;
     write_again_after_undo(e, &fresh, &p, &gone);
     let held = e.clipboard.held_sources(e.session());
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
@@ -30,6 +30,7 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     clipboard.rehold(e.session(), &held);
     e.clipboard = clipboard;
     e.path = Some(p.to_string_lossy().into_owned());
+    e.file_seen = Some(fingerprint);
     e.mark_clean();
     Ok(written)
 }
@@ -171,13 +172,13 @@ fn rebind_streams(s: &mut Session, saved: &Path) {
 /// Write a copy of the session (and any audio it needs) without touching the open document —
 /// used for autosave / crash recovery. Audio already written for a source is reused.
 pub fn save_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, true).map(|(_, n, _)| n)
+    write_session(e.session(), path, true).map(|(_, n, ..)| n)
 }
 
 /// File › Save Session Copy In: a normal session folder that does not rename, retarget or
 /// clean the session that stays open.
 pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, false).map(|(_, n, _)| n)
+    write_session(e.session(), path, false).map(|(_, n, ..)| n)
 }
 
 /// Open a `.scraft` session and decode its audio files (files that are missing or were cut short are reported,
@@ -191,6 +192,7 @@ pub fn open_session(e: &mut Engine, path: impl AsRef<Path>) -> Result<Vec<String
 /// `links` (crash recovery: the session written beside the autosave, its paths from the original).
 pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> Result<Vec<String>> {
     let text = read_session_text(path)?;
+    let seen = blake3::hash(text.as_bytes());
     let mut s = Session::from_json(&text).map_err(|err| EngineError::Io(err.to_string()))?;
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut missing = Vec::new();
@@ -213,10 +215,31 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> 
     // Save writes back to `e.path`, which is text: a session at a name that isn't valid Unicode
     // opens as if never saved, rather than saving to a name with replacement characters.
     e.path = path.to_str().map(str::to_owned);
+    e.file_seen = Some(seen);
     for m in &missing {
         e.message(format!("missing media: {m}"));
     }
     Ok(missing)
+}
+
+/// A fingerprint of what `file` holds, if it can be read.
+pub(crate) fn held_by(file: &Path) -> Option<blake3::Hash> {
+    super::read_file(file).ok().map(|bytes| blake3::hash(&bytes))
+}
+
+/// Whether `command` would save the open session over its own `file` after another copy of the app, or
+/// another program, changed that file. What is in the file is compared with what it held when the session was
+/// opened or last saved, never its date. A file that is there but can't be read counts as changed; one
+/// that is gone doesn't. Where the automation roots don't allow reading the file, nothing is compared.
+pub fn changed_on_disk(e: &Engine, command: &str, file: &Path) -> bool {
+    let (Some(own), Some(seen)) = (e.path.as_deref().map(Path::new), e.file_seen) else { return false };
+    if !matches!(command, "session.save" | "session.save_as" | "session.save_copy")
+        || !super::same_path(own, file)
+        || crate::file_access::check_read(own).is_err()
+    {
+        return false;
+    }
+    held_by(own).map_or_else(|| super::writable_entry_found(own), |now| now != seen)
 }
 
 /// Decode one source's audio file at the session rate.

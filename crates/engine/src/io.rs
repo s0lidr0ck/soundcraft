@@ -48,8 +48,9 @@ pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, merge_to_stereo, refuse_longer, render_clip_gain, render_limit, sanitize_name};
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
+pub(crate) use session::held_by;
 pub(crate) use session::{SourceReader, cut_short, frames_to_save, linked, open_session_linked};
-pub use session::{open_session, save_copy, save_session, save_session_copy};
+pub use session::{changed_on_disk, open_session, save_copy, save_session, save_session_copy};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
 
 // ─── Checked file access ──────────────────────────────────────────────────────────────────────
@@ -1581,7 +1582,7 @@ fn clip_file(dir: &str, stem: &str, ext: &str, names: &mut ClipNames, on_disk: i
 
 /// Write `session` to `path`; returns the session with updated media paths, the number of audio
 /// files written and the final path.
-fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Session, usize, PathBuf)> {
+fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Session, usize, PathBuf, blake3::Hash)> {
     use std::collections::{HashMap, HashSet};
     let p = session_file(path);
     // Before any audio is written: a session saved outside the write root changes nothing.
@@ -1744,7 +1745,7 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
         back_up(&p);
     }
     replace_file(&tmp, &p, text.as_bytes())?;
-    Ok((s, written, p))
+    Ok((s, written, p, blake3::hash(text.as_bytes())))
 }
 
 /// Write `bytes` to `tmp`, flush it to disk and rename it over `file`, so `file` holds either the

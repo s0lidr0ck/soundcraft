@@ -17,6 +17,8 @@ const SESSION: &str = "session.scraft";
 const ORIGIN: &str = "origin";
 /// The length of the session file `ORIGIN` names, as it was when the folder was written.
 const ORIGIN_LEN: &str = "origin-length";
+/// The fingerprint of what that file held when the session was last opened from it or saved to it.
+const ORIGIN_SEEN: &str = "origin-seen";
 /// The [`Anchor`]s of the snapshot in the folder and the one written before it.
 const LINKS: &str = "links";
 const LOCK: &str = "lock";
@@ -36,8 +38,12 @@ pub struct Autosaver {
     failure: Arc<Mutex<Option<String>>>,
 }
 
+/// A session to write, the session file it was opened from, the plan of the recording running in it, and what that
+/// file held (see [`ORIGIN_SEEN`]).
+type Pending = (Arc<Session>, Option<String>, Option<Recording>, Option<blake3::Hash>);
+
 enum Job {
-    Write(Arc<Session>, Option<String>, Option<Recording>),
+    Write(Pending),
     /// Done with the session's folder: keep it for the next launch, or delete it.
     Close(bool),
     Flush(Sender<std::result::Result<(), String>>),
@@ -60,7 +66,12 @@ impl Autosaver {
     /// Autosave `session`, opened from the session file `origin`, soon, with the plan of the
     /// recording running in it.
     pub fn write(&self, session: Arc<Session>, origin: Option<String>, recording: Option<Recording>) {
-        self.send(Job::Write(session, origin, recording));
+        self.send(Job::Write((session, origin, recording, None)));
+    }
+
+    /// [`Self::write`] for the session open in `e`. A recovery of it still notices what another copy saved to its file.
+    pub fn write_open(&self, e: &Engine, recording: Option<Recording>) {
+        self.send(Job::Write((e.session_arc(), e.path.clone(), recording, e.file_seen)));
     }
 
     /// Done with the open session's folder: keep it for the next launch, or delete it.
@@ -109,7 +120,7 @@ struct Writer {
     /// The open session's folder.
     folder: Option<Autosave>,
     /// The newest session not written yet.
-    pending: Option<(Arc<Session>, Option<String>, Option<Recording>)>,
+    pending: Option<Pending>,
     /// Where the takes of the recording still running can be (see [`TAKE_FOLDERS`]).
     take_folders: Vec<PathBuf>,
     last: Option<Instant>,
@@ -125,7 +136,7 @@ impl Writer {
                 (Some(_), last) => last.map_or(Duration::ZERO, |t| INTERVAL.saturating_sub(t.elapsed())),
             };
             match jobs.recv_timeout(wait) {
-                Ok(Job::Write(session, origin, recording)) => {
+                Ok(Job::Write((session, origin, recording, seen))) => {
                     // Noted for every change handed over, as only the newest of them is written.
                     if recording.is_some() {
                         let folder = take_folder(&self.root, &session.name, origin.as_deref());
@@ -133,7 +144,7 @@ impl Writer {
                             self.take_folders.push(folder);
                         }
                     }
-                    self.pending = Some((session, origin, recording));
+                    self.pending = Some((session, origin, recording, seen));
                 }
                 Ok(Job::Flush(reply)) => {
                     self.write_pending();
@@ -162,7 +173,7 @@ impl Writer {
     }
 
     fn write_pending(&mut self) {
-        let Some((session, origin, recording)) = self.pending.take() else { return };
+        let Some((session, origin, recording, seen)) = self.pending.take() else { return };
         self.last = Some(Instant::now());
         let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
             if self.folder.is_none() {
@@ -186,6 +197,7 @@ impl Writer {
                     report(&self.failure, err.to_string());
                 }
             }
+            a.seen = seen;
             a.write(&session, origin.as_deref(), recording.as_ref())?;
             // Only now, and only when no plan is left on disk: until then it still needs them.
             if recording.is_none() && !a.recording {
@@ -300,6 +312,8 @@ struct Autosave {
     recording: bool,
     /// The anchor of the snapshot in the folder.
     anchor: Option<Anchor>,
+    /// For [`ORIGIN_SEEN`].
+    seen: Option<blake3::Hash>,
 }
 
 impl Autosave {
@@ -328,7 +342,7 @@ impl Autosave {
         }
         let lock = std::fs::File::create(dir.join(LOCK)).map_err(|err| io_error(&dir, err))?;
         lock.try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
-        Ok(Autosave { dir, lock: Some(lock), copies: BTreeMap::new(), next: 1, recording: false, anchor: None })
+        Ok(Autosave { dir, lock: Some(lock), copies: BTreeMap::new(), next: 1, recording: false, anchor: None, seen: None })
     }
 
     /// Write `session`, opened from the session file `origin`, and the plan of the `recording`
@@ -420,6 +434,8 @@ impl Autosave {
         let anchors = serde_json::to_string(&anchors).map_err(|err| EngineError::Io(err.to_string()))?;
         write_atomically(&self.dir.join(LINKS), anchors.as_bytes())?;
         write_atomically(&self.dir.join(ORIGIN_LEN), origin_len.as_bytes())?;
+        let seen = self.seen.map(|h| h.to_hex().to_string()).unwrap_or_default();
+        write_atomically(&self.dir.join(ORIGIN_SEEN), seen.as_bytes())?;
         write_atomically(&self.dir.join(ORIGIN), origin.unwrap_or_default().as_bytes())?;
         write_atomically(&self.dir.join(SESSION), text.as_bytes())?;
         self.anchor = Some(anchor);
@@ -571,6 +587,9 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     *e.session_mut() = s;
     e.renew_state_generations();
     e.path = origin;
+    // What the lost session knew its file held: another copy can have saved there before the last autosave.
+    let seen = std::fs::read_to_string(left.dir.join(ORIGIN_SEEN)).ok().and_then(|h| blake3::Hash::from_hex(h.trim()).ok());
+    e.file_seen = e.path.as_deref().and_then(|own| seen.or_else(|| crate::io::held_by(Path::new(own))));
     if let Some((plan, takes, placed)) = unfinished {
         // A take repaired in a Media Folder whose drive went away before it could be read is
         // placed by recovering again from the plan, once the drive is back.
@@ -1065,6 +1084,55 @@ mod tests {
         assert_eq!(paths, [(true, false), (false, true)]);
         assert_eq!(levels(&r), [0.5, -0.25]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A recovery that has its session's file notices when another copy saves there before it does.
+    #[test]
+    fn a_recovery_does_not_replace_what_is_saved_to_its_file_later() {
+        let dir = Gone(folder("autosave-saved-after"));
+        let path = dir.0.join("Song/Song.scraft");
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+        backdate(&path);
+        record(&mut e, -0.25);
+        let mut a = Autosave::create(&dir.0.join("Autosave"), "Song").unwrap();
+        a.write(e.session(), e.path.as_deref(), None).unwrap();
+        drop(a);
+        let left = leftovers(&dir.0.join("Autosave"));
+        let mut r = Engine::default();
+        recover(&mut r, &left[0]).unwrap();
+        assert_eq!(r.path.as_deref(), path.to_str());
+        std::fs::write(&path, b"another copy's work").unwrap();
+        assert!(r.execute("session.save", &serde_json::json!({})).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"another copy's work");
+    }
+
+    /// What another copy saved to the session's file before the last autosave isn't replaced by the recovery either.
+    #[test]
+    fn a_recovery_does_not_replace_what_was_saved_to_its_file_before_the_autosave() {
+        for theirs in [true, false] {
+            let dir = Gone(folder("autosave-saved-before"));
+            let path = dir.0.join("Song/Song.scraft");
+            let mut e = Engine::default();
+            record(&mut e, 0.5);
+            crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+            if theirs {
+                std::fs::write(&path, b"another copy's work").unwrap();
+            }
+            backdate(&path);
+            record(&mut e, -0.25);
+            let w = Autosaver::new(dir.0.join("Autosave"));
+            w.write_open(&e, None);
+            w.flush().unwrap();
+            drop(w);
+            let left = leftovers(&dir.0.join("Autosave"));
+            let mut r = Engine::default();
+            recover(&mut r, &left[0]).unwrap();
+            assert_eq!(r.path.as_deref(), path.to_str());
+            assert_eq!(r.execute("session.save", &serde_json::json!({})).is_err(), theirs);
+            assert_eq!(std::fs::read(&path).unwrap() == b"another copy's work", theirs);
+        }
     }
 
     /// Recovering again from an autosave whose session was saved since (one kept to place a take
@@ -2163,7 +2231,7 @@ mod tests {
             }
             // The writer thread reports it as it reports any failed autosave.
             let failure = Arc::new(Mutex::new(None));
-            let pending = Some((e.session_arc(), None, None));
+            let pending = Some((e.session_arc(), None, None, None));
             let mut w = Writer {
                 root: dir.0.join("Writer"),
                 failure: Arc::clone(&failure),
