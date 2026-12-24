@@ -1349,9 +1349,9 @@ dependencies = [
 [[package]]
 name = "craft-aaf"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
+source = "git+https://github.com/s0lidr0ck/craft-libs?rev=e4ef7cdecf01b1dc26bc9fa534732db4b2b14269#e4ef7cdecf01b1dc26bc9fa534732db4b2b14269"
 dependencies = [
- "craft-audio",
+ "craft-audio 0.1.0 (git+https://github.com/s0lidr0ck/craft-libs?rev=e4ef7cdecf01b1dc26bc9fa534732db4b2b14269)",
  "craft-cfb",
  "craft-timeline",
  "thiserror 2.0.21",
@@ -1394,14 +1394,25 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
 dependencies = [
  "craft-behavior",
- "craft-media",
+ "craft-media 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
  "craft-theme",
  "craft-ui",
- "craft-xml",
+ "craft-xml 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
  "egui",
  "log",
  "serde",
  "symphonia",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-audio"
+version = "0.1.0"
+source = "git+https://github.com/s0lidr0ck/craft-libs?rev=e4ef7cdecf01b1dc26bc9fa534732db4b2b14269#e4ef7cdecf01b1dc26bc9fa534732db4b2b14269"
+dependencies = [
+ "craft-media 0.1.0 (git+https://github.com/s0lidr0ck/craft-libs?rev=e4ef7cdecf01b1dc26bc9fa534732db4b2b14269)",
+ "craft-xml 0.1.0 (git+https://github.com/s0lidr0ck/craft-libs?rev=e4ef7cdecf01b1dc26bc9fa534732db4b2b14269)",
+ "log",
  "thiserror 2.0.21",
 ]
 
@@ -1452,7 +1463,7 @@ dependencies = [
 [[package]]
 name = "craft-cfb"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
+source = "git+https://github.com/s0lidr0ck/craft-libs?rev=e4ef7cdecf01b1dc26bc9fa534732db4b2b14269#e4ef7cdecf01b1dc26bc9fa534732db4b2b14269"
 
 [[package]]
 name = "craft-cloud-ui"
@@ -1608,7 +1619,7 @@ dependencies = [
  "craft-i18n",
  "craft-tracked",
  "craft-ui-macros",
- "craft-xml",
+ "craft-xml 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
  "egui",
  "serde",
  "serde_json",
@@ -1633,13 +1644,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-media"
+version = "0.1.0"
+source = "git+https://github.com/s0lidr0ck/craft-libs?rev=e4ef7cdecf01b1dc26bc9fa534732db4b2b14269#e4ef7cdecf01b1dc26bc9fa534732db4b2b14269"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-media-catalog"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
 dependencies = [
  "blake3",
- "craft-audio",
- "craft-media",
+ "craft-audio 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
+ "craft-media 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1749,7 +1768,7 @@ name = "craft-score"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
 dependencies = [
- "craft-xml",
+ "craft-xml 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
 ]
 
 [[package]]
@@ -1757,9 +1776,9 @@ name = "craft-scraft-format"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
 dependencies = [
- "craft-audio",
+ "craft-audio 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
  "craft-midi",
- "craft-time",
+ "craft-time 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
  "craft-zip",
  "serde",
  "serde_json",
@@ -1790,7 +1809,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e3863
 dependencies = [
  "craft-geom",
  "craft-pathops",
- "craft-xml",
+ "craft-xml 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
  "flate2",
  "kurbo",
  "quick-xml 0.41.0",
@@ -1833,11 +1852,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-time"
+version = "0.1.0"
+source = "git+https://github.com/s0lidr0ck/craft-libs?rev=e4ef7cdecf01b1dc26bc9fa534732db4b2b14269#e4ef7cdecf01b1dc26bc9fa534732db4b2b14269"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-timeline"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
+source = "git+https://github.com/s0lidr0ck/craft-libs?rev=e4ef7cdecf01b1dc26bc9fa534732db4b2b14269#e4ef7cdecf01b1dc26bc9fa534732db4b2b14269"
 dependencies = [
- "craft-time",
+ "craft-time 0.1.0 (git+https://github.com/s0lidr0ck/craft-libs?rev=e4ef7cdecf01b1dc26bc9fa534732db4b2b14269)",
  "serde",
  "web-time",
 ]
@@ -2049,7 +2077,7 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
 dependencies = [
  "craft-jpeg",
- "craft-media",
+ "craft-media 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
  "rav1e",
  "rayon",
  "thiserror 2.0.21",
@@ -2104,6 +2132,16 @@ dependencies = [
 name = "craft-xml"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
+dependencies = [
+ "quick-xml 0.41.0",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-xml"
+version = "0.1.0"
+source = "git+https://github.com/s0lidr0ck/craft-libs?rev=e4ef7cdecf01b1dc26bc9fa534732db4b2b14269#e4ef7cdecf01b1dc26bc9fa534732db4b2b14269"
 dependencies = [
  "quick-xml 0.41.0",
  "serde",
@@ -6606,7 +6644,7 @@ version = "0.21.0"
 dependencies = [
  "chrono",
  "clap",
- "craft-audio",
+ "craft-audio 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
  "craft-automation",
  "craft-control",
  "craft-nightly",
@@ -6648,7 +6686,7 @@ name = "soundcraft-automation"
 version = "0.21.0"
 dependencies = [
  "clap",
- "craft-audio",
+ "craft-audio 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
  "craft-automation",
  "craft-control",
  "craft-mcp-server",
@@ -6682,7 +6720,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "clap_mangen",
- "craft-audio",
+ "craft-audio 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
  "log",
  "same-file",
  "serde",
@@ -6713,13 +6751,13 @@ dependencies = [
  "blake3",
  "cfb",
  "craft-aaf",
- "craft-audio",
+ "craft-audio 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
  "craft-docpath",
- "craft-media",
+ "craft-media 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
  "craft-media-catalog",
  "craft-score",
  "craft-scraft-format",
- "craft-xml",
+ "craft-xml 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
  "log",
  "proptest",
  "rustix 1.1.6",
@@ -6775,7 +6813,7 @@ dependencies = [
 name = "soundcraft-mix"
 version = "0.21.0"
 dependencies = [
- "craft-audio",
+ "craft-audio 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
  "log",
  "rayon",
  "soundcraft-au-host",
@@ -6799,7 +6837,7 @@ name = "soundcraft-playback"
 version = "0.21.0"
 dependencies = [
  "cpal",
- "craft-audio",
+ "craft-audio 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
  "log",
  "midir",
  "serde",
@@ -6815,14 +6853,14 @@ dependencies = [
 name = "soundcraft-time"
 version = "0.21.0"
 dependencies = [
- "craft-time",
+ "craft-time 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
 ]
 
 [[package]]
 name = "soundcraft-ui-egui"
 version = "0.21.0"
 dependencies = [
- "craft-audio",
+ "craft-audio 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
  "craft-automation",
  "craft-behavior",
  "craft-control",
@@ -6862,7 +6900,7 @@ dependencies = [
 name = "soundcraft-video"
 version = "0.21.0"
 dependencies = [
- "craft-media",
+ "craft-media 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
  "craft-video",
  "proptest",
  "serde",
@@ -6892,7 +6930,7 @@ dependencies = [
 name = "soundcraft-web"
 version = "0.21.0"
 dependencies = [
- "craft-audio",
+ "craft-audio 0.1.0 (git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016)",
  "craft-web-api",
  "eframe",
  "egui",
