@@ -182,7 +182,7 @@ pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl 
             if heard.contains(&t.id) {
                 continue;
             }
-            let muted = muted(t) || !fader_opens(s, t, range);
+            let muted = muted(t) || muted_all_through(t, range) || !fader_opens(s, t, range);
             let sent =
                 |(slot, send): (usize, &SendSlot)| routes.contains(&send.target) && (!muted || send.pre_fader) && send_opens(s, t, slot, send, range);
             if (!muted && routes.contains(&t.mixer.output)) || t.mixer.sends.iter().enumerate().filter_map(|(i, x)| Some((i, x.as_ref()?))).any(sent)
@@ -204,7 +204,8 @@ pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl 
 fn send_opens(s: &Session, t: &Track, slot: usize, send: &SendSlot, range: Range) -> bool {
     let Route::Bus(bus) = &send.target else { return false };
     let ordinary = !t.format.is_ambisonic() && !s.busses.iter().any(|b| b.id == *bus && b.format.is_ambisonic());
-    if send.mute && (!ordinary || send_automation::Reader::for_send(t, AutoParam::SendMute, slot, 0).is_none()) {
+    let mute = ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, slot, range.start)).flatten();
+    if mute.map_or(send.mute, |mute| mute.mutes_all_through(range)) {
         return false;
     }
     let lane = u8::try_from(slot).ok().and_then(|i| t.lane(&AutoParam::SendLevel(i)));
@@ -212,6 +213,13 @@ fn send_opens(s: &Session, t: &Track, slot: usize, send: &SendSlot, range: Range
         .filter(|l| t.mixer.automation_mode.reads() && !l.points.is_empty())
         .map_or(Level::Fixed(send.level_db), |l| Level::Lane(l, send.level_db));
     ever_opens(&[level], range)
+}
+
+/// Whether the mute automation of `t` keeps it silent all through `range`.
+fn muted_all_through(t: &Track, range: Range) -> bool {
+    let (Some(muted), Some(lane)) = (crate::strip::mute_automation_at(t), t.lane(&AutoParam::Mute)) else { return false };
+    // Between two points the value stays between theirs.
+    muted(range.start) && muted(range.end.saturating_sub(1)) && lane.points.iter().filter(|p| range.contains(p.at)).all(|p| p.value >= 0.5)
 }
 
 /// Whether the fader of `t`, with its trim automation and its VCA master, is above silence anywhere in `range`.

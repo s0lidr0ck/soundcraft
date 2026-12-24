@@ -1026,7 +1026,7 @@ impl Bounce {
                     // (without the latency flush past the end)
                     let start = self.render.rendered().start;
                     let range = Range::new(start, start.saturating_add(i64::try_from(self.source_frames).unwrap_or(i64::MAX)));
-                    self.missing_audio = missing_audio(&self.session, &self.render.tracks_heard(&self.session), range);
+                    self.missing_audio = missing_audio(&self.session, &self.render.tracks_heard(&self.session, range), range);
                     if !self.measuring {
                         return self.finish(live);
                     }
