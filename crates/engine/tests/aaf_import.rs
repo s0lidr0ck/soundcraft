@@ -94,6 +94,33 @@ fn an_import_read_ahead_is_placed_in_the_session_as_it_is_by_then() {
     other["offset_samples"] = json!(-172900000);
     assert!(AafImport::new(&e, &other).is_err(), "refused before anything is read");
 }
+/// Stop also ends the reading of an MXF recording, which can be long and on a slow drive.
+#[cfg(any(unix, windows))]
+#[test]
+fn stopping_an_import_ends_the_mxf_recording_being_read() {
+    use soundcraft_engine::aaf::AafImport;
+    let (_folder, mut e, args) = direct_mxf();
+    let preview = e.execute("file.preview_aaf", &args).unwrap();
+    let params = json!({"plan": preview["plan"], "media_dir": args["media_dir"], "selected": [0]});
+    let asked = std::cell::Cell::new(0);
+    let stopped = AafImport::new(&e, &params).unwrap().run(|| asked.replace(asked.get() + 1) > 0);
+    assert!(stopped.is_err_and(|e| e.to_string().contains("stopped")));
+    assert!(AafImport::new(&e, &params).unwrap().run(|| false).is_ok());
+}
+/// Audio offered for an import that was refused isn't used by a later one.
+#[test]
+fn audio_of_a_refused_import_can_be_dropped() {
+    let f = Fixture::new();
+    let mut e = existing();
+    let read = soundcraft_engine::aaf::AafImport::new(&e, &f.params).unwrap().run(|| false).unwrap();
+    e.transport.playing = true;
+    e.offer_aaf(read);
+    assert!(e.execute("file.import_aaf", &f.params).is_err());
+    e.drop_offered_imports();
+    e.transport.playing = false;
+    std::fs::remove_file(f.dir.join("Source á with spaces.wav")).unwrap();
+    assert!(e.execute("file.import_aaf", &f.params).is_err(), "it reads the file, which is gone");
+}
 #[test]
 fn relative_mapping_and_track_selection_do_not_replace_existing_tracks() {
     let mut f = Fixture::new();

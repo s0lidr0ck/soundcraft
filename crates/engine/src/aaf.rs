@@ -383,7 +383,12 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
             }
             #[cfg(any(unix, windows))]
             if src.media_identity.is_some() {
-                if let Some(audio) = linked::load(&mut finder, src, rate) {
+                let audio = linked::load(&mut finder, src, rate, stopped);
+                // Not a recording that is offline: it wasn't read to its end.
+                if stopped() {
+                    return Err(stop());
+                }
+                if let Some(audio) = audio {
                     incoming.pool.insert(src.id, audio);
                 }
                 continue;

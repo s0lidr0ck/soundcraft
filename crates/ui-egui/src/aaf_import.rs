@@ -215,7 +215,10 @@ fn finish_import(state: &mut ImportState, app: &mut SoundApp) {
 }
 
 fn add_tracks(state: &mut ImportState, app: &mut SoundApp, params: Value) {
-    match app.run("file.import_aaf", params) {
+    let imported = app.run("file.import_aaf", params);
+    // A refused import leaves its audio with the engine.
+    app.engine.drop_offered_imports();
+    match imported {
         Ok(v) => {
             state.report = Some(v);
             state.open = false;

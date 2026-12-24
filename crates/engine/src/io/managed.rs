@@ -282,9 +282,9 @@ impl Finder {
 
     /// AAF preflight charged the declared source length. Verify it before
     /// allocating a decoded buffer or building a streamed waveform overview.
-    pub(crate) fn load_aaf(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, rate: u32) -> Result<Loaded> {
+    pub(crate) fn load_aaf(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, rate: u32, stop: &dyn Fn() -> bool) -> Result<Loaded> {
         let file = self.open_candidate(path)?;
-        let how = How { described: Some((src.sample_rate, src.channels, src.frames)), ..How::default() };
+        let how = How { described: Some((src.sample_rate, src.channels, src.frames)), stop };
         let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), Want::streamed(rate), how)?;
         check_source(src, path, rate, loaded)
     }
@@ -915,7 +915,7 @@ mod tests {
             e.execute("file.import_audio", &json!({"path":path,"link":true})).unwrap();
             let src = e.session().sources.last().unwrap();
             let finder = Finder::for_import(&e, dir.path());
-            let loaded = finder.load_aaf(src, &path, None, 48_000).unwrap();
+            let loaded = finder.load_aaf(src, &path, None, 48_000, &|| false).unwrap();
             assert_eq!(soundcraft_mix::streamed(&loaded.audio).is_some(), frames >= threshold);
             assert_eq!(linked_cost(frames, 1).unwrap() < frames, frames >= threshold);
         }
