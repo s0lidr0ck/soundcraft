@@ -388,7 +388,7 @@ fn finish(app: &mut SoundApp) {
             }
             app.engine.drop_offered_imports();
         }
-        Err(e) => app.ui.status = e,
+        Err(e) => app.ui.say(e),
     }
 }
 
