@@ -10,9 +10,9 @@ on:
         required: true
         type: string
       what:
-        description: Tests, an app to try, or both; `start` opens a release build and bounces the demo song (needs apps/soundcraft/examples/smoke.rs in the branch)
+        description: Tests, an app to try, or both; `start` opens a release build and bounces the demo song (needs apps/soundcraft/examples/smoke.rs in the branch); `lint` is clippy on Linux, whatever the systems
         type: choice
-        options: [both, tests, app, start]
+        options: [both, tests, app, start, lint]
         default: both
       systems:
         description: Windows, macOS, or both
@@ -339,3 +339,45 @@ jobs:
             smoke-out/smoke-settings/logs
           if-no-files-found: warn
           retention-days: 3
+
+  # Clippy as the project's own checks run it, on Linux with the newest Rust, and the web build.
+  lint:
+    name: Lint (Linux)
+    needs: plan
+    if: inputs.what == 'lint'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: ${{ env.CRAFT_FONTS_REF }}
+          path: craft-fonts
+          persist-credentials: false
+      - name: Rust and packages
+        run: |
+          set -euo pipefail
+          {
+            echo "CRAFT_FONTS_DIR=$GITHUB_WORKSPACE/craft-fonts"
+            echo "CRAFT_FONTS_REQUIRED=1"
+          } >>"$GITHUB_ENV"
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown --no-self-update
+          rustup default stable
+          rustc -V
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev libgl1-mesa-dev libasound2-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: lint
+      - name: Clippy, format and the web build
+        run: |
+          set -uo pipefail
+          bad=0
+          cargo fmt --all -- --check || bad=1
+          cargo clippy --workspace --all-targets --keep-going -- -D warnings || bad=1
+          cargo xtask wasm || bad=1
+          [[ "$bad" = 0 ]]
