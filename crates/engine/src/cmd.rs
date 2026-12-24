@@ -24,6 +24,7 @@ mod file;
 mod health;
 pub(crate) mod impulse;
 mod instrument;
+mod merge_strip;
 mod midi;
 pub(crate) mod midi_clipboard;
 mod midi_overlaps;
