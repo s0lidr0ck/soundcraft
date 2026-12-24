@@ -745,7 +745,11 @@ mod tests {
         assert_eq!(h.state().aaf_import.preview.as_ref().map(|p| p["sample_rate"].clone()), Some(json!(48_000)), "{:?}", h.state().aaf_import.error);
         h.run_steps(1);
         h.get_by_label("Import").click();
-        h.run_steps(3);
+        h.run_steps(2);
+        while h.state().aaf_import.importing.is_some() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.run_steps(1);
+        }
         let app = h.state();
         assert_eq!((app.aaf_import.error.as_deref(), app.engine.session().tracks.len()), (None, 4));
     }
