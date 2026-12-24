@@ -110,7 +110,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Plugins Active At Last Crash",
             [],
             None,
-            "{} → {plugins: [{plugin, format, action: load|set_up|restore_state|save_state|open_window|close_window|callback, switched_off}]} — what plugins were being asked to do when an earlier run of the desktop app ended without quitting, found when this one started; empty after a normal exit, in the command-line tools, when the app runs without saved settings, and for a crash in between those actions, which is not noted: while a plugin was only processing audio, or while its window was open and being used; one that is switched_off isn't loaded in this run (plugins.load_again loads it)",
+            "{} → {plugins: [{plugin, format, action: load|set_up|restore_state|save_state|open_window|close_window|callback, switched_off}], playing, all_switched_off} — what plugins were being asked to do when an earlier run of the desktop app ended without quitting, found when this one started; empty after a normal exit, in the command-line tools, when the app runs without saved settings, and for a crash in between those actions; playing is the name of the session whose audio ran through installed plugins then, null when none did (which plugin it was isn't known, and closing the app by force leaves it too); all_switched_off says that every installed plugin is kept off because of that; what is switched off isn't loaded in this run (plugins.load_again loads it)",
             always,
             |e, _| Ok(last_crash(e))
         ),
@@ -119,7 +119,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Plugin Again After Crash",
             [],
             None,
-            "{plugin, format} (as plugins.last_crash gives them) — loads a plugin that is switched off in this run because an earlier one ended inside it; the open session gets it back with its settings, and it may end the app again → {plugin, format}; an error when it isn't switched off",
+            "{plugin?, format?} (as plugins.last_crash gives them; both or neither) — loads a plugin that is switched off in this run because an earlier one ended inside it or during playback, or without them every plugin that is; the open session gets them back with their settings, and they may end the app again → {plugin, format}, or {all: true}; an error when it isn't switched off",
             always,
             |_, p| load_again(p)
         ),
@@ -131,11 +131,14 @@ fn last_crash(e: &Engine) -> Value {
         let off = plugin_activity::is_held(&n.format, &n.plugin);
         json!({"plugin": n.plugin, "format": n.format, "action": n.action, "switched_off": off})
     };
-    json!({"plugins": e.plugin_crashes.iter().map(one).collect::<Vec<_>>()})
+    json!({"plugins": e.plugin_crashes.iter().map(one).collect::<Vec<_>>(), "playing": e.crashed_playing, "all_switched_off": plugin_activity::all_held()})
 }
 
 fn load_again(p: &Value) -> Result<Value> {
     const CMD: &str = "plugins.load_again";
+    if ["plugin", "format"].iter().all(|k| p.get(k).is_none_or(Value::is_null)) {
+        return if plugin_activity::release_all() { Ok(json!({"all": true})) } else { Err(bad(CMD, "no plugin is switched off")) };
+    }
     let plugin = str_param(p, "plugin").ok_or_else(|| bad(CMD, "`plugin` required"))?;
     let format = str_param(p, "format").ok_or_else(|| bad(CMD, "`format` required"))?;
     if !plugin_activity::release(format, plugin) {

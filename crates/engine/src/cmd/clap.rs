@@ -46,7 +46,7 @@ pub(super) fn unknown_plugin(cmd: &str, id: &str) -> crate::EngineError {
 
 pub(super) fn held_error(cmd: &str, id: &str) -> Option<crate::EngineError> {
     let name = held_name(id)?;
-    let why = soundcraft_dsp::plugin_activity::HELD_REASON;
+    let why = soundcraft_dsp::plugin_activity::held_reason();
     Some(super::bad(cmd, format!("`{name}` isn't loaded: {why} (plugins.load_again loads it)")))
 }
 

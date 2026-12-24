@@ -68,6 +68,8 @@ impl SoundApp {
             autosaved_rev: 0,
             leftovers: Vec::new(),
             plugin_crash_notices: Vec::new(),
+            playback_crash: None,
+            playback_noted: (false, 0, 0),
             open_after_crash_notice: Vec::new(),
             panic_rev: 0,
             preset_dir: None,
@@ -364,6 +366,7 @@ impl SoundApp {
         self.watch_input();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
+        self.note_playback(false);
         // A state given again unchanged moves only the generations, which the player must have too.
         let releases = soundcraft_dsp::plugin_activity::releases();
         if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count || releases != self.last_releases {
@@ -545,6 +548,7 @@ impl SoundApp {
         if !self.native_menu_bar {
             menus::menu_bar(self, ui);
         }
+        plugin_crash::strip(self, ui);
         // Here and not in the Edit window, which isn't drawn while the Mix window is shown.
         crate::waveform::sweep(&ctx);
         // With the Mix window in its own native window, the main window keeps Edit.

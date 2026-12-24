@@ -1,4 +1,5 @@
-//! Says which plugin an earlier run was inside when it ended unexpectedly.
+//! Says which plugin an earlier run was inside when it ended unexpectedly, or, when it ended during playback and
+//! nobody knows which one it was, offers to go on with every installed plugin switched off.
 
 use crate::SoundApp;
 use crate::theme::{Tokens, bold};
@@ -6,9 +7,17 @@ use egui::{Align2, vec2};
 use serde_json::json;
 use soundcraft_dsp::plugin_activity::{self, Action, Note};
 
+/// Whether a notice is still up. What may load the same plugin again waits for it.
+pub(crate) fn asking(app: &SoundApp) -> bool {
+    !app.plugin_crash_notices.is_empty() || app.playback_crash.is_some()
+}
+
 /// Show the notices of the last crash, one at a time.
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
-    let Some(note) = app.plugin_crash_notices.first().cloned() else { return };
+    let Some(note) = app.plugin_crash_notices.first().cloned() else {
+        during_playback(app, ctx);
+        return;
+    };
     let mut open = true;
     let mut seen = crate::framework::escape_pressed(ctx);
     let mut load_again = false;
@@ -56,15 +65,98 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
     if !open || seen {
         app.plugin_crash_notices.retain(|n| *n != note);
-        if app.plugin_crash_notices.is_empty() {
-            let files = std::mem::take(&mut app.open_after_crash_notice);
-            // The person gave these, whoever closed the notice: an agent's folders don't limit them.
-            soundcraft_engine::file_access::unconfined(|| {
-                for path in files {
-                    super::open_path(app, &path);
-                }
-            });
+        open_waiting(app);
+    }
+}
+
+/// Opens the files that waited, once every notice was seen.
+fn open_waiting(app: &mut SoundApp) {
+    if asking(app) {
+        return;
+    }
+    let files = std::mem::take(&mut app.open_after_crash_notice);
+    // The person gave these, whoever closed the notice: an agent's folders don't limit them.
+    soundcraft_engine::file_access::unconfined(|| {
+        for path in files {
+            super::open_path(app, &path);
         }
+    });
+}
+
+/// The question after a crash during playback. The plugins are off until it is answered, so leaving it any other way
+/// than with Open as Usual keeps them off.
+fn during_playback(app: &mut SoundApp, ctx: &egui::Context) {
+    let Some(session) = app.playback_crash.clone() else { return };
+    let mut open = true;
+    let mut keep_off = crate::framework::escape_pressed(ctx);
+    let mut as_usual = false;
+    egui::Window::new(egui::RichText::new(crate::localization::text("SoundCraft Closed Unexpectedly")).font(bold(13.0)))
+        .id(egui::Id::unique("SoundCraft Closed During Playback"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(440.0)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0))
+        .show(ctx, |ui| {
+            ui.label(crate::localized_format!(
+                "SoundCraft closed unexpectedly while “{session}” was playing. One of your installed plugins may be the cause.",
+                session = session
+            ));
+            ui.add_space(4.0);
+            ui.label(crate::localization::text(
+                "You can open the session with all installed plugins switched off. Their settings are kept, and SoundCraft’s own plugins stay on. To switch them back on, click Turn Plugins On at the top of the window.",
+            ));
+            ui.separator();
+            ui.horizontal(|ui| {
+                let t = Tokens::current();
+                let text = egui::RichText::new(crate::localization::text("Open With Plugins Off")).color(t.text_on(t.accent_dark));
+                let off = ui.add(egui::Button::new(text).fill(t.accent_dark));
+                let usual = egui::Button::new(crate::localization::text("Open as Usual")).stroke(egui::Stroke::new(1.0, t.text_dim));
+                as_usual = ui.add(usual).clicked();
+                // Once, so the keyboard and a screen reader land on it and can leave again.
+                if !ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(off.id), true)) {
+                    off.request_focus();
+                }
+                keep_off |= off.clicked();
+            });
+        });
+    if as_usual {
+        turn_all_on(app);
+    }
+    if !open || keep_off || as_usual {
+        app.playback_crash = None;
+        open_waiting(app);
+    }
+}
+
+fn turn_all_on(app: &mut SoundApp) {
+    if let Err(e) = app.run("plugins.load_again", json!({})) {
+        app.ui.status = crate::localization::error_text(&e);
+    }
+}
+
+/// While every installed plugin is switched off, says so along the top of the window and turns them back on.
+pub fn strip(app: &mut SoundApp, ui: &mut egui::Ui) {
+    if asking(app) || !plugin_activity::all_held() {
+        return;
+    }
+    let t = Tokens::current();
+    let on = t.text_on(t.accent_dark);
+    let frame = egui::Frame::NONE.fill(t.accent_dark).inner_margin(egui::Margin::symmetric(12, 0));
+    let mut turn_on = false;
+    egui::Panel::top("installed_plugins_off").exact_size(30.0).frame(frame).show(ui, |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let text = egui::RichText::new(crate::localization::text("Turn Plugins On")).font(bold(13.0)).color(t.accent_dark);
+            turn_on = ui.add(egui::Button::new(text).fill(on)).clicked();
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new(crate::localization::text("Installed plugins are off")).font(bold(13.0)).color(on));
+                let why = crate::localization::text("SoundCraft closed unexpectedly during playback. Their settings are kept.");
+                ui.add(egui::Label::new(egui::RichText::new(why).color(on)).truncate());
+            });
+        });
+    });
+    if turn_on {
+        turn_all_on(app);
     }
 }
 
