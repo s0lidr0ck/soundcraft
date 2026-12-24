@@ -1695,6 +1695,8 @@ mod tests {
             reads.store(0, std::sync::atomic::Ordering::Relaxed);
             // A press that is refused doesn't wait for the disk.
             let recorder = app.recorder.take();
+            // (as after a failed try, or the computer's own input would be opened)
+            app.recorder_failed = true;
             app.start_recording();
             assert!(!app.engine.transport.recording);
             assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0, "nothing is read for a refused pass");
