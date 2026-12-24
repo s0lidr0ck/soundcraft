@@ -215,6 +215,7 @@ pub fn specs() -> Vec<CommandSpec> {
 fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids = clip_ids_param(e, p);
     let ratio = f64_or(p, "ratio", 1.0).clamp(0.05, 20.0);
+    let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
     let mut rendered = 0;
     for id in &ids {
@@ -236,7 +237,7 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
             continue;
         }
         let out_len = soundcraft_time::to_samples(base.length as f64 * ratio).max(1);
-        let Some(src) = super::more_util::render_stretched(s, "clip.elastic_properties", &base, out_len)? else { continue };
+        let Some(src) = super::more_util::render_stretched(s, folder.as_ref(), "clip.elastic_properties", &base, out_len)? else { continue };
         if orig.is_none()
             && let soundcraft_model::ClipContent::Audio { source, offset } = base.content
         {
@@ -280,7 +281,7 @@ fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// The audio a warped clip was rendered from, while that file is still in the session.
-fn warp_original(s: &soundcraft_model::Session, id: ClipId) -> Option<(soundcraft_model::SourceId, Samples, Samples)> {
+pub(super) fn warp_original(s: &soundcraft_model::Session, id: ClipId) -> Option<(soundcraft_model::SourceId, Samples, Samples)> {
     let v = |k: &str| s.edit.values.get(&format!("elastic.{}.{k}", id.0)).copied();
     let src = soundcraft_model::SourceId(v("src")? as u64);
     s.source(src)?;
@@ -376,7 +377,8 @@ fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         for (at, nc) in copies {
             let length = nc.length;
-            let _ = crate::edit::paste(s, tid, at, &[nc], length, false);
+            let placed = crate::edit::paste(s, tid, at, &[nc], length, false).unwrap_or_default();
+            crate::clip_effects::share(s, placed.into_iter().map(|copy| (id, copy)));
             made += 1;
         }
     }

@@ -291,6 +291,7 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
 fn remove_pitch_shift(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "clip.remove_pitch_shift";
     let ids = clip_ids_param(e, p);
+    let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
     let mut n = 0;
     for cid in ids {
@@ -299,7 +300,7 @@ fn remove_pitch_shift(e: &mut Engine, p: &Value) -> Result<Value> {
         if !c.is_audio() || (c.stretch - 1.0).abs() < 1e-9 || !c.stretch.is_finite() {
             continue;
         }
-        let Some(src) = render_stretched(s, id, &c, c.length)? else { continue };
+        let Some(src) = render_stretched(s, folder.as_ref(), id, &c, c.length)? else { continue };
         let mut nc = c.clone();
         nc.content = ClipContent::Audio { source: src, offset: 0 };
         nc.stretch = 1.0;
@@ -332,6 +333,31 @@ mod tests {
         let (mut e, _t, ids) = engine_with(&[(0, 100, 0)]);
         e.execute("clip.effects_set", &json!({"clip": ids[0].0, "params": {"gain": 500.0}})).unwrap();
         assert_eq!(e.session().edit.values.get(&format!("clip_fx.{}.gain", ids[0].0)).copied(), Some(24.0));
+    }
+
+    /// Reset Edit Settings has no undo, so it must leave what the session sounds like alone.
+    #[test]
+    fn reset_edit_settings_keeps_the_clip_effects() {
+        let (mut e, _t, ids) = engine_with(&[(0, 100, 0)]);
+        e.execute("clip.effects_set", &json!({"clip": ids[0].0, "params": {"gain": -12.0}})).unwrap();
+        e.execute("clip.effects_bypass", &json!({"clip": ids[0].0})).unwrap();
+        e.execute("options.loop_playback", &json!({"value": true})).unwrap();
+        let before = e.session().edit.clone();
+        e.execute("setup.reset_edit_state", &json!({})).unwrap();
+        let edit = &e.session().edit;
+        assert_eq!((&edit.values, &edit.flags), (&before.values, &before.flags));
+        assert!(!edit.loop_playback, "the editing settings are reset");
+        let lead = e.session_mut().add_track(TrackKind::Midi, ChannelFormat::Mono, None);
+        for (setting, params) in [
+            ("view.clip_sync_point", json!({})),
+            ("view.expanded_send_a", json!({"value": true})),
+            ("midi.reference_tracks", json!({"tracks": [lead.0]})),
+        ] {
+            e.execute(setting, &params).unwrap();
+            assert_ne!(e.session().edit.flags, before.flags, "{setting}");
+            e.execute("setup.reset_edit_state", &json!({})).unwrap();
+            assert_eq!(e.session().edit.flags, before.flags, "{setting}, kept as a flag, is reset too");
+        }
     }
 
     #[test]

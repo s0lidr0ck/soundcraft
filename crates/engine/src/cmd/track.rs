@@ -197,8 +197,16 @@ pub fn specs() -> Vec<CommandSpec> {
             |t, v| t.frozen = v,
             |t| t.frozen
         )),
-        cmd!("track.commit", "Commit...", ["Track"], Some("Alt+Shift+C"), "{tracks?}", has_selection, commit),
-        cmd!("track.bounce", "Bounce...", ["Track"], Some("Cmd+Alt+Shift+B"), "{tracks?}", has_selection, commit),
+        cmd!(
+            "track.commit",
+            "Commit...",
+            ["Track"],
+            Some("Alt+Shift+C"),
+            "{tracks?} → tracks; a warning and failed_plugins as file.bounce_mix gives them",
+            has_selection,
+            commit
+        ),
+        cmd!("track.bounce", "Bounce...", ["Track"], Some("Cmd+Alt+Shift+B"), "{tracks?} → as track.commit", has_selection, commit),
         cmd!("track.bypass_inserts", "All", ["Track", "Bypass Inserts"], Some("Shift+A"), "{tracks?, bypass?: bool}", has_selection, bypass_inserts),
         cmd!(
             "track.mute_sends",
@@ -319,6 +327,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let last = clips.iter().map(|c| c.end()).max().unwrap_or(0);
                 crate::edit::clear_range(s, t, soundcraft_time::Range::new(r.start + first, r.start + last), false);
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
+                crate::clip_effects::share(s, clips.iter().map(|c| c.id).zip(ids.iter().copied()));
                 Ok(json!({"clips": ids}))
             }
         ),
@@ -327,7 +336,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Input",
             [],
             None,
-            "{tracks?, input: none|bus name|hardware name; MIDI and instrument tracks: none|MIDI:<channel 1-16 or *>:<device or *>}",
+            "{tracks?, input: none|bus name|hardware name, hardware?: true takes a hardware name even if a bus has it; MIDI and instrument tracks: none|MIDI:<channel 1-16 or *>:<device or *>}",
             has_selection,
             |e, p| route(e, p, true)
         ),
@@ -1162,6 +1171,28 @@ fn split_preflight(s: &Session, tracks: &[TrackId]) -> Result<()> {
     }
     Ok(())
 }
+
+/// Hands channel `ch` of `audio` to `out` a block at a time.
+fn one_channel(audio: &soundcraft_model::SourceAudio, ch: usize, out: &mut crate::io::RenderOut) -> Result<()> {
+    let missing = || bad("track.split_into_mono", "source channel unavailable");
+    let Some(st) = soundcraft_mix::streamed(audio) else {
+        return crate::io::copy_blocks(std::slice::from_ref(audio.buffer.channels.get(ch).ok_or_else(missing)?), out);
+    };
+    let mut stopped = None;
+    let read = st.for_each_block(&mut |block| {
+        let one = block.get(ch).ok_or_else(|| "source channel unavailable".to_string())?;
+        out(std::slice::from_ref(one), one.len()).map_err(|err| {
+            let why = err.to_string();
+            stopped = Some(err);
+            why
+        })
+    });
+    match stopped {
+        Some(err) => Err(err),
+        None => read.map_err(|err| bad("track.split_into_mono", err)),
+    }
+}
+
 /// The two mono audio tracks to merge out of `tracks`, upper one first; at least one has a clip that sounds.
 fn mono_pair(s: &Session, tracks: &[TrackId]) -> std::result::Result<(TrackId, TrackId), String> {
     let mut found = s.tracks.iter().filter(|t| tracks.contains(&t.id));
@@ -1219,6 +1250,7 @@ fn merge_to_stereo(e: &mut Engine, p: &Value) -> Result<Value> {
 fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.split_into_mono", p)?;
     split_preflight(e.session(), &tracks)?;
+    let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
     let mut out = Vec::new();
     let mut mono_sources = std::collections::BTreeMap::new();
@@ -1238,7 +1270,7 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
             crate::no_input::assign_first_input(s, id);
             let mut clips = src.clips().to_vec();
             for c in &mut clips {
-                c.id = s.new_clip_id();
+                c.id = crate::clip_effects::id_for_copy(s, c.id);
                 if let ClipContent::Audio { source, .. } = &mut c.content {
                     let audio =
                         s.pool.get(*source).ok_or_else(|| bad("track.split_into_mono", format!("audio unavailable for clip `{}`", c.name)))?;
@@ -1253,20 +1285,22 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
                         let mono = if let Some(&id) = mono_sources.get(&key) {
                             id
                         } else {
-                            let full = soundcraft_mix::whole(audio).map_err(|err| bad("track.split_into_mono", err))?;
-                            let samples =
-                                full.buffer.channels.get(key.1).ok_or_else(|| bad("track.split_into_mono", "source channel unavailable"))?;
+                            // (the channels of audio held in memory needn't be equally long)
+                            let frames = audio.buffer.channels.get(key.1).map(Vec::len).filter(|&n| n > 0);
+                            let frames = frames.unwrap_or_else(|| soundcraft_mix::source_frames(audio));
                             copied_samples = copied_samples
-                                .checked_add(samples.len())
+                                .checked_add(frames)
                                 .filter(|&n| n <= split_budget())
                                 .ok_or_else(|| bad("track.split_into_mono", "split would copy too much audio"))?;
                             // Keep the full channel: the cloned clips retain their offsets, stretch,
                             // gain and fades, and every reader sees genuine mono media (including saves).
-                            let buf = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![samples.clone()] };
+                            let run = |out: &mut crate::io::RenderOut| one_channel(audio, key.1, out);
                             let original = s.source(*source);
                             let name = format!("{}.{suffix}.wav", original.map_or(c.name.as_str(), |source| source.name.as_str()));
                             let time_reference = original.map_or(0, |source| source.time_reference);
-                            let id = crate::io::add_source(s, &name, buf, None, soundcraft_model::FileFormat::Wav);
+                            let render = crate::io::Render { name: &name, channels: 1, frames, run: &run };
+                            let mono = crate::io::render_audio(s, folder.as_ref(), &render)?;
+                            let id = crate::io::add_rendered(s, &name, mono);
                             if let Some(source) = s.sources.iter_mut().find(|source| source.id == id) {
                                 source.time_reference = time_reference;
                             }
@@ -1868,13 +1902,15 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.commit", p)?;
-    let mut out = Vec::new();
+    let (mut out, mut failed) = (Vec::new(), Vec::new());
     for t in tracks {
-        if let Some(id) = crate::io::commit_track(e, t)? {
+        if let Some(id) = crate::io::commit_track(e, t, &mut failed)? {
             out.push(id);
         }
     }
-    Ok(json!({"tracks": out}))
+    let mut reply = json!({"tracks": out});
+    crate::io::report_failed_plugins(&mut reply, &failed);
+    Ok(reply)
 }
 
 fn bypass_inserts(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1914,7 +1950,7 @@ fn new_playlist(e: &mut Engine, p: &Value, dup: bool) -> Result<Value> {
             clips = tr.clips().to_vec();
         }
         for c in &mut clips {
-            c.id = s.new_clip_id();
+            c.id = crate::clip_effects::id_for_copy(s, c.id);
         }
         if let Some(tr) = s.track_mut(*t) {
             let n = name.clone().unwrap_or_else(|| format!("{}.{:02}", tr.name, tr.playlists.len() + 1));
@@ -2055,13 +2091,16 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     let tracks = tracks_required(e, "track.route", p)?;
     let v = str_param(p, key).ok_or_else(|| bad("track.route", format!("`{key}` required")))?.to_string();
     let create_bus = bool_or(p, "create_bus", true);
-    let mut r = parse_route(e.session(), &v);
+    // `hardware` says the name is a hardware input, so a bus of the same name does not take it.
+    let hardware = input && bool_or(p, "hardware", false) && !v.is_empty() && built_in_route(&v).is_none();
+    let mut r = if hardware { Route::Hardware(v.clone()) } else { parse_route(e.session(), &v) };
     if input {
         midi_tracks_take_midi_inputs(e.session(), &tracks, &r)?;
     }
     let s = e.session_mut();
     if let Route::Hardware(name) = &r
         && create_bus
+        && !hardware
         && !name.to_ascii_lowercase().starts_with("in ")
         // A MIDI input (device and channel) of a MIDI or instrument track, see `MidiInput`.
         && !name.starts_with("MIDI:")
@@ -2154,6 +2193,25 @@ mod tests {
         // The audio track alone still takes it.
         e.execute("track.input", &json!({"tracks": [audio], "input": "Return"})).unwrap();
         assert!(matches!(e.session().track(TrackId(audio)).unwrap().mixer.input, Route::Bus(_)));
+    }
+
+    /// With `hardware` the name is a hardware input whatever busses there are; without it a bus of that name is taken.
+    #[test]
+    fn a_hardware_input_is_taken_over_a_bus_of_its_name_when_asked_for() {
+        let mut e = Engine::default();
+        e.execute("setup.io", &json!({"action": "create_bus", "name": "In 4"})).unwrap();
+        let bus = e.session().bus_by_name("In 4").unwrap().id;
+        let t = e.execute("track.new", &json!({"name": "Vox"})).unwrap()["tracks"][0].as_u64().unwrap();
+        for (input, hardware, expected) in [
+            ("In 4", true, Route::Hardware("In 4".into())),
+            ("In 4", false, Route::Bus(bus)),
+            ("Mic", true, Route::Hardware("Mic".into())),
+            ("none", true, Route::None),
+        ] {
+            e.execute("track.input", &json!({"tracks": [t], "input": input, "hardware": hardware})).unwrap();
+            assert_eq!(e.session().track(TrackId(t)).unwrap().mixer.input, expected, "{input}, hardware: {hardware}");
+        }
+        assert_eq!(e.session().busses.len(), 1, "no bus is made for a hardware input");
     }
 
     /// New Aux tracks start Solo Safe, so a solo leaves effect returns and submixes audible.

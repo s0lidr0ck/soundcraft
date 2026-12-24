@@ -8,6 +8,9 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     {
         return false;
     }
+    if id == "app.quit" {
+        crate::work::cancel(app);
+    }
     if app.engine.transport.recording {
         app.stop_play_unasked();
     }
@@ -23,10 +26,17 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
 
 /// Runs `id`, unless it asks to save first (`ask_to_save`).
 pub fn run_or_ask(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
+    // The in-window application menu uses this path rather than invoke_menu.
+    if id == "app.quit" && crate::bounce::defer_close(app) {
+        return Ok(Value::Null);
+    }
+    if let Some(result) = crate::bounce::publication_command(app, id) {
+        return result;
+    }
     if ask_to_save(app, id, &params) {
         return Ok(Value::Null);
     }
-    app.run(id, params)
+    crate::work::run(app, id, params)
 }
 
 /// A path the engine needs as text (its commands take `"path": string`) that is not valid Unicode.

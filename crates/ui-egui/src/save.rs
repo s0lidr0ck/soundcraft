@@ -141,7 +141,8 @@ impl Saves {
 /// another save is still at it. False when it is to run now instead, as it is for any other
 /// command. The action waiting for a save dialog's answer then waits for this save.
 pub(crate) fn start(app: &mut SoundApp, id: &str, params: &Value) -> bool {
-    if app.saves.at_once || !matches!(id, "session.save" | "session.save_as" | "session.save_copy") {
+    // (While a bounce is being published the command itself refuses, and says so.)
+    if app.saves.at_once || crate::bounce::publishing(app) || !matches!(id, "session.save" | "session.save_as" | "session.save_copy") {
         return false;
     }
     let mut job = Job::new(app, id, params);
@@ -243,7 +244,16 @@ fn begin(app: &mut SoundApp, job: Job) -> Option<Job> {
 
 /// Finishes a save whose audio is written, and starts the next. Called every frame from `logic`.
 pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
+    // A command rendering in the background holds the session as it is: save after it.
+    if app.work.busy() {
+        return;
+    }
     app.saves.stopping.retain(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    // No command runs while a bounce is being published: the save is finished after it, not refused.
+    if app.saves.busy() && crate::bounce::publishing(app) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        return;
+    }
     if let Some(r) = &app.saves.running {
         let done = match r.rx.try_recv() {
             Ok(done) => done,
@@ -453,6 +463,30 @@ mod tests {
     }
 
     #[test]
+    fn a_save_whose_audio_is_written_while_a_bounce_is_published_is_finished_after_it() {
+        let (mut app, dir, song) = app_with_audio("publishing");
+        let ctx = egui::Context::default();
+        assert!(start(&mut app, "session.save_as", &json!({"path": song})));
+        crate::bounce::start(&mut app, &json!({"path": dir.join("Mix.wav"), "start": 0, "end": 1024}));
+        while !crate::bounce::publishing(&app) {
+            assert!(app.bounce.is_some(), "{}", app.ui.status);
+            crate::bounce::step(&mut app, &ctx);
+        }
+        for _ in 0..40 {
+            step(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.saves.busy() && !Path::new(&song).exists(), "{}", app.ui.status);
+        while app.bounce.is_some() {
+            crate::bounce::step(&mut app, &ctx);
+        }
+        settle(&mut app);
+        assert_eq!(app.ui.status, "Saved Song");
+        assert_eq!(opened(&song).session().sources.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_save_cancelled_or_failing_leaves_the_session_last_saved_as_it_was() {
         let (mut app, dir, song) = app_with_audio("cancel");
         app.run("session.save_as", json!({"path": song})).unwrap();
@@ -490,6 +524,43 @@ mod tests {
         settle(&mut app);
         assert!(app.quit_requested);
         assert_eq!(opened(&song).session().sources.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A command rendering in the background keeps the session as it is, so a save whose audio is written
+    /// waits for it, and takes its result in.
+    #[test]
+    fn a_save_waits_for_a_command_rendering_in_the_background() {
+        let (mut app, dir, song) = app_with_audio("work");
+        app.work.wait = std::time::Duration::ZERO;
+        let ctx = egui::Context::default();
+        app.run("edit.select_all", json!({})).unwrap();
+        assert!(start(&mut app, "session.save_as", &json!({"path": song})));
+        crate::work::run(&mut app, "audiosuite.process", json!({"process": "pitch_shift", "params": {"semitones": 3.0}})).unwrap();
+        assert!(app.work.busy());
+        // Long enough for the save's audio to be written.
+        for _ in 0..100 {
+            step(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.saves.busy() && !Path::new(&song).exists(), "{}", app.ui.status);
+        while app.work.busy() {
+            crate::work::step(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        settle(&mut app);
+        assert_eq!(app.ui.status, "Saved Song");
+        assert!(!app.engine.is_dirty());
+        assert_eq!(opened(&song).session().sources.len(), app.engine.session().sources.len());
+        // Quit drops the command, and then the save doesn't wait for it.
+        import(&mut app, &dir, "two.wav");
+        assert!(start(&mut app, "session.save", &json!({})));
+        app.run("edit.select_all", json!({})).unwrap();
+        crate::work::run(&mut app, "audiosuite.process", json!({"process": "pitch_shift", "params": {"semitones": 3.0}})).unwrap();
+        app.run("app.quit", json!({})).unwrap();
+        assert!(!app.work.busy() && !app.quit_requested);
+        settle(&mut app);
+        assert!(app.quit_requested);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
