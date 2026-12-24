@@ -41,6 +41,14 @@ fn loop_take_not_placed(load_errors: &[String], in_pre_roll: bool) -> String {
     }
 }
 
+/// How the transport runs in a record pass started from stop ([`SoundApp::pass_from_stop`]).
+struct PassFromStop {
+    from: Samples,
+    end: Option<Samples>,
+    looped: Option<Range>,
+    punch: Option<Range>,
+}
+
 impl SoundApp {
     pub fn is_playing(&self) -> bool {
         self.engine.transport.playing
@@ -58,7 +66,36 @@ impl SoundApp {
         if self.engine.transport.playing { self.engine.transport.position } else { self.engine.session().edit.selection.start }
     }
 
+    /// Sends the session as it is now to the audio thread. An insert moved while auditioned and played in the same tick:
+    /// the session carries the auditions' new slots, as the paired update in `logic` does.
+    fn publish_session(&mut self) {
+        let auditions = self.audition_changes();
+        if let Some(p) = &self.player {
+            p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
+        }
+    }
+
+    /// Reads what plays at `from`, and at the start of the loop, from disk before playback starts there. It can take
+    /// seconds with many files on a slow disk, so what was just changed, a mute for one, is heard before that.
+    fn cue_disk(&mut self, from: Samples, looped: Option<Range>) {
+        if self.player.is_none() {
+            return;
+        }
+        self.publish_session();
+        // One round for both places: a second call would replace the first one's cues.
+        match looped {
+            Some(l) => soundcraft_mix::cue_streams(self.engine.session(), &[from, l.start]),
+            None => soundcraft_mix::cue_streams(self.engine.session(), &[from]),
+        }
+    }
+
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        self.cue_disk(from, looped);
+        self.start_cued(from, end, looped);
+    }
+
+    /// [`Self::start_play`] after [`Self::cue_disk`] for the same place.
+    fn start_cued(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
         // A manual value entered while stopped is the static fader level. Once playback starts,
         // Read automation takes control again.
         self.stopped_volume_overrides.clear();
@@ -67,16 +104,8 @@ impl SoundApp {
         if self.engine.transport.playing {
             self.leave_pass(self.engine.transport.position);
         }
-        // An insert moved while auditioned and played in the same tick: the session carries the
-        // auditions' new slots, as the paired update in `logic` does.
-        let auditions = self.audition_changes();
+        self.publish_session();
         if let Some(p) = &self.player {
-            p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
-            // One round for both places: a second call would replace the first one's cues.
-            match looped {
-                Some(l) => soundcraft_mix::cue_streams(self.engine.session(), &[from, l.start]),
-                None => soundcraft_mix::cue_streams(self.engine.session(), &[from]),
-            }
             p.play(from, end, looped);
         } else {
             self.sim = Some((from, end, looped));
@@ -248,6 +277,7 @@ impl SoundApp {
             }
         } else if midi_ready {
             // MIDI alone makes a pass.
+            self.read_for_recording();
             Vec::new()
         } else {
             self.ui.status =
@@ -255,6 +285,15 @@ impl SoundApp {
             return;
         };
         self.begin_recording(takes);
+    }
+
+    /// Read what plays where a record pass from stop starts. A take is placed where the transport
+    /// starts, so the input is armed right after this and not before; a pass that is refused reads nothing.
+    fn read_for_recording(&mut self) {
+        if !self.is_playing() {
+            let pass = self.pass_from_stop();
+            self.cue_disk(pass.from, pass.looped);
+        }
     }
 
     /// Start the record pass that captures `takes` (none for a MIDI-only pass): punch in at the
@@ -279,36 +318,30 @@ impl SoundApp {
             self.plan_recording(takes, None);
             return;
         }
-        let e = self.engine.session().edit.clone();
+        let PassFromStop { from, end, looped, punch } = self.pass_from_stop();
+        self.record_start = from;
+        self.punch = punch;
+        // Armed tracks play their clips through the pre- and post-roll; every round of a loop
+        // after the pre-roll is inside it.
+        if let Some(p) = &self.player {
+            p.set_punch(punch);
+        }
+        self.start_cued(from, end, looped);
+        self.plan_recording(takes, looped.map(|l| l.len()));
+    }
+
+    /// Where a record pass that starts the transport plays. Loop recording needs a selection the
+    /// transport will loop: one too short for that is recorded as a punch, like any other
+    /// selection. Pre-roll plays once, before the first pass, and the passes start at the
+    /// selection. A punch is trimmed back to its range afterwards.
+    fn pass_from_stop(&self) -> PassFromStop {
+        let e = &self.engine.session().edit;
         let sel = e.selection;
         let (pre, post) = if e.pre_post_roll { (e.pre_roll, e.post_roll) } else { (0, 0) };
-        let from = (sel.start - pre).max(0);
-        // Loop recording needs a selection the transport will loop: one too short for that is
-        // recorded as a punch, like any other selection. Pre-roll plays once, before the first
-        // pass, and the passes start at the selection.
-        if e.loop_record && !sel.is_empty() && soundcraft_playback::loops(sel) {
-            self.record_start = from;
-            self.punch = Some(sel);
-            // Armed tracks play their clips through the pre-roll; every round after it is
-            // inside the loop.
-            if let Some(p) = &self.player {
-                p.set_punch(self.punch);
-            }
-            self.start_play(from, None, Some(sel));
-            self.plan_recording(takes, Some(sel.len()));
-        } else {
-            // Record into the selection when there is one (punch), with pre/post-roll if enabled;
-            // the take is trimmed back to the punch range afterwards.
-            self.record_start = from;
-            self.punch = (!sel.is_empty()).then_some(sel);
-            let end = (!sel.is_empty()).then_some(sel.end + post);
-            // Armed tracks play their clips through the pre- and post-roll.
-            if let Some(p) = &self.player {
-                p.set_punch(self.punch);
-            }
-            self.start_play(from, end, None);
-            self.plan_recording(takes, None);
-        }
+        let punch = (!sel.is_empty()).then_some(sel);
+        let looped = punch.filter(|sel| e.loop_record && soundcraft_playback::loops(*sel));
+        let end = punch.filter(|_| looped.is_none()).map(|sel| sel.end + post);
+        PassFromStop { from: (sel.start - pre).max(0), end, looped, punch }
     }
 
     /// Remember where the armed `takes` go (split into passes of `pass` when loop recording) and
@@ -368,6 +401,8 @@ impl SoundApp {
             part: soundcraft_engine::io::take_part,
             header: soundcraft_engine::io::take_header,
         };
+        self.read_for_recording();
+        let Some(r) = &mut self.recorder else { return Err(crate::localization::text("no audio input device").into()) };
         r.arm(plan, files)?;
         Ok(takes)
     }
@@ -1679,6 +1714,118 @@ mod tests {
         assert_eq!(clips[0].start, 48_000, "the take is trimmed to the punch");
         assert_eq!(clips[0].end(), 96_000, "the take covers the punch");
         let _ = std::fs::remove_file(&take);
+    }
+
+    /// Play Selection while playing waits for the disk. What was changed just before, a mute for one, has reached the audio
+    /// thread by then, so it is heard while the files are read.
+    #[test]
+    fn a_mute_is_sent_before_play_selection_waits_for_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = Some(dir.path().to_path_buf());
+        let long = dir.path().join("long.wav");
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 480_000]] };
+        std::fs::write(&long, craft_audio::encode(&buf, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+        app.run("file.import_audio", json!({"path": long, "link": true})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        // For each read this thread waits for: who holds the session as it is now, besides the engine.
+        let watched = std::sync::Arc::new(std::sync::Mutex::new((std::sync::Weak::<soundcraft_model::Session>::new(), Vec::new())));
+        let (reads, window) = (watched.clone(), std::thread::current().id());
+        let audio = soundcraft_mix::open_streamed_mono(
+            &long,
+            48_000,
+            480_000,
+            move |_, n| {
+                if std::thread::current().id() != window {
+                    return Err("only this thread reads".into());
+                }
+                let (session, holders) = &mut *reads.lock().unwrap();
+                holders.push(session.strong_count());
+                Ok(vec![0.0; n])
+            },
+            None,
+        )
+        .unwrap();
+        let s = app.engine.session_mut();
+        let source = s.sources[0].id;
+        s.pool.insert(source, audio);
+        app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+        app.run("transport.play", json!({"from": 0})).unwrap();
+        app.handle_transport(0.0);
+        app.run("edit.select", json!({"tracks": [track], "start": 240_000, "end": 288_000})).unwrap();
+        app.run("mix.mute", json!({"tracks": [track], "value": true})).unwrap();
+        *watched.lock().unwrap() = (std::sync::Arc::downgrade(&app.engine.session_arc()), Vec::new());
+        app.run("transport.play_selection", json!({})).unwrap();
+        app.handle_transport(0.0);
+        let holders = watched.lock().unwrap().1.clone();
+        assert!(!holders.is_empty(), "the restart reads the file first");
+        assert!(holders.iter().all(|n| *n > 1), "the audio thread has the muted session by then: {holders:?}");
+    }
+
+    /// A take is placed where the transport starts, so what the input hears while the files that play
+    /// there are still read from disk is not part of it.
+    #[test]
+    fn what_the_input_hears_while_the_disk_is_read_is_not_in_the_take() {
+        for (selected, loops, pre_roll) in [(0, false, false), (48_000, false, true), (48_000, true, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.autosave_dir = Some(dir.path().to_path_buf());
+            let long = dir.path().join("long.wav");
+            let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 480_000]] };
+            std::fs::write(&long, craft_audio::encode(&buf, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+            app.run("file.import_audio", json!({"path": long, "link": true})).unwrap();
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let armed = app.engine.session().tracks[1].id;
+            let (recorder, input) = soundcraft_playback::record::Recorder::without_device(48_000);
+            let input = std::sync::Arc::new(input);
+            // Each read this thread waits for takes as long as the input needs for these samples.
+            let (heard, window, reads) = (input.clone(), std::thread::current().id(), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+            let counted = reads.clone();
+            let audio = soundcraft_mix::open_streamed_mono(
+                &long,
+                48_000,
+                480_000,
+                move |_, n| {
+                    if std::thread::current().id() == window {
+                        heard.send(&[0.5; 4_800]);
+                        counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else if counted.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                        // The stream worker mustn't have read it all before this thread gets there.
+                        return Err("this thread reads first".into());
+                    }
+                    Ok(vec![0.0; n])
+                },
+                None,
+            )
+            .unwrap();
+            let s = app.engine.session_mut();
+            let source = s.sources[0].id;
+            s.pool.insert(source, audio);
+            app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+            app.recorder = Some(recorder);
+            app.run("mix.record_arm", json!({"tracks": [armed], "value": true})).unwrap();
+            app.run("edit.select", json!({"tracks": [armed], "start": 96_000, "end": 96_000 + selected})).unwrap();
+            app.run("options.loop_record", json!({"value": loops})).unwrap();
+            app.run("options.pre_post_roll", json!({"value": pre_roll})).unwrap();
+            // (opening the file read it too)
+            reads.store(0, std::sync::atomic::Ordering::Relaxed);
+            // A press that is refused doesn't wait for the disk.
+            let recorder = app.recorder.take();
+            // (as after a failed try, or the computer's own input would be opened)
+            app.recorder_failed = true;
+            app.start_recording();
+            assert!(!app.engine.transport.recording);
+            assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0, "nothing is read for a refused pass");
+            app.recorder = recorder;
+            app.start_recording();
+            assert!(app.engine.transport.recording, "{}", app.ui.status);
+            assert!(reads.load(std::sync::atomic::Ordering::Relaxed) > 0, "the files are read before playback starts");
+            input.send(&[0.25; 4_800]);
+            let (takes, problem) = app.recorder.as_mut().unwrap().finish();
+            assert_eq!((takes.len(), problem), (1, None));
+            let take = craft_audio::decode(&std::fs::read(&takes[0].1).unwrap(), None).unwrap().1;
+            assert_eq!(take.channels, [vec![0.25; 4_800]], "selected {selected}, loop {loops}, pre-roll {pre_roll}");
+        }
     }
 
     /// Loop Record plays the armed tracks' clips through the pre-roll, as a punch does: the
