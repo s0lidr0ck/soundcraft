@@ -100,7 +100,12 @@ fn dock_tabs(app: &mut SoundApp, ui: &mut Ui) {
             ui.painter().rect_filled(tr, 3.0, t.accent_dark);
         }
         ui.painter().galley(pos2(tr.min.x + 8.0, tr.center().y - g.size().y * 0.5), g, Color32::WHITE);
-        if ui.interact(tr, ui.scope_id().with(("dock", label)), Sense::click()).clicked() {
+        let resp = ui.interact(tr, ui.scope_id().with(("dock", label)), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, crate::localization::text(label)));
+        if resp.has_focus() {
+            ui.painter().rect_stroke(tr, 3.0, Stroke::new(1.5, if on { Color32::WHITE } else { t.text }), StrokeKind::Inside);
+        }
+        if resp.clicked() {
             let _ = app.run(id, json!({}));
         }
         x = tr.max.x + 6.0;
@@ -129,7 +134,7 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     // Each part capped on its own, so a long session name can't push the message out.
     // The session name is a caption, not an instruction to add rows to the status bar.
     let mut name = s.name.replace(['\r', '\n', '\u{2028}', '\u{2029}'], " ");
-    let status = capped_status(&app.ui.status);
+    let status = capped_status(&app.status_shown());
     soundcraft_model::truncate_chars(&mut name, soundcraft_model::MAX_NAME_CHARS);
     let left = crate::localized_format!("{} · {} Hz · {} · {} · {}", name, s.sample_rate.hz(), depth, tracks, status);
     let undo = app.engine.undo_label().map_or(String::new(), |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)));
@@ -196,7 +201,7 @@ pub(crate) fn status_line(app: &SoundApp, ui: &mut Ui, pos: Pos2, galley: std::s
     let elided = galley.elided;
     ui.painter().galley(shown.min, galley, Tokens::current().text_dim);
     let mut said = ui.interact(shown, ui.scope_id().with("status"), egui::Sense::hover());
-    let status = capped_status(&app.ui.status);
+    let status = capped_status(&app.status_shown());
     if elided {
         said = said.on_hover_text(status.as_str());
     }

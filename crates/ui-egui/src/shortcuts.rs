@@ -590,7 +590,7 @@ fn registered(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool 
 /// Run the registry command a shortcut stands for, or open its dialog.
 fn run_shortcut(app: &mut SoundApp, id: &str) {
     if !edit_open_midi_clip(app, id) && !crate::menus::invoke_shortcut_dialog(app, id) {
-        let _ = app.run(id, json!({}));
+        app.run_chosen(id, json!({}));
     }
 }
 
@@ -1087,7 +1087,7 @@ fn cycle_edit_mode(app: &mut SoundApp) {
 }
 
 /// Single-key commands. Returns true when `key` was handled.
-fn commands_focus(app: &mut SoundApp, key: Key, shift: bool) -> bool {
+pub(crate) fn commands_focus(app: &mut SoundApp, key: Key, shift: bool) -> bool {
     let id = match key {
         Key::Z if shift => "edit.redo",
         Key::P if shift => "edit.extend_selection_up",
@@ -1136,7 +1136,7 @@ fn commands_focus(app: &mut SoundApp, key: Key, shift: bool) -> bool {
         _ => return false,
     };
     if !edit_open_midi_clip(app, id) {
-        let _ = app.run(id, json!({}));
+        app.run_chosen(id, json!({}));
     }
     true
 }
