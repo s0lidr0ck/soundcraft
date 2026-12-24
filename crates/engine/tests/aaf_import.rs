@@ -898,14 +898,14 @@ fn through_a_share(dir: &std::path::Path) -> Option<FolderLink> {
     let share = PathBuf::from(format!(r"\\localhost\{}$\{}", &text[..1], &text[3..]));
     let link = dir.with_extension("mapped");
     if let Err(e) = std::os::windows::fs::symlink_dir(&share, &link) {
-        eprintln!("skipped: cannot link {} to {}: {e}", link.display(), share.display());
+        panic!("skipped: cannot link {} to {}: {e}", link.display(), share.display());
         return None;
     }
     let link = FolderLink(link);
     match std::fs::canonicalize(&link.0) {
         Ok(real) if real.to_string_lossy().starts_with(r"\\?\UNC\") => Some(link),
         other => {
-            eprintln!("skipped: {} does not reach a share: {other:?}", link.0.display());
+            panic!("skipped: {} does not reach a share: {other:?}", link.0.display());
             None
         }
     }
