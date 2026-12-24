@@ -305,6 +305,7 @@ impl Control {
             Self::ReduceVisualEffects => Some("Reduce optional animation and decoration during playback or all the time."),
             Self::UndoLevels => Some("Set how many recent edits can be undone."),
             Self::SendsDefault => Some("Choose the starting level for new sends in the Mix window."),
+            Self::GlobalMidiOffset => Some("Play every MIDI and instrument track this many samples later, or earlier when negative."),
             _ => None,
         }
     }
