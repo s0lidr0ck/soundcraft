@@ -720,6 +720,7 @@ pub struct Bounce {
     gain_db: f32,
     outcome: Option<LoudnessOutcome>,
     render: soundcraft_mix::RangeRender,
+    alignment: soundcraft_mix::Alignment,
     block: Vec<Vec<f32>>,
     done: usize,
     gain: f32,
@@ -896,6 +897,7 @@ impl Bounce {
             gain_db: 0.0,
             outcome: None,
             render,
+            alignment: soundcraft_mix::Alignment::default(),
             block: Vec::new(),
             done: 0,
             gain: 1.0,
@@ -922,6 +924,14 @@ impl Bounce {
             self.loudness = Some(target);
             self.measuring = true;
         }
+        self
+    }
+
+    /// Keeps the timing of the session `a` was taken from, for one with some of its tracks left out. Call before the
+    /// first step.
+    fn with_alignment(mut self, a: soundcraft_mix::Alignment) -> Self {
+        self.alignment = a;
+        self.render.set_alignment(a);
         self
     }
 
@@ -979,7 +989,7 @@ impl Bounce {
                 Ok(None)
             };
         }
-        let out = self.render_blocks(more, live);
+        let out = caught("file.bounce_mix", || self.render_blocks(more, live));
         if let Err(err) = &out {
             self.failed = Some(err.clone());
         }
@@ -1030,6 +1040,7 @@ impl Bounce {
                     self.delivered_at = 0;
                     self.measuring = false;
                     self.render = soundcraft_mix::RangeRender::new(&self.session, self.bus, self.range, 1024);
+                    self.render.set_alignment(self.alignment);
                     if self.conversion.is_some() {
                         self.conversion = Some(soundcraft_dsp::offline::StreamResampler::new(
                             self.block.len(),
@@ -1281,13 +1292,17 @@ fn bounce_targets_media(session: &Session, destination: &Path, original_document
 /// The original document supplies the saved-media base after crash recovery; the session folder
 /// can instead be the autosave folder. Check both before preparing a mix or stem export.
 pub(crate) fn preflight_bounce_destination(e: &Engine, path: &Path, replace: bool) -> Result<()> {
+    preflight_destination(e.session(), e.path.as_deref().map(Path::new), path, replace)
+}
+
+/// [`preflight_bounce_destination`] for the session opened from `original_document`.
+fn preflight_destination(s: &Session, original_document: Option<&Path>, path: &Path, replace: bool) -> Result<()> {
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
     if !cfg!(target_arch = "wasm32") {
-        let original_document = e.path.as_deref().map(Path::new);
         if original_document.is_some_and(|open| same_save_destination(open, path)) {
             return Err(bounce_error("choose a destination other than the open session"));
         }
-        if bounce_targets_media(e.session(), path, original_document, replace) {
+        if bounce_targets_media(s, path, original_document, replace) {
             return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
         }
         if !replace && writable_entry_found(path) {
@@ -1661,6 +1676,12 @@ fn bounce_layout(s: &Session, bus: Option<BusId>, fold_stereo: bool) -> (Channel
     if fold_stereo && nch > 2 { (ChannelFormat::Stereo, 2, Some(fmt)) } else { (fmt, nch, None) }
 }
 
+/// Runs `f`, with a panic in it as the error [`Engine::execute`] makes of one: a host steps a bounce outside that, and one
+/// left half-rendered must not go on to write its file.
+fn caught<T>(id: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| Err(EngineError::Internal(id.into(), crate::panic_message(&*p))))
+}
+
 /// The first `n` frames of `chunk`, folded down from `fold` when set and scaled by `gain`.
 fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<ChannelFormat>, gain: f32) {
     let folded = fold.map(|from| soundcraft_mix::fold_down_stereo(from, chunk));
@@ -1687,6 +1708,38 @@ fn file_id(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok()
 }
 
+/// The session a stem of track `id` is rendered from: `id` soloed, with the auxes and folders it goes through.
+fn stem_session(s: &Session, id: TrackId) -> Session {
+    let mut solo = s.clone();
+    for t in &mut solo.tracks {
+        t.mixer.solo = t.id == id;
+        // Solo Safe keeps a return in the stem of what feeds it. Another track that is Solo Safe has a stem of its own.
+        t.mixer.solo_safe &= matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
+    }
+    // A pre-fader send keeps sending when its track is soloed out, so another track's
+    // send would put its signal into this stem through a shared return. Clearing the
+    // slots (rather than muting them) cannot be undone by a send-mute lane. An aux or
+    // folder the solo leaves sounding (fed by the stem's track, or Solo Safe) is the
+    // stem's own effects chain and keeps its sends; one the solo mutes is cleared too,
+    // as it can make sound of its own.
+    let muted: Vec<bool> = solo.tracks.iter().map(|t| soundcraft_mix::solo_mutes(&solo, t)).collect();
+    for (t, muted) in solo.tracks.iter_mut().zip(muted).filter(|(t, _)| t.id != id) {
+        let plays = matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi);
+        let returns = matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
+        if plays || (returns && muted) {
+            t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
+        }
+        // Muted and sending nothing, it can't be heard: none of its plugins are made. With every track's plugins made
+        // for every stem, a big session made hundreds of copies. The track stays, as what it plays onto still waits for
+        // it. Without delay compensation it is as late as its plugins make it, so there it keeps them.
+        if (plays || returns) && muted && s.edit.delay_compensation {
+            t.instrument = None;
+            t.mixer.inserts.iter_mut().for_each(|slot| *slot = None);
+        }
+    }
+    solo
+}
+
 /// Bounce one file per audio/instrument track (each soloed, so its sends and auxes are included)
 /// into `dir`. Returns the written paths.
 pub fn bounce_stems(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions) -> Result<Vec<String>> {
@@ -1696,89 +1749,142 @@ pub fn bounce_stems(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions) -> Re
 /// [`bounce_stems`] in the main format, or folded down to stereo when `fold_stereo`. Also names the
 /// plugins missing from part of a stem, and those stems.
 pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, fold_stereo: bool) -> Result<(Vec<String>, Vec<FailedPlugin>)> {
-    let s = e.session();
-    if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
-        return Err(EngineError::BadParams("file.bounce_stems".into(), "bounces are limited to 4 hours".into()));
+    let mut stems = StemBounce::new(e, dir, r, opts, fold_stereo)?;
+    while let Some(job) = stems.next_stem()? {
+        let path = job.path().to_path_buf();
+        stems.finish_stem(path, job.run()?);
     }
-    make_dir(dir)?;
-    let ext = opts.format.extension();
-    let (mut out, mut failed) = (Vec::new(), Vec::<FailedPlugin>::new());
-    let mut written: Vec<PathBuf> = Vec::new();
-    let stems: Vec<(TrackId, String)> = s
-        .tracks
-        .iter()
-        .filter(|t| matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) && !t.inactive && !t.mixer.mute)
-        .map(|t| (t.id, t.name.clone()))
-        .collect();
-    for (id, name) in stems {
-        let mut solo = s.clone();
-        for t in &mut solo.tracks {
-            t.mixer.solo = t.id == id;
-            // Solo Safe keeps a return in the stem of what feeds it. Another track that is Solo Safe has a stem of its own.
-            t.mixer.solo_safe &= matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
+    Ok((stems.files, stems.failed))
+}
+
+/// A stems bounce, one [`Bounce`] per stem, so a host can render them over many frames. The stems all come from the
+/// session as it was at [`StemBounce::new`]. Dropped halfway, it leaves the stems already written.
+pub struct StemBounce {
+    session: Arc<Session>,
+    /// The file the session was opened from, which no stem may replace.
+    document: Option<PathBuf>,
+    dir: PathBuf,
+    range: Range,
+    opts: EncodeOptions,
+    fold_stereo: bool,
+    /// Each track that gets a stem, with its name.
+    stems: Vec<(TrackId, String)>,
+    /// How many of them were handed out.
+    started: usize,
+    alignment: soundcraft_mix::Alignment,
+    written: Vec<PathBuf>,
+    files: Vec<String>,
+    failed: Vec<FailedPlugin>,
+}
+
+impl StemBounce {
+    /// One stem per audio, instrument and MIDI track that isn't muted or inactive, into `dir`.
+    pub fn new(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, fold_stereo: bool) -> Result<Self> {
+        let s = e.session();
+        if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
+            return Err(EngineError::BadParams(BOUNCE_STEMS_ID.into(), "bounces are limited to 4 hours".into()));
         }
-        // A pre-fader send keeps sending when its track is soloed out, so another track's
-        // send would put its signal into this stem through a shared return. Clearing the
-        // slots (rather than muting them) cannot be undone by a send-mute lane. An aux or
-        // folder the solo leaves sounding (fed by the stem's track, or Solo Safe) is the
-        // stem's own effects chain and keeps its sends; one the solo mutes is cleared too,
-        // as it can make sound of its own.
-        let cleared: Vec<TrackId> = solo
+        make_dir(dir)?;
+        let stems: Vec<(TrackId, String)> = s
             .tracks
             .iter()
-            .filter(|t| t.id != id)
-            .filter(|t| match t.kind {
-                TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi => true,
-                TrackKind::Aux | TrackKind::Folder => soundcraft_mix::solo_mutes(&solo, t),
-                _ => false,
-            })
-            .map(|t| t.id)
+            .filter(|t| matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) && !t.inactive && !t.mixer.mute)
+            .map(|t| (t.id, t.name.clone()))
             .collect();
-        for t in solo.tracks.iter_mut().filter(|t| cleared.contains(&t.id)) {
-            t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
-        }
-        let name = render::stem_name(&s.name, &name);
-        let mut path = Path::new(dir).join(format!("{name}.{ext}"));
-        // Two tracks can end up at one file: `Vox?` and `Vox*` give the same file name, and `Kick` and `kick` are one
-        // file on a disk that ignores case. The later one is numbered, as Export Clips as Files does. The stems of an
-        // earlier bounce are replaced.
-        //
-        // A name is taken when it is a file written so far, by this name or another. Asking the disk follows links, so
-        // it comes after the check that refuses one leading out of bounds; the browser has no disk to ask. The files
-        // written so far are asked for once for this track, and only when a candidate is on the disk at all, not again
-        // for every number tried.
+        // The plugins of the tracks a stem leaves out are not made for it, but the ones it plays keep their timing: an
+        // aux's chorus or an automated knob would otherwise land elsewhere than in the mix, and the stems not add up to
+        // it.
+        let alignment = soundcraft_mix::Alignment::of(s, r);
+        Ok(Self {
+            session: e.session_arc(),
+            document: e.path.as_deref().map(PathBuf::from),
+            dir: PathBuf::from(dir),
+            range: r,
+            opts: opts.clone(),
+            fold_stereo,
+            stems,
+            started: 0,
+            alignment,
+            written: Vec::new(),
+            files: Vec::new(),
+            failed: Vec::new(),
+        })
+    }
+
+    /// The next stem to render, or `None` after the last. Give what came of it to [`Self::finish_stem`] before asking
+    /// for another.
+    pub fn next_stem(&mut self) -> Result<Option<Bounce>> {
+        caught(BOUNCE_STEMS_ID, || self.make_stem())
+    }
+
+    fn make_stem(&mut self) -> Result<Option<Bounce>> {
+        let Some((id, name)) = self.stems.get(self.started) else { return Ok(None) };
+        let solo = stem_session(&self.session, *id);
+        let name = render::stem_name(&self.session.name, name);
+        self.started += 1;
+        let path = self.free_path(&name)?;
+        // Keep repeat-stem exports compatible, but publish new stems exclusively. A fresh
+        // destination does not require the stronger checks needed to replace existing media.
+        let replace = writable_entry_found(&path);
+        preflight_destination(&self.session, self.document.as_deref(), &path, replace)?;
+        let job = Bounce::new(Arc::new(solo), &path, self.range, &self.opts, None, false, self.fold_stereo)?;
+        Ok(Some(job.with_alignment(self.alignment).with_replace(replace)))
+    }
+
+    /// Two tracks can end up at one file: `Vox?` and `Vox*` give the same file name, and `Kick` and `kick` are one
+    /// file on a disk that ignores case. The later one is numbered, as Export Clips as Files does. The stems of an
+    /// earlier bounce are replaced.
+    ///
+    /// A name is taken when it is a file written so far, by this name or another. Asking the disk follows links, so
+    /// it comes after the check that refuses one leading out of bounds; the browser has no disk to ask. The files
+    /// written so far are asked for once for this track, and only when a candidate is on the disk at all, not again
+    /// for every number tried.
+    fn free_path(&self, name: &str) -> Result<PathBuf> {
+        let ext = self.opts.format.extension();
+        let mut path = self.dir.join(format!("{name}.{ext}"));
         let mut earlier: Option<Vec<Option<_>>> = None;
         let mut k = 2u32;
         loop {
             crate::file_access::check_write(&path).map_err(EngineError::Io)?;
-            let taken = written.contains(&path)
-                || file_id(&path).is_some_and(|id| earlier.get_or_insert_with(|| written.iter().map(|w| file_id(w)).collect()).contains(&Some(id)));
+            let taken = self.written.contains(&path)
+                || file_id(&path)
+                    .is_some_and(|id| earlier.get_or_insert_with(|| self.written.iter().map(|w| file_id(w)).collect()).contains(&Some(id)));
             if !taken {
-                break;
+                return Ok(path);
             }
-            path = Path::new(dir).join(format!("{name}-{k}.{ext}"));
+            path = self.dir.join(format!("{name}-{k}.{ext}"));
             k = k.saturating_add(1);
         }
-        // Keep repeat-stem exports compatible, but publish new stems exclusively. A fresh
-        // destination does not require the stronger checks needed to replace existing media.
-        let replace = writable_entry_found(&path);
-        preflight_bounce_destination(e, &path, replace)?;
-        let done = Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.with_replace(replace).run()?;
+    }
+
+    /// The stem at `path` is written.
+    pub fn finish_stem(&mut self, path: PathBuf, done: Bounced) {
         let file = path.file_name().unwrap_or_default().to_string_lossy();
         for mut f in done.failed_plugins {
             // An aux is in every stem that feeds it.
-            match failed.iter_mut().find(|known| known.place == f.place) {
+            match self.failed.iter_mut().find(|known| known.place == f.place) {
                 Some(known) => known.files.push(file.to_string()),
                 None => {
                     f.files.push(file.to_string());
-                    failed.push(f);
+                    self.failed.push(f);
                 }
             }
         }
-        out.push(path.to_string_lossy().into_owned());
-        written.push(path);
+        self.files.push(path.to_string_lossy().into_owned());
+        self.written.push(path);
     }
-    Ok((out, failed))
+
+    /// How far along all the stems are, from 0 to 1, with `stem` the [`Bounce::progress`] of the one being rendered.
+    pub fn progress(&self, stem: f32) -> f32 {
+        ((self.files.len() as f32 + stem) / self.stems.len().max(1) as f32).min(1.0)
+    }
+
+    /// What `file.bounce_stems` answers: the files, and the plugins missing from some of them.
+    pub fn reply(&self) -> serde_json::Value {
+        let mut reply = serde_json::json!({"files": self.files});
+        report_failed_plugins(&mut reply, &self.failed);
+        reply
+    }
 }
 
 impl From<StripNames> for soundcraft_model::AutoName {
@@ -4366,6 +4472,9 @@ mod exclusive_tests {
 
 #[cfg(test)]
 mod stem_tests {
+    use super::*;
+    use soundcraft_model::{Route, Track};
+
     /// Stems have the session's name in front, so tracks AUX and _AUX keep names that differ.
     #[test]
     fn stems_of_tracks_aux_and_underscore_aux_are_two_files() {
@@ -4390,6 +4499,79 @@ mod stem_tests {
             .unwrap();
         let n = r["files"].as_array().map_or(0, Vec::len);
         assert_eq!(n, 7, "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stem makes the plugins it plays and no others, and is the same sample for sample as with all of them made:
+    /// here the slowest track and the slowest aux of the song are ones it leaves out.
+    #[test]
+    fn a_stem_makes_only_the_plugins_it_plays_and_sounds_the_same() {
+        let mut e = crate::Engine::default();
+        let s = e.session_mut();
+        let sr = s.sample_rate.hz();
+        let noise: Vec<f32> = (0..sr / 2).map(|i| ((i * 7919) % 1000) as f32 / 2000.0 - 0.25).collect();
+        let source = add_source(s, "noise", AudioBuffer { sample_rate: sr, channels: vec![noise.clone(), noise] }, None, FileFormat::Wav);
+        let [verb, other, group] = ["Verb", "Other", "Group"].map(|n| s.add_bus(n, ChannelFormat::Stereo));
+        let track = |s: &mut Session, kind, name: &str, plugin: &str, change: &dyn Fn(&mut Track)| {
+            let id = s.add_track(kind, ChannelFormat::Stereo, Some(name));
+            if kind == TrackKind::Audio {
+                let clip = Clip::audio(s.new_clip_id(), name, source, 0, 0, i64::from(sr / 2));
+                crate::edit::place_clip(s, id, clip);
+            }
+            let t = s.track_mut(id).unwrap();
+            t.mixer.inserts[0] = Some(soundcraft_model::Insert::new(plugin));
+            change(t);
+            id
+        };
+        let send = |t: &mut Track, bus, pre| {
+            let mut slot = soundcraft_model::SendSlot::new(Route::Bus(bus));
+            (slot.level_db, slot.pre_fader) = (0.0, pre);
+            t.mixer.sends[0] = Some(slot);
+        };
+        let lead = track(s, TrackKind::Audio, "Lead", "gain", &|t| send(t, verb, false));
+        track(s, TrackKind::Audio, "Slow", "pitch_shifter", &|t| {
+            send(t, verb, true);
+            t.mixer.output = Route::Bus(other);
+        });
+        track(s, TrackKind::Audio, "Grouped", "gain", &|t| t.mixer.output = Route::Bus(group));
+        let aux = |input| move |t: &mut Track| t.mixer.input = Route::Bus(input);
+        track(s, TrackKind::Aux, "Chorus", "chorus", &aux(verb));
+        track(s, TrackKind::Aux, "Other", "pitch_shifter", &|t| {
+            aux(other)(t);
+            t.mixer.output = Route::Bus(group);
+        });
+        track(s, TrackKind::Aux, "Group", "chorus", &|t| {
+            aux(group)(t);
+            let mut lane = soundcraft_model::AutomationLane::new(soundcraft_model::AutoParam::Volume);
+            lane.set_point(0, -40.0);
+            lane.set_point(i64::from(sr / 2), 0.0);
+            t.automation.push(lane);
+        });
+        track(s, TrackKind::Master, "Mix", "gain", &|_| {});
+
+        let s = e.session();
+        let plugins = |s: &Session| -> Vec<String> {
+            s.tracks.iter().filter(|t| t.mixer.inserts.iter().any(Option::is_some)).map(|t| t.name.clone()).collect()
+        };
+        assert_eq!(plugins(&stem_session(s, lead)), ["Lead", "Chorus", "Mix"]);
+
+        let dir = std::env::temp_dir().join(format!("soundcraft-stems-heard-{}", std::process::id()));
+        let (r, opts) = (Range::new(4_800, 20_000), EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32));
+        let files = bounce_stems(&e, &dir.to_string_lossy(), r, &opts).unwrap();
+        assert_eq!(files.len(), 3);
+        for (id, file) in e.session().tracks.iter().filter(|t| t.kind == TrackKind::Audio).map(|t| t.id).zip(files) {
+            let mut all = e.session().clone();
+            for t in &mut all.tracks {
+                t.mixer.solo = t.id == id;
+                if t.kind == TrackKind::Audio && t.id != id {
+                    t.mixer.sends[0] = None;
+                }
+            }
+            let whole = soundcraft_mix::render_range(&all, r, 1024);
+            let (_, stem) = craft_audio::decode(&std::fs::read(&file).unwrap(), None).unwrap();
+            assert!(stem.peak() > 0.01);
+            assert!(stem.channels == whole, "{file} changed");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
