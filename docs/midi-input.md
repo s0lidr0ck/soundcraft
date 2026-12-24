@@ -86,7 +86,9 @@ every part covers the loop, so the parts of one track are one clip with what eac
 ends its take at that moment (the transport plays on); it records again once taken out of record
 and put back. Audio tracks keep their record enable and input until the pass stops: the R button
 and the input selector refuse the change, and Undo leaves the input of a recording audio track as it is. Moving the
-playhead ends the pass, and with it every take of it. A track that received nothing gets no clip. The clip covers the pass, the punch range, or the loop. A key
+playhead ends the pass, and with it every take of it. A track that received nothing gets no clip. The clip covers the pass, the punch range, or the loop. A punch
+stopped before its end (Stop, or Record pressed again) replaces only up to the stop: the notes after
+it stay, and a key held at the stop ends there. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
 from the start of the range.
 One **Undo** removes the take.
@@ -95,7 +97,8 @@ Each event goes where the player heard the music when it arrived. The audio engi
 what comes out of the speakers by the output latency the audio driver reports with each buffer (the
 buffer plus the device's own output delay), and that is taken off, so a take played in time with
 the click lands on the beat at any buffer size. A key played before the first sound of a pass from
-stop goes to the start of the pass; in loop recording, a key heard just before the loop went round
+stop goes to the start of the pass, also when it is pressed after **Record** while the audio engine is
+still starting or the audio input is still being opened; in loop recording, a key heard just before the loop went round
 belongs to that round. Without a reported output latency, the position the engine was rendering is
 used. That includes WASAPI on Windows: the figure it gives (through cpal) counts the stream latency
 twice and was not the same from one launch to the next, so it is not taken, and MIDI recorded over
