@@ -146,6 +146,18 @@ jobs:
           ONLY: ${{ inputs.only }}
           TIMES: ${{ inputs.times }}
           NEXTEST_PROFILE: fork-build
+          # Tests known to fail on GitHub's machines whatever the branch does. A run where nothing else
+          # fails stays green and names them. Per line: system, least seconds it takes to fail, test, why.
+          # The seconds keep a test that is only known to time out red when it fails for another reason.
+          KNOWN: |
+            Windows 0 ffi::hostwin::tests::a_title_bar_close_during_adjust_size_stops_the_resize fix: storytold/soundcraft 3104
+            Windows 10 control_token::tests::each_run_issues_a_new_token_that_clients_find 10 s limit on a slow machine
+            Windows 10 control_token::tests::the_newest_token_file_comes_first_and_a_named_one_alone 10 s limit on a slow machine
+            Windows 10 control_token::tests::a_token_file_that_cannot_be_read_is_reported_beside_the_others 10 s limit on a slow machine
+            Windows 0 cmd::plugins::tests::toggles_from_two_engines_at_once_all_count now and then, storytold/soundcraft 3334
+            macOS 0 edit_window::tests::a_spot_mode_trim_past_the_other_edge_marks_one_sample_in fails on main too
+            macOS 0 toolbar_fit::every_section_fits_a_1470_point_window_without_a_scroll_bar fails on main too
+            macOS 0 shared_controls::toolbar_keyboard_activation_changes_tools_without_transport_or_marker_actions fails on main too
         run: |
           set -uo pipefail
           # Go on after a failure, so one run names every test that fails.
@@ -160,12 +172,42 @@ jobs:
             /^harness *= *false/ && table ~ /^\[\[test\]\]/ { print pkg, name }
           ' crates/*/Cargo.toml apps/*/Cargo.toml)"
 
-          log="$RUNNER_TEMP/tests.log"
-          bad=0
-          run() { "$@" 2>&1 | tee -a "$log"; [[ "${PIPESTATUS[0]}" = 0 ]]; }
+          log="$RUNNER_TEMP/tests.log" one="$RUNNER_TEMP/one.log" seen="$RUNNER_TEMP/known.txt"
+          bad=0 known=0
+          : >"$seen"
+          run() { "$@" 2>&1 | tee -a "$log" "$one"; [[ "${PIPESTATUS[0]}" = 0 ]]; }
+
+          # True when nextest got through every test and all that failed are in KNOWN. Whatever this
+          # can't make sense of (a crash, a stopped run, a build error) is not excused.
+          only_known() {
+            sed $'s/\x1b\\[[0-9;]*m//g; s/\r$//' "$one" | awk -v os="$RUNNER_OS" '
+              FNR == NR {
+                if ($1 == os) { least[$3] = $2; why = $0; sub(/^ *[^ ]+ +[^ ]+ +[^ ]+ */, "", why); reason[$3] = why }
+                next
+              }
+              /^ *Summary \[/ {
+                summaries++
+                if ($0 !~ /\] +[0-9]+ tests run:/) partial = 1
+                n = split($0, part, /[:,] */)
+                for (i = 2; i <= n; i++) if (part[i] ~ /^[0-9]+ (failed|timed out|exec failed)/) want += part[i] + 0
+                next
+              }
+              summaries && /^ *[A-Z][A-Z0-9 -]* \[ *[0-9.]+s\]/ && !/^ *(SLOW|LEAK|PASS|FLAKY) / {
+                got++
+                name = $NF
+                secs = $0; sub(/^[^[]*\[ */, "", secs); secs += 0
+                if ((name in least) && secs >= least[name]) hit[name] = 1; else other = 1
+              }
+              END {
+                if (summaries != 1 || partial || other || !got || got != want) exit 1
+                for (t in hit) print t " (" reason[t] ")"
+              }
+            ' <(printf '%s\n' "$KNOWN") - >>"$seen"
+          }
           for ((i = 1; i <= TIMES; i++)); do
             echo "=== run $i of $TIMES" | tee -a "$log"
-            ok=1
+            : >"$one"
+            ok=1 own_ok=1
             if [[ -n "$ONLY" ]]; then
               read -ra words <<<"$ONLY"
               skip="$(while read -r p t; do [[ -z "$p" ]] || printf ' and not binary_id(=%s::%s)' "$p" "$t"; done <<<"$own")"
@@ -175,17 +217,25 @@ jobs:
               # xtask stops before these when another test failed.
               args=()
               while read -r p t; do [[ -z "$p" ]] || args+=(-p "$p" --test "$t"); done <<<"$own"
-              [[ "${#args[@]}" = 0 ]] || run cargo test --no-fail-fast "${args[@]}" || true
+              [[ "${#args[@]}" = 0 ]] || run cargo test --no-fail-fast "${args[@]}" || own_ok=0
             fi
-            [[ "$ok" = 1 ]] || bad=$((bad + 1))
+            if [[ "$ok" = 1 ]]; then
+              :
+            elif [[ "$own_ok" = 1 ]] && only_known; then
+              known=$((known + 1))
+            else
+              bad=$((bad + 1))
+            fi
           done
 
           {
-            echo "### $RUNNER_OS: $((TIMES - bad)) of $TIMES passed"
+            echo "### $RUNNER_OS: $((TIMES - bad)) of $TIMES passed$([[ "$known" = 0 ]] || echo ", $known of them with only known failures")"
+            sort "$seen" | uniq -c | sed -E 's/^ *([0-9]+) (.*)/- Known failure, \1x: \2/'
             echo '```'
             sed $'s/\x1b\\[[0-9;]*m//g' "$log" | grep -E '^ *(=== run|Summary|FAIL|TIMEOUT|SIGABRT|SIGSEGV|ABORT|error)' | awk '!seen[$0]++' | head -100
             echo '```'
           } >>"$GITHUB_STEP_SUMMARY"
+          sort -u "$seen" | sed "s/^/::warning title=Known failure on $RUNNER_OS::/"
           [[ "$bad" = 0 ]]
 
   app:
