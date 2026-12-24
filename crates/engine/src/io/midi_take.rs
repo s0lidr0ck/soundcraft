@@ -290,6 +290,20 @@ pub struct MidiRecordInput {
     filter: [bool; 16],
     /// Input Quantize, when it is on.
     quantize: Option<QuantizeOptions>,
+    /// For a recovery: where the track left record, when it did before the crash.
+    #[serde(default)]
+    pub(crate) left: Option<MidiLeft>,
+}
+
+/// Where a track left record during a pass.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct MidiLeft {
+    /// The playhead the player heard.
+    pub at: Samples,
+    /// How many entries the take held.
+    pub entry: usize,
+    /// How often a loop pass had gone round. The take may not have the marks of the last rounds yet.
+    pub wraps: u32,
 }
 
 /// The MIDI inputs of the record-enabled MIDI and instrument tracks, to keep from the start of a
@@ -302,7 +316,7 @@ pub fn midi_record_inputs(e: &Engine) -> Vec<MidiRecordInput> {
     let s = e.session();
     let filter = midi_filter(s);
     let quantize = crate::cmd::event_more::input_quantize_options(s);
-    let input = |t: &soundcraft_model::Track| MidiRecordInput { track: t.id, route: t.mixer.input.clone(), filter, quantize };
+    let input = |t: &soundcraft_model::Track| MidiRecordInput { track: t.id, route: t.mixer.input.clone(), filter, quantize, left: None };
     s.tracks.iter().filter(|t| records_midi_on(t)).map(input).collect()
 }
 
@@ -496,7 +510,8 @@ pub struct MidiRecording {
 }
 
 /// Make the clips of a pass that a crash cut off when the playhead was at `playhead`; keys still
-/// down end there. `same_pass` as in [`add_midi_recording`].
+/// down end there. A track that left record before the crash gets what it recorded up to there, as Stop
+/// gives it. `same_pass` as in [`add_midi_recording`].
 pub fn place_midi_recording(e: &mut Engine, plan: &MidiRecording, events: &[MidiTakeEvent], playhead: Samples, same_pass: bool) -> MidiTake {
     // The playhead is noted now and then, so the last events can be past it; the range takes them in.
     let stopped = events.iter().map(|ev| ev.at.saturating_add(1)).fold(playhead, Samples::max);
@@ -511,7 +526,28 @@ pub fn place_midi_recording(e: &mut Engine, plan: &MidiRecording, events: &[Midi
         (None, Some(p)) => (Range { start: p.start, end: p.end.min(stopped) }, MidiPass::Linear),
         (None, None) => (Range { start: plan.start, end: stopped }, MidiPass::Linear),
     };
-    add_midi_recording_from(e, range, pass, events, &plan.devices, &plan.inputs, same_pass)
+    let mut out = MidiTake::default();
+    for input in &plan.inputs {
+        let (mut range, mut pass, mut events) = (range, pass, std::borrow::Cow::Borrowed(events));
+        if let Some(left) = input.left {
+            let kept = events.get(..left.entry).unwrap_or(&events);
+            if let MidiPass::Loop { marked, .. } = pass {
+                pass = MidiPass::Loop { stopped: Some(left.at), marked };
+                let marks = kept.iter().filter(|e| e.status == MidiTakeEvent::WRAP).count();
+                // Two marks stand for any more, as in the take.
+                let owed = usize::try_from(left.wraps).unwrap_or(usize::MAX).saturating_sub(marks).min(2);
+                let mark = MidiTakeEvent { at: left.at, device: u8::MAX, status: MidiTakeEvent::WRAP, data1: 0, data2: 0 };
+                events = kept.iter().copied().chain(std::iter::repeat_n(mark, owed)).collect();
+            } else {
+                range.end = left.at.clamp(range.start.min(range.end), range.end);
+            }
+        }
+        let same_pass = same_pass || !out.clips.is_empty();
+        let take = add_midi_recording_from(e, range, pass, &events, &plan.devices, std::slice::from_ref(input), same_pass);
+        out.gaps = out.gaps.max(take.gaps);
+        out.clips.extend(take.clips);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1213,5 +1249,34 @@ mod tests {
         let take = add_midi_recording(&mut e, range, &events, &[], false);
         assert_eq!((take.clips.len(), take.gaps), (1, 1), "the cut is reported");
         assert_eq!(notes_of(&sequence(&e, t, range)).iter().map(|n| n.1).collect::<Vec<_>>(), [60]);
+    }
+
+    /// A track that left record before a crash comes back with what it recorded up to there, in a pass
+    /// in a line and in one that went round a loop; one still in record goes on to the crash.
+    #[test]
+    fn a_recovered_track_ends_where_it_left_record() {
+        let mut e = Engine::default();
+        let tracks = [armed(&mut e, "A", "MIDI:All"), armed(&mut e, "B", "MIDI:All")];
+        let (on, off) = (|at, p| ev(at, 0, 0x90, p, 100), |at, p| ev(at, 0, 0x80, p, 0));
+        let events = [on(10_000, 60), off(20_000, 60), on(30_000, 62), off(60_000, 62), on(70_000, 64), off(80_000, 64)];
+        let looped = Range::new(0, 96_000);
+        for (looped, wraps, held) in [(None, 0, 40_000), (Some(looped), 0, 40_000), (Some(looped), 1, 96_000)] {
+            let mut inputs = midi_record_inputs(&e);
+            // While 62 is down.
+            inputs[0].left = Some(MidiLeft { at: if wraps == 0 { 40_000 } else { 100 }, entry: 3, wraps });
+            let plan = MidiRecording { start: 0, punch: None, looped, devices: Vec::new(), inputs };
+            let mut r = Engine::new(e.session().clone());
+            place_midi_recording(&mut r, &plan, &events, 90_000, false);
+            let notes = |t| {
+                let clip = r.session().track(t).unwrap().clips().first().unwrap();
+                let ClipContent::Midi { sequence } = &clip.content else { panic!("not a MIDI clip") };
+                (clip.end(), sequence.notes.iter().map(|n| (n.pitch, n.end() * 25)).collect::<Vec<_>>())
+            };
+            let (end, a) = notes(tracks[0]);
+            assert_eq!(end, looped.map_or(40_000, |l| l.end));
+            assert!(a.contains(&(60, 20_000)) && a.contains(&(62, held)) && !a.iter().any(|n| n.0 == 64), "{a:?}");
+            assert_eq!(notes(tracks[1]).1.iter().map(|n| n.0).collect::<Vec<_>>(), [60, 62, 64]);
+            assert!(r.undo() && !r.can_undo(), "one step for the pass");
+        }
     }
 }

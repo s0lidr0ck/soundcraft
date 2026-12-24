@@ -2,7 +2,7 @@
 //! record pass into MIDI clips.
 
 use super::{Range, Samples, SoundApp, TrackId, json};
-use soundcraft_engine::io::{MidiPass, MidiRecordInput, MidiRecording, MidiTakeEvent, MidiTakePart};
+use soundcraft_engine::io::{MidiLeft, MidiPass, MidiRecordInput, MidiRecording, MidiTakeEvent, MidiTakePart};
 use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
 
 impl SoundApp {
@@ -142,6 +142,9 @@ impl SoundApp {
         self.midi_take_inputs.retain(|input| {
             let on = goes_on(input, &mut changes.input_ended);
             if !on {
+                if let Some(w) = &self.autosaver {
+                    w.midi_left(input.track, MidiLeft { at: now.at, entry: now.entry, wraps: now.wraps });
+                }
                 ended_from_start.push(MidiTakeSpan { input: input.clone(), from: None, to: Some(now), sounding: 0, heard: Vec::new() });
             }
             on

@@ -1710,6 +1710,65 @@ mod tests {
         assert!(clip.range().end <= second, "{:?} goes past {second}", clip.range());
     }
 
+    /// A track taken out of record during a pass that goes on for another comes back after a crash as Stop
+    /// leaves it: its take ends there, and the clip it had further on is still there.
+    #[test]
+    fn a_track_that_left_record_before_a_crash_keeps_its_later_clips() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-midi-left-crash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = Some(dir.clone());
+        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+        for name in ["A", "B"] {
+            app.run("track.new", json!({"name": name, "kind": "instrument", "format": "mono"})).unwrap();
+        }
+        let tracks: Vec<TrackId> = app.engine.session().tracks.iter().map(|t| t.id).collect();
+        let s = app.engine.session_mut();
+        let old = soundcraft_model::Clip::midi(s.new_clip_id(), "Old", 72_000, 96_000, soundcraft_midi::Sequence::default());
+        s.track_mut(tracks[0]).unwrap().playlists[0].clips.push(old);
+        app.run("mix.record_arm", json!({"tracks": [tracks[0].0, tracks[1].0], "value": true})).unwrap();
+        app.start_recording(None);
+        assert!(app.engine.transport.recording, "{}", app.ui.status);
+        let play_to = |app: &mut SoundApp, to: i64| {
+            while app.engine.transport.position < to {
+                app.handle_transport(1.0 / 60.0);
+            }
+        };
+        // Played, and written down as the audio thread's entries are.
+        let key = |app: &mut SoundApp, at: i64, pitch: u8| {
+            let down = soundcraft_playback::midi::RecordedMidi { at, port: 0, status: 0x90, data1: pitch, data2: 100 };
+            let up = soundcraft_playback::midi::RecordedMidi { at: at + 2_400, status: 0x80, ..down };
+            app.midi_take.extend([down, up]);
+            let entry = |at, status| soundcraft_engine::io::MidiTakeEvent { at, device: 0, status, data1: pitch, data2: 100 };
+            app.autosaver.as_ref().unwrap().midi_played(vec![entry(at, 0x90), entry(at + 2_400, 0x80)], at + 2_400);
+        };
+        play_to(&mut app, 48_000);
+        key(&mut app, 24_000, 60);
+        app.run("mix.record_arm", json!({"tracks": [tracks[0].0], "value": false})).unwrap();
+        play_to(&mut app, 120_000);
+        key(&mut app, 96_000, 64);
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+
+        // What a launch after a crash now would find (this one still holds the folder's lock).
+        let folder = std::fs::read_dir(&dir).unwrap().flatten().map(|d| d.path()).find(|d| d.join("recording.json").is_file()).unwrap();
+        let saved = std::time::SystemTime::now();
+        let left = soundcraft_engine::autosave::Leftover { dir: folder, name: "Untitled".into(), origin: None, saved, recording: true };
+        let mut next = soundcraft_engine::Engine::default();
+        soundcraft_engine::autosave::recover(&mut next, &left).unwrap();
+        app.stop_play();
+        app.handle_transport(0.0);
+        let clips = |e: &soundcraft_engine::Engine, t: TrackId| {
+            let clips = e.session().track(t).unwrap().clips();
+            clips.iter().map(|c| (c.name.clone(), c.start, c.content.clone(), c.end())).collect::<Vec<_>>()
+        };
+        let a = clips(&next, tracks[0]);
+        assert_eq!(a.len(), 2, "the take and the clip after it: {a:?}");
+        assert_eq!(a, clips(&app.engine, tracks[0]));
+        let soundcraft_model::ClipContent::Midi { sequence } = &clips(&next, tracks[1])[0].2 else { panic!("not a MIDI clip") };
+        assert_eq!(sequence.notes.iter().map(|n| n.pitch).collect::<Vec<_>>(), [60, 64], "the other one goes on");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Loop recording: what was played in the loop comes back in the loop, as Stop places it, however
     /// long the pre-roll before it was.
     #[test]

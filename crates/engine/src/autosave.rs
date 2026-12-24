@@ -1,10 +1,10 @@
 //! Crash-recovery copies of open sessions, one folder each, written in the background, and the
 //! recovery of the ones left behind with unsaved work.
 
-use crate::io::{MidiRecording, MidiTakeEvent, Recording, open_session_linked, sanitize_name, take_file, take_header, take_part};
+use crate::io::{MidiLeft, MidiRecording, MidiTakeEvent, Recording, open_session_linked, sanitize_name, take_file, take_header, take_part};
 use crate::{Engine, EngineError, Result};
 use craft_audio::{BitDepth, EncodeOptions};
-use soundcraft_model::{Session, SourceAudio, SourceId};
+use soundcraft_model::{Session, SourceAudio, SourceId, TrackId};
 use soundcraft_time::{MAX_POSITION, Samples};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -42,6 +42,7 @@ enum Job {
     Write(Arc<Session>, Option<String>, Option<Recording>),
     MidiPass(Box<MidiRecording>),
     Midi(Vec<MidiTakeEvent>, Samples),
+    MidiLeft(TrackId, MidiLeft),
     MidiPlaced,
     /// Done with the session's folder: keep it for the next launch, or delete it.
     Close(bool),
@@ -88,6 +89,11 @@ impl Autosaver {
     /// What was played in that pass since the last call, and where the playhead is.
     pub fn midi_played(&self, events: Vec<MidiTakeEvent>, playhead: Samples) {
         self.send(Job::Midi(events, playhead));
+    }
+
+    /// `track` left record during that pass: a recovery ends its take there.
+    pub fn midi_left(&self, track: TrackId, left: MidiLeft) {
+        self.send(Job::MidiLeft(track, left));
     }
 
     /// That pass stopped and its clips are in the session: the next [`Self::write`] holds them.
@@ -192,6 +198,12 @@ impl Writer {
                 Ok(Job::Midi(events, playhead)) => {
                     if let Some(m) = self.midi.last_mut().filter(|m| !m.placed) {
                         m.add(&events, playhead);
+                    }
+                    self.write_midi();
+                }
+                Ok(Job::MidiLeft(track, left)) => {
+                    if let Some(m) = self.midi.last_mut().filter(|m| !m.placed) {
+                        m.left.push((track, left));
                     }
                     self.write_midi();
                 }
@@ -1055,14 +1067,15 @@ mod midi_log {
     //! become clips when the pass stops, so until then this file is all a crash would leave of them.
     //!
     //! One JSON value per line, appended as they come in: the [`MidiRecording`], then a
-    //! `[at, device, status, data1, data2]` for each event and a bare number for the playhead. A
-    //! crash can cut the last line short; everything before it still counts.
+    //! `[at, device, status, data1, data2]` for each event, a `[track, {..}]` for each track that left
+    //! record and a bare number for the playhead. A crash can cut the last line short; everything before it still counts.
     //!
     //! Each pass has a file of its own, by its number, until a session with its clips is written.
 
     use super::{io_error, write_atomically};
-    use crate::io::{MAX_MIDI_TAKE_EVENTS, MidiRecording, MidiTakeEvent};
+    use crate::io::{MAX_MIDI_TAKE_EVENTS, MidiLeft, MidiRecording, MidiTakeEvent};
     use crate::{EngineError, Result};
+    use soundcraft_model::TrackId;
     use soundcraft_time::{MAX_POSITION, Samples};
     use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
     use std::path::{Path, PathBuf};
@@ -1085,6 +1098,7 @@ mod midi_log {
     #[serde(untagged)]
     enum Line {
         Event(Samples, u8, u8, u8, u8),
+        Left(TrackId, MidiLeft),
         Playhead(Samples),
     }
 
@@ -1098,9 +1112,11 @@ mod midi_log {
         plan: MidiRecording,
         events: Vec<MidiTakeEvent>,
         playhead: Samples,
-        /// How many of `events` are in the open folder, and how long that makes the file; `None`
+        /// The tracks that left record during the pass.
+        pub(super) left: Vec<(TrackId, MidiLeft)>,
+        /// How many of `events` and of `left` are in the open folder, and how long that makes the file; `None`
         /// before the file is started there.
-        written: Option<(usize, u64)>,
+        written: Option<(usize, usize, u64)>,
         last: Option<Instant>,
         synced: Option<Instant>,
         /// Why the last write failed.
@@ -1118,6 +1134,7 @@ mod midi_log {
                 playhead: plan.start,
                 plan,
                 events: Vec::new(),
+                left: Vec::new(),
                 written: None,
                 last: None,
                 synced: None,
@@ -1142,9 +1159,11 @@ mod midi_log {
         /// Bring the file in `dir` up to date. After a failure (a full disk) it is tried again
         /// every [`RETRY`], and what is in the file already stays.
         pub(super) fn write(&mut self, dir: &Path) -> Result<()> {
-            let new = self.events.get(self.written.map_or(0, |(events, _)| events)..).unwrap_or_default();
+            let (events, left, len) = self.written.unwrap_or_default();
+            let new = self.events.get(events..).unwrap_or_default();
+            let left = self.left.get(left..).unwrap_or_default();
             let since = self.last.map(|t| t.elapsed());
-            let idle = self.written.is_some() && new.is_empty() && (self.placed || since.is_some_and(|t| t < PLAYHEAD));
+            let idle = self.written.is_some() && new.is_empty() && left.is_empty() && (self.placed || since.is_some_and(|t| t < PLAYHEAD));
             if idle || (self.failed.is_some() && since.is_some_and(|t| t < RETRY)) {
                 return Ok(());
             }
@@ -1157,13 +1176,16 @@ mod midi_log {
                 for e in new {
                     line(serde_json::to_string(&Line::Event(e.at, e.device, e.status, e.data1, e.data2)))?;
                 }
+                for (track, left) in left {
+                    line(serde_json::to_string(&Line::Left(*track, *left)))?;
+                }
                 line(serde_json::to_string(&Line::Playhead(self.playhead)))
             };
             lines().map_err(|e| EngineError::Io(e.to_string()))?;
             let path = file(dir, self.number);
             let sync = self.synced.is_none_or(|t| t.elapsed() >= SYNC);
             let written = match self.written {
-                Some((_, len)) => append(&path, len, text.as_bytes(), sync).map_err(|e| {
+                Some(_) => append(&path, len, text.as_bytes(), sync).map_err(|e| {
                     if e.kind() == std::io::ErrorKind::NotFound {
                         self.written = None;
                     }
@@ -1176,8 +1198,7 @@ mod midi_log {
                 if sync || self.written.is_none() {
                     self.synced = Some(Instant::now());
                 }
-                let len = self.written.map_or(0, |(_, len)| len);
-                self.written = Some((self.events.len(), len.saturating_add(text.len() as u64)));
+                self.written = Some((self.events.len(), self.left.len(), len.saturating_add(text.len() as u64)));
             }
             self.last = Some(Instant::now());
             written
@@ -1220,7 +1241,7 @@ mod midi_log {
             file.read_line(&mut line).ok()?;
             line.ends_with('\n').then_some(line)
         });
-        let plan: MidiRecording = serde_json::from_str(&lines.next()?).ok()?;
+        let mut plan: MidiRecording = serde_json::from_str(&lines.next()?).ok()?;
         let on_timeline = |at: &Samples| (-MAX_POSITION..=MAX_POSITION).contains(at);
         if ![Some(plan.start), plan.punch.map(|r| r.start), plan.punch.map(|r| r.end), plan.looped.map(|r| r.start), plan.looped.map(|r| r.end)]
             .iter()
@@ -1239,6 +1260,11 @@ mod midi_log {
                         playhead = l.start;
                     }
                     events.push(MidiTakeEvent { at, device, status, data1, data2 });
+                }
+                Line::Left(track, left) if on_timeline(&left.at) => {
+                    for input in plan.inputs.iter_mut().filter(|i| i.track == track && i.left.is_none()) {
+                        input.left = Some(left);
+                    }
                 }
                 Line::Playhead(at) if on_timeline(&at) => playhead = at,
                 _ => break,
