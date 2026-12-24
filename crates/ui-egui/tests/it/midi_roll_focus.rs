@@ -400,6 +400,28 @@ fn a_key_given_to_a_command_is_not_the_notes() {
     assert!(h.state().ui.show_shortcuts, "the command ran");
 }
 
+/// Moved shortcuts act on the notes from a focused note as they do with the pointer on the roll, and the keys they had
+/// before do nothing.
+#[test]
+fn moved_edit_keys_act_on_the_notes_from_a_focused_note() {
+    let (mut h, clip) = harness(&[60, 64, 67]);
+    let all = h.state().engine.session().tracks.iter().map(|t| t.clips().len()).sum::<usize>();
+    for (command, keys) in [("edit.duplicate", json!("Cmd+K")), ("edit.cut", json!("Cmd+J")), ("edit.select_all", json!(null))] {
+        h.state_mut().run("ui.shortcut", json!({"command": command, "shortcut": keys})).unwrap();
+    }
+    focus_roll(&mut h);
+    for key in [Key::A, Key::D, Key::X] {
+        press_with(&mut h, key, Modifiers::COMMAND);
+        assert_eq!(notes(&h, clip).len(), 3, "{key:?} is no longer the shortcut");
+        assert!(h.state().midi.selected.len() < 2, "{key:?} selected notes");
+    }
+    press_with(&mut h, Key::K, Modifiers::COMMAND);
+    assert_eq!(notes(&h, clip).len(), 4, "Duplicate copies the focused note");
+    press_with(&mut h, Key::J, Modifiers::COMMAND);
+    assert_eq!(notes(&h, clip).len(), 3, "Cut takes one note");
+    assert_eq!(h.state().engine.session().tracks.iter().map(|t| t.clips().len()).sum::<usize>(), all, "no clip was touched");
+}
+
 #[test]
 fn an_edit_by_key_is_announced() {
     let (mut h, _) = harness(&[60, 64]);
@@ -477,5 +499,18 @@ fn chords_in_the_roll_leave_the_clip_selected_in_the_edit_window_alone() {
         let before = takes(&h);
         press_with(&mut h, key, Modifiers::COMMAND);
         assert_eq!(takes(&h), before, "{key:?} reached the audio clip");
+    }
+}
+
+/// Keys the person gave to a command run only that, and the roll stays on its note.
+#[test]
+fn keys_given_to_a_command_do_not_move_through_the_notes() {
+    for (keys, key, modifiers) in [("End", Key::End, Modifiers::NONE), ("Cmd+Right", Key::ArrowRight, Modifiers::COMMAND)] {
+        let (mut h, _) = harness(&[60, 64, 67]);
+        focus_roll(&mut h);
+        let before = published(&h);
+        h.state_mut().run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": keys})).unwrap();
+        press_with(&mut h, key, modifiers);
+        assert_eq!(published(&h), before, "{keys}");
     }
 }

@@ -5,6 +5,7 @@
 //! published, each with its place in the whole clip, so a clip of thousands of notes costs no more than a short one.
 use super::{MidiEditorState, ROW_H, Roll, announce};
 use crate::SoundApp;
+use crate::shortcuts::pressed_for_itself;
 use crate::theme::Tokens;
 use egui::accesskit::{self, Action};
 use egui::{EventFilter, Id, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui};
@@ -291,9 +292,11 @@ fn step(ui: &Ui, current: usize, last: usize) -> Option<(usize, bool)> {
         (Modifiers::NONE, Key::Home, 0),
         (Modifiers::NONE, Key::End, last),
     ];
+    let mac = ui.ctx().os().is_mac();
     // Shift first: a chord matches with an extra Shift too.
     ui.input_mut(|i| {
         targets.into_iter().find_map(|(mods, key, to)| {
+            pressed_for_itself(i, key, mac, |_| true)?;
             [true, false].into_iter().find(|&shift| i.consume_key(if shift { mods | Modifiers::SHIFT } else { mods }, key)).map(|shift| (to, shift))
         })
     })
