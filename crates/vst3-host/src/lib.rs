@@ -205,8 +205,12 @@ mod api {
     pub fn mono_to_stereo(id: &str) -> bool {
         registry::mono_to_stereo(id)
     }
+    pub fn release_dropped() {
+        ffi::release_dropped(ffi::Release::Frame);
+    }
     pub fn shutdown() {
         crate::isolated::stop_helpers();
+        ffi::release_dropped(ffi::Release::All);
         ffi::exit_modules();
     }
     pub fn register_ui_thread() {
@@ -282,6 +286,7 @@ mod api {
     pub fn mono_to_stereo(_id: &str) -> bool {
         false
     }
+    pub fn release_dropped() {}
     pub fn shutdown() {}
     pub fn register_ui_thread() {}
 }
@@ -447,6 +452,14 @@ pub fn published_version() -> u64 {
 /// using them end with their files unread, which the next launch reads again.
 pub fn shutdown() {
     api::shutdown()
+}
+
+/// Lets go of the plugins that were dropped: on another thread than the UI thread that made them (VST3 wants that done
+/// there), or on the UI thread since the call before last (their own windows may still have had messages on the way).
+/// Call it on the UI thread once per frame (a no-op elsewhere). Making a plugin there and [`shutdown`] do it too. A
+/// program that never calls it has no window, and there a plugin dropped on the UI thread goes at once.
+pub fn release_dropped() {
+    api::release_dropped();
 }
 
 /// The audio module classes in one `.vst3` bundle or file.
