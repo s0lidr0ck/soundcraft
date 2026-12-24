@@ -21,6 +21,7 @@ pub mod file_access;
 pub mod folders;
 pub mod inspect;
 pub mod io;
+pub mod keys;
 #[cfg(test)]
 mod live;
 #[cfg(any(unix, windows))]
