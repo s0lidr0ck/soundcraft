@@ -141,3 +141,47 @@ fn a_midi_clip_snapped_to_the_next_one_at_a_slower_tempo_leaves_that_alone() {
     assert_eq!(there.get(1), next.first());
     assert_eq!((heard(&e, &there), there[0].end()), (4, there[1].start));
 }
+
+/// A bar looped or repeated into the slow part fills bar after bar there, each with all of its notes.
+#[test]
+fn a_midi_clip_looped_or_repeated_into_a_slower_part_keeps_its_notes_in_every_bar() {
+    for (ticks, repeat) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut e, [_, second]) = two_bars(ticks);
+        if repeat {
+            // The bar and the empty beat after it: that rest gets longer too.
+            e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": 2 * SECOND, "end": 4 * SECOND + SECOND / 2})).unwrap();
+            e.execute("edit.paste_repeat_to_fill", &json!({"tracks": ["Keys"], "start": SLOW, "end": SLOW + 10 * SECOND})).unwrap();
+            let there = clips(&e, SLOW);
+            assert_eq!((there.len(), heard(&e, &there)), (2, 8), "ticks: {ticks}");
+            assert_eq!(there[1].start, there[0].end() + SECOND, "ticks: {ticks}");
+        } else {
+            e.execute("clip.loop", &json!({"clip": second, "count": 5})).unwrap();
+            let all = clips(&e, 0);
+            assert_eq!((all.len(), heard(&e, &all)), (6, 24), "ticks: {ticks}");
+            assert!(all.windows(2).all(|pair| pair[0].end() == pair[1].start), "ticks: {ticks}");
+        }
+    }
+}
+
+/// In Shuffle mode the clips behind make room for the length a clip gets at the slower tempo.
+#[test]
+fn a_midi_clip_put_in_a_slower_part_in_shuffle_mode_keeps_its_notes_and_covers_nothing() {
+    for how in ["move", "copy", "paste"] {
+        let (mut e, [_, second]) = two_bars(true);
+        for start in [SLOW, SLOW + 4 * SECOND] {
+            e.execute("midi.new_clip", &json!({"track": "Keys", "start": start, "length": 4 * SECOND})).unwrap();
+        }
+        let behind = clips(&e, SLOW + 4 * SECOND)[0].clone();
+        e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+        if how == "paste" {
+            e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": 2 * SECOND, "end": 4 * SECOND})).unwrap();
+            e.execute("edit.paste", &json!({"tracks": ["Keys"], "at": behind.start})).unwrap();
+        } else {
+            e.execute("edit.move_clips", &json!({"clips": [second], "to": behind.start, "copy": how == "copy"})).unwrap();
+        }
+        let all = clips(&e, 0);
+        let at = all.iter().position(|c| c.id == behind.id).unwrap();
+        assert_eq!(heard(&e, &all[at - 1..at]), 4, "{how}");
+        assert_eq!((all[at].start, all[at].length), (all[at - 1].end(), behind.length), "{how}");
+    }
+}
