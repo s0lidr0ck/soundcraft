@@ -508,6 +508,9 @@ fn link<'a>(
         }
         let named = named.as_ref().map_err(|e| bad(e.to_string()))?;
         let (mut file, from) = named.find(&s.key, s.path.as_deref(), channels, base, &mut media).map_err(|e| bad(e.to_string()))?;
+        if file.sample_rate != s.sample_rate {
+            return Err(bad(format!("the AAF says both {} Hz and {} Hz for it", s.sample_rate, file.sample_rate)));
+        }
         if file.file_reference.is_none() {
             file.path = crate::io::media_file_path(&file.path, &folder)?;
         } else if file.sample_rate != rate {

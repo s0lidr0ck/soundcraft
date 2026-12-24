@@ -1210,9 +1210,9 @@ pub struct LinkedFiles {
     files: HashMap<(String, Option<String>), Option<turnover::FileSource>>,
 }
 
-/// The name a locator or path ends in.
-fn last_name(path: &str) -> String {
-    percent_decode(path.rsplit(['/', '\\']).next().unwrap_or(path))
+/// The name a path ends in.
+fn last_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
 impl LinkedFiles {
@@ -1228,11 +1228,12 @@ impl LinkedFiles {
             mobs.insert(mob.bytes::<32>(PID_MOB_ID, "MobID")?, mob);
         }
         let mut files: HashMap<_, Option<turnover::FileSource>> = HashMap::new();
+        let mut slots = HashMap::new();
         for (id, mob) in mobs.iter().filter(|(_, mob)| mob.is(CLASS_MASTER_MOB) || mob.is(CLASS_SOURCE_MOB)) {
             let item: String = id.iter().map(|b| format!("{b:02x}")).collect();
             for slot in store.vector(mob, PID_MOB_SLOTS, "mob slots", false)? {
-                let Ok(Some(file)) = store.file_behind(&mobs, *id, slot) else { continue };
-                let name = file.locator.as_deref().map(last_name);
+                let Ok(Some(file)) = store.file_behind(&mobs, &mut slots, *id, slot) else { continue };
+                let name = file.locator.as_deref().map(|url| last_name(&percent_decode(url)).to_owned());
                 match files.entry((item.clone(), name)) {
                     Entry::Vacant(entry) => _ = entry.insert(Some(file)),
                     Entry::Occupied(mut entry) => {
@@ -1248,7 +1249,9 @@ impl LinkedFiles {
 
     /// The file of the media item `item` whose locator ends in the name of `path`.
     fn named(&self, item: &str, path: Option<&str>) -> Result<&turnover::FileSource> {
-        match self.files.get(&(item.to_owned(), path.map(last_name))) {
+        let by = |path: Option<&str>| self.files.get(&(item.to_owned(), path.map(|p| last_name(p).to_owned())));
+        // The document gives a relative locator as it is written, and any other decoded.
+        match by(path).or_else(|| by(Some(&percent_decode(path?)))) {
             Some(Some(file)) => Ok(file),
             Some(None) => Err(fail("which channel or file of its recording it means can't be told")),
             None => Err(fail("its file is not a WAV or MXF recording that can be imported")),
@@ -1292,7 +1295,14 @@ fn package_umid(mut id: [u8; 32]) -> [u8; 32] {
 
 impl<F: Read + Seek> Store<F> {
     /// The file that a media item's slot leads to, or `None` when it leads to none that is a WAV or PCM file.
-    fn file_behind(&mut self, mobs: &HashMap<[u8; 32], Obj>, id: [u8; 32], slot: Obj) -> Result<Option<turnover::FileSource>> {
+    /// `slots` keeps the slots of each mob met by their number: many can lead to one with many.
+    fn file_behind(
+        &mut self,
+        mobs: &HashMap<[u8; 32], Obj>,
+        slots: &mut HashMap<[u8; 32], HashMap<u32, Obj>>,
+        id: [u8; 32],
+        slot: Obj,
+    ) -> Result<Option<turnover::FileSource>> {
         let (mut id, mut slot) = (id, slot);
         for _ in 0..MAX_SOURCE_DEPTH {
             let Some(mob) = mobs.get(&id) else { return Ok(None) };
@@ -1314,9 +1324,20 @@ impl<F: Read + Seek> Store<F> {
             let slot_id = clip.u32(PID_SOURCE_SLOT_ID, "SourceMobSlotID")?;
             id = clip.bytes::<32>(PID_SOURCE_ID, "SourceID")?;
             let Some(next) = mobs.get(&id) else { return Ok(None) };
-            let slots = self.vector(next, PID_MOB_SLOTS, "mob slots", true)?;
-            let Some(found) = slots.into_iter().find(|s| s.u32(PID_SLOT_ID, "SlotID").is_ok_and(|n| n == slot_id)) else { return Ok(None) };
-            slot = found;
+            let numbered = match slots.entry(id) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let mut numbered = HashMap::new();
+                    for slot in self.vector(next, PID_MOB_SLOTS, "mob slots", true)? {
+                        if let Ok(n) = slot.u32(PID_SLOT_ID, "SlotID") {
+                            numbered.entry(n).or_insert(slot);
+                        }
+                    }
+                    entry.insert(numbered)
+                }
+            };
+            let Some(found) = numbered.get(&slot_id) else { return Ok(None) };
+            slot = found.clone();
         }
         Ok(None)
     }
