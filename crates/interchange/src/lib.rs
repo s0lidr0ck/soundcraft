@@ -65,6 +65,10 @@ pub struct Media {
     pub channels: u16,
     pub frames: u64,
     pub sample_rate: u32,
+    /// A WAV that isn't there: `path` is where it is looked for, and the rest is what the
+    /// interchange file says of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -221,6 +225,7 @@ mod tests {
                 channels: 1,
                 frames: 480000,
                 sample_rate: 48000,
+                missing: false,
             }],
             tracks: vec![ImportTrack {
                 name: "DX".into(),
