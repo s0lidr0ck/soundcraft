@@ -922,6 +922,7 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
             let _ = app.dialogs.open_for_command(&app.engine, "file.bounce_mix");
         }
         "track.playlist_delete_unused" => crate::dialogs::delete_playlists::say_none(app),
+        "track.freeze" => crate::freeze::start(app, json!({})),
         // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
         "view.zoom_toggle" => crate::edit_window::zoom_toggle_to_track_area(app),
         _ => return false,

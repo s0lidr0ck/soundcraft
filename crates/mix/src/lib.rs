@@ -68,6 +68,7 @@ use std::sync::Arc;
 
 mod automation;
 mod clips;
+mod freeze;
 mod instances;
 mod lfe;
 mod live_midi;
@@ -88,9 +89,12 @@ mod strip;
 mod threads;
 
 use automation::{Level, apply_gain, copy_with_gain, fader_ramp, pan_pair, pan_segment, send_gain, transport_at, volume_level, with_level};
+pub use freeze::{
+    FreezeError, FreezeRender, can_freeze, feeds as freeze_feeds, frozen_source, has_render, same_freeze, set_frozen_late, set_frozen_source,
+};
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_specs,
-    is_third_party, made_outside, param_text_on_this_thread,
+    is_third_party, made_outside, param_text_on_this_thread, start_instance,
 };
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use live_midi::{
@@ -108,7 +112,7 @@ pub use offline::{
 pub use overview::{BuiltOverview, Keep, OverviewStore};
 pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
-use routing::{processing_order, solo_muted_tracks, structure_fingerprint};
+use routing::{any_solo, processing_order, solo_muted_tracks, structure_fingerprint};
 pub use routing::{reads_bus, solo_mutes};
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
@@ -434,6 +438,7 @@ impl MixEngine {
             s.live.clear();
             s.align.clear();
             s.align_pre.clear();
+            (s.running, s.joins_frozen, s.held_latency) = (false, false, 0);
             s.out_extra.clear();
             s.lfe.reset();
             for fx in s.clip_fx.values_mut() {
@@ -617,6 +622,9 @@ impl MixEngine {
                     strip.align_pre.reserve(ch);
                     strip.out_extra.reserve(ch);
                     strip.outbuf.resize_with(ch, || Vec::with_capacity(mb));
+                } else if t.frozen {
+                    // Its frozen audio waits here for the bus it reads.
+                    strip.align_pre.reserve(ch);
                 }
             }
             while strip.plugins.len() > t.mixer.inserts.len() {
@@ -656,6 +664,9 @@ impl MixEngine {
                 strip.chase = true;
             }
             sync_sample(strip, want, s);
+            strip.frozen = freeze::frozen_audio(s, t, ch);
+            strip.frozen_age = freeze::frozen_age(s, t.id);
+            strip.frozen_feeds = if strip.frozen.is_some() { freeze::feeds(s, t.id) } else { Vec::new() };
         }
         // Instances nobody claimed (the session changed again before they arrived).
         let leftovers: Vec<(TrackId, usize)> = cx.adopt.keys().copied().collect();
@@ -753,6 +764,7 @@ impl MixEngine {
         let blk = Block { pos, start, frames, soloed_out: false };
         solo_muted_tracks(s, &mut self.solo_muted);
         let armed_input = self.armed_input(pos, frames);
+        self.pick_frozen(s, any_solo(s), pos);
         self.drop_silent_auditions(s);
         let order = std::mem::take(&mut self.order);
         // Phase 1: independent strips (audio, instrument, MIDI), in parallel except on the audio thread.
@@ -804,7 +816,33 @@ impl MixEngine {
         self.strips.values().any(|s| s.live.auditioning())
     }
 
-    /// A track that renders nothing in this block (inactive, removed, or without a working
+    /// Decides which strips play their frozen audio in this block.
+    fn pick_frozen(&mut self, s: &Session, any_solo: bool, pos: Samples) {
+        for t in &s.tracks {
+            let Some(st) = self.strips.get_mut(&t.id) else { continue };
+            let frozen = freeze::plays_frozen(s, t, st, self.monitor_only, any_solo);
+            if frozen && !st.plays_frozen {
+                st.joins_frozen = st.running;
+                st.held_latency = if st.running { st.latency } else { 0 };
+                st.rest_plugins();
+            }
+            if !frozen {
+                st.held_latency = 0;
+                // It may play again in any block, when a solo or its live input ends.
+                if let Some(audio) = &st.frozen {
+                    stream::hint_audio(audio, pos);
+                    // Then its delays are filled with what came before, as far back as they are long.
+                    let behind = st.bus_latency.saturating_add(st.latency).saturating_add(st.align.len);
+                    if behind > stream::STREAM_BLOCK {
+                        stream::hint_audio(audio, pos.saturating_sub_unsigned(behind as u64));
+                    }
+                }
+            }
+            st.plays_frozen = frozen;
+        }
+    }
+
+    /// A track that renders nothing in this block (inactive, removed, frozen, or without a working
     /// instrument) would never see its auditions' releases: forget what they hold, or the engine
     /// would go on rendering for them and the instrument would keep the note for when it plays
     /// again.
@@ -814,7 +852,7 @@ impl MixEngine {
                 continue;
             }
             let instrument = st.instrument.as_mut().filter(|i| !i.failed);
-            if instrument.is_some() && s.track(*id).is_some_and(|t| is_live(t) && !is_aux(t)) {
+            if instrument.is_some() && !st.plays_frozen && s.track(*id).is_some_and(|t| is_live(t) && !is_aux(t)) {
                 continue;
             }
             let reset = match instrument {
@@ -893,9 +931,12 @@ impl MixEngine {
                 }
             }
         }
-        let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
-        let lmax_a =
-            if pdc { self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(is_aux)).map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
+        let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency.max(st.held_latency)).max().unwrap_or(0) } else { 0 };
+        let lmax_a = if pdc {
+            self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(is_aux)).map(|(_, st)| st.latency.max(st.held_latency)).max().unwrap_or(0)
+        } else {
+            0
+        };
         // The master faders' inserts delay the whole main mix, so their latency is part of the
         // mix's too (the faders run one after the other: it adds up).
         let mut lmax_m = 0usize;
@@ -925,11 +966,15 @@ impl MixEngine {
         for (i, st) in work.iter_mut() {
             let Some(t) = s.tracks.get(*i) else { continue };
             let ch = st.buf.len();
+            let sends_pre = t.mixer.sends.iter().flatten().any(|x| x.pre_fader);
             st.align.set(lmax_t.saturating_sub(st.latency), ch);
+            if sends_pre {
+                st.align_pre.set(lmax_t.saturating_sub(st.latency), ch);
+            }
+            strip::refill_alignment(s, t, st, blk);
             st.align.process(&mut st.buf, frames);
             st.send_post_age = st.send_post_age.delayed(st.align.len);
-            if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
-                st.align_pre.set(lmax_t.saturating_sub(st.latency), ch);
+            if sends_pre {
                 st.align_pre.process(&mut st.pre, frames);
                 st.send_pre_age = st.send_pre_age.delayed(st.align_pre.len);
             } else {
@@ -970,10 +1015,12 @@ impl MixEngine {
             if self.lfe_lowpass_hz > 0.0 {
                 st.lfe.prepare(t.mixer.sends.len(), self.max_block);
             }
+            st.bus_latency = self.track_latency;
             let live_in = self.live_input(armed_input);
             process_strip(s, t, &mut st, &self.busses, &live_in, blk);
             let ch = st.buf.len();
             st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
+            strip::refill_alignment(s, t, &mut st, blk);
             st.align.process(&mut st.buf, frames);
             st.send_post_age = st.send_post_age.delayed(st.align.len);
             st.out_extra.set(0, ch);
@@ -1061,6 +1108,26 @@ impl MixEngine {
     /// slowest aux return when an aux returns onto this bus.
     fn bus_latency(&self, bus: BusId) -> usize {
         self.track_latency + if self.aux_fed.contains(&bus) { self.aux_latency } else { 0 }
+    }
+
+    /// How late what `track` plays before its fader is: its own latency, after that of the bus an aux
+    /// reads.
+    fn pre_fader_latency(&self, s: &Session, track: TrackId) -> usize {
+        if !s.edit.delay_compensation {
+            return 0;
+        }
+        let own = self.strips.get(&track).map_or(0, |st| st.latency);
+        own + if s.track(track).is_some_and(is_aux) { self.track_latency } else { 0 }
+    }
+
+    /// Copy what `track` played before its fader in the last block into `out`.
+    fn copy_pre_fader(&self, track: TrackId, frames: usize, out: &mut [Vec<f32>]) {
+        for (c, o) in out.iter_mut().enumerate() {
+            let src = self.strips.get(&track).and_then(|st| st.pre.get(c)).map_or(&[][..], Vec::as_slice);
+            for (i, x) in o.iter_mut().take(frames).enumerate() {
+                *x = src.get(i).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+            }
+        }
     }
 
     /// Copy one rendered block of `bus` into `out`. A missing bus stays silent.
