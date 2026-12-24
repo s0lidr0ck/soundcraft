@@ -109,8 +109,32 @@ fn same_content(a: &Clip, b: &Clip) -> bool {
     }
 }
 
-fn same_material(a: &Clip, b: &Clip) -> bool {
-    a.length == b.length && (a.loop_id.is_some() && a.loop_id == b.loop_id || same_content(a, b))
+/// Whether `a` and `b`, which follow each other, are copies of the same material.
+fn same_material(clips: &[Clip], a: &Clip, b: &Clip) -> bool {
+    let same_loop = a.loop_id.is_some() && a.loop_id == b.loop_id;
+    match a.length.abs_diff(b.length) {
+        0 if same_loop => !pieces(clips, a, b),
+        0 => same_content(a, b),
+        // Copies that an import brought to another tempo or sample rate can differ by a sample or two.
+        1 | 2 => same_loop && same_content(a, b) && !pieces(clips, a, b),
+        _ => false,
+    }
+}
+
+/// Whether `a` and `b`, two clips of one loop, are pieces of copies that were split. Pieces can hold the same when a phrase
+/// repeats, but then a whole copy is longer. Pieces of audio also show it themselves: they start one or more of their
+/// lengths apart in the recording.
+fn pieces(clips: &[Clip], a: &Clip, b: &Clip) -> bool {
+    if let (ClipContent::Audio { offset: o1, .. }, ClipContent::Audio { offset: o2, .. }) = (&a.content, &b.content)
+        && o1 != o2
+        && o1.saturating_sub(*o2).checked_rem(a.length) == Some(0)
+    {
+        return true;
+    }
+    // A split copy leaves pieces that start at different places in it, so a longer clip with the very same material is no whole
+    // copy of theirs: it is a copy that was pulled out longer, or one that an import brought to a slower part of the song.
+    let whole = a.length.saturating_add(b.length).saturating_sub(2);
+    clips.iter().any(|x| x.loop_id == a.loop_id && x.length >= whole && !(same_content(a, b) && same_content(a, x)))
 }
 
 /// Whether `short` is the last iteration of `full`'s loop, cut short at its end. It shares the loop,
@@ -118,7 +142,7 @@ fn same_material(a: &Clip, b: &Clip) -> bool {
 /// does. When `full` is a whole copy (an iteration of the same length ends where it starts), that is
 /// enough. When `full` is the loop's origin alone, `short` also has to hold `full`'s material.
 fn cut_short(clips: &[Clip], full: &Clip, short: &Clip) -> bool {
-    let whole_copy = || clips.iter().any(|x| x.id != full.id && x.end() == full.start && same_material(x, full));
+    let whole_copy = || clips.iter().any(|x| x.id != full.id && x.end() == full.start && same_material(clips, x, full));
     full.loop_id.is_some()
         && full.loop_id == short.loop_id
         && short.length < full.length
@@ -133,7 +157,8 @@ fn loop_chain(s: &Session, t: TrackId, id: ClipId) -> Vec<ClipId> {
     let clips = tr.clips();
     let Some(mut cur) = clips.iter().find(|c| c.id == id) else { return Vec::new() };
     let mut guard = 0;
-    while let Some(prev) = clips.iter().find(|x| x.id != cur.id && x.end() == cur.start && (same_material(x, cur) || cut_short(clips, x, cur))) {
+    while let Some(prev) = clips.iter().find(|x| x.id != cur.id && x.end() == cur.start && (same_material(clips, x, cur) || cut_short(clips, x, cur)))
+    {
         cur = prev;
         guard += 1;
         if guard > clips.len() {
@@ -141,7 +166,7 @@ fn loop_chain(s: &Session, t: TrackId, id: ClipId) -> Vec<ClipId> {
         }
     }
     let mut chain = vec![cur.id];
-    while let Some(next) = clips.iter().find(|x| !chain.contains(&x.id) && x.start == cur.end() && same_material(x, cur)) {
+    while let Some(next) = clips.iter().find(|x| !chain.contains(&x.id) && x.start == cur.end() && same_material(clips, x, cur)) {
         chain.push(next.id);
         cur = next;
     }
@@ -582,6 +607,102 @@ mod tests {
         crate::edit::separate_at(e.session_mut(), t, 30);
         assert!(e.execute("clip.unloop", &json!({"clip": ids[0].0})).is_err());
         assert_eq!(spans(&e, t), vec![(0, 30), (30, 70), (100, 100)]);
+    }
+
+    /// The halves of a copy split in the middle can differ by a sample too, but they aren't copies of each other.
+    #[test]
+    fn unloop_keeps_the_halves_of_a_copy_split_in_the_middle() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Midi, ChannelFormat::Mono, None);
+        let id = s.new_clip_id();
+        let mut seq = soundcraft_midi::Sequence::default();
+        seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 240 });
+        crate::edit::place_clip(&mut s, t, Clip::midi(id, "m", 0, 101, seq));
+        let mut e = Engine::new(s);
+        e.execute("clip.loop", &json!({"clip": id.0, "count": 3})).unwrap();
+        crate::edit::separate_at(e.session_mut(), t, 252);
+        let all: Vec<u64> = e.session().track(t).unwrap().clips().iter().map(|c| c.id.0).collect();
+        e.execute("clip.unloop", &json!({"clips": all})).unwrap();
+        assert_eq!(spans(&e, t), vec![(0, 101), (202, 50), (252, 51)]);
+    }
+
+    /// Halves that hold the same notes aren't copies either: the loop's whole copies are longer.
+    #[test]
+    fn unloop_keeps_the_halves_of_a_split_copy_that_hold_the_same_notes() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Midi, ChannelFormat::Mono, None);
+        let id = s.new_clip_id();
+        let mut seq = soundcraft_midi::Sequence::default();
+        for start in [0, 960] {
+            seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length: 240 });
+        }
+        crate::edit::place_clip(&mut s, t, Clip::midi(id, "m", 0, 48_001, seq));
+        let mut e = Engine::new(s);
+        e.execute("clip.loop", &json!({"clip": id.0, "count": 3})).unwrap();
+        crate::edit::separate_at(e.session_mut(), t, 120_002);
+        let all: Vec<u64> = e.session().track(t).unwrap().clips().iter().map(|c| c.id.0).collect();
+        e.execute("clip.unloop", &json!({"clips": all})).unwrap();
+        assert_eq!(spans(&e, t), vec![(0, 48_001), (96_002, 24_000), (120_002, 24_001)]);
+    }
+
+    /// Halves that are exactly equal, of a phrase that repeats.
+    #[test]
+    fn unloop_keeps_the_equal_halves_of_a_split_midi_copy() {
+        let (mut e, t, id) = midi_engine();
+        e.execute("clip.loop", &json!({"clip": id.0, "count": 3})).unwrap();
+        crate::edit::separate_at(e.session_mut(), t, 250);
+        let all: Vec<u64> = e.session().track(t).unwrap().clips().iter().map(|c| c.id.0).collect();
+        e.execute("clip.unloop", &json!({"clips": all})).unwrap();
+        assert_eq!(spans(&e, t), vec![(0, 100), (200, 50), (250, 50)]);
+    }
+
+    /// The halves of an audio copy are equally long too, but play different parts of the recording.
+    #[test]
+    fn unloop_keeps_the_halves_of_audio_copies_split_in_the_middle() {
+        // With every copy split, no whole one is left to compare with.
+        for (cuts, left) in [(&[250][..], 3), (&[50, 150, 250], 6)] {
+            let (mut e, t, ids) = engine_with(&[(0, 100, 0)]);
+            e.execute("clip.loop", &json!({"clip": ids[0].0, "count": 3})).unwrap();
+            for at in cuts {
+                crate::edit::separate_at(e.session_mut(), t, *at);
+            }
+            let all: Vec<u64> = e.session().track(t).unwrap().clips().iter().map(|c| c.id.0).collect();
+            let r = e.execute("clip.unloop", &json!({"clips": all}));
+            assert_eq!(r.is_ok(), cuts.len() == 1);
+            assert_eq!(e.session().track(t).unwrap().clips().len(), left);
+        }
+    }
+
+    /// A last copy that was pulled out longer doesn't make pieces of the ones before it, however long it is.
+    #[test]
+    fn unloop_still_finds_a_loop_whose_last_copy_was_made_longer() {
+        let audio = || {
+            let (e, t, ids) = engine_with(&[(0, 100, 0)]);
+            (e, t, ids[0])
+        };
+        for end in [450, 498, 600] {
+            for (mut e, t, id) in [midi_engine(), audio()] {
+                e.execute("clip.loop", &json!({"clip": id.0, "count": 4})).unwrap();
+                let last = e.session().track(t).unwrap().clips()[3].id;
+                e.execute("edit.trim_clip", &json!({"clip": last.0, "end": end})).unwrap();
+                e.execute("clip.unloop", &json!({"clip": id.0})).unwrap();
+                assert_eq!(spans(&e, t), vec![(0, 100), (300, end - 300)]);
+            }
+        }
+    }
+
+    /// The copies of an imported loop can differ by a sample. That stays a loop when the last one is a little longer.
+    #[test]
+    fn unloop_finds_an_uneven_loop_whose_last_copy_is_longer() {
+        let (mut e, t, id) = midi_engine();
+        e.execute("clip.loop", &json!({"clip": id.0, "count": 4})).unwrap();
+        let mut at = 0;
+        for (c, length) in e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips.iter_mut().zip([100, 101, 100, 110]) {
+            (c.start, c.length) = (at, length);
+            at += length;
+        }
+        e.execute("clip.unloop", &json!({"clip": id.0})).unwrap();
+        assert_eq!(spans(&e, t), vec![(0, 100), (301, 110)]);
     }
 
     #[test]
