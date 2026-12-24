@@ -185,3 +185,17 @@ fn a_midi_clip_put_in_a_slower_part_in_shuffle_mode_keeps_its_notes_and_covers_n
         assert_eq!((all[at].start, all[at].length), (all[at - 1].end(), behind.length), "{how}");
     }
 }
+
+/// Its copies are a bar each, so at the slower tempo they are longer than the clip they came from. Unloop still takes all
+/// of them away, and the last one that was cut short.
+#[test]
+fn a_loop_that_goes_on_in_a_slower_part_is_unlooped_whole() {
+    let (mut e, [first, second]) = two_bars(true);
+    // The bar in front plays something else, so it is no part of the loop.
+    e.execute("midi.note_add", &json!({"clip": first, "pitch": 72, "start_ticks": 0, "length_ticks": 900})).unwrap();
+    e.execute("clip.loop", &json!({"clip": second, "length": 17 * SECOND})).unwrap();
+    let all = clips(&e, 0);
+    assert!(all[4].length > all[1].length && all.last().unwrap().length < all[4].length);
+    e.execute("clip.unloop", &json!({"clip": second})).unwrap();
+    assert_eq!(json!(clips(&e, 0).iter().map(|c| c.id).collect::<Vec<_>>()), json!([first, second]));
+}
