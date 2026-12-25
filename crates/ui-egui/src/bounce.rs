@@ -181,7 +181,7 @@ pub(crate) fn explain_failed_plugins(app: &mut SoundApp, reply: &Value) {
 /// out of memory. True when refused; the status line says why.
 pub fn refuses_session_switch(app: &mut SoundApp) -> bool {
     if app.freeze.is_some() {
-        app.ui.status = crate::localization::text("Finish or cancel the freeze first").into();
+        app.ui.say(crate::localization::text("Finish or cancel the freeze first").into());
         return true;
     }
     if let Some(job) = &app.bounce {

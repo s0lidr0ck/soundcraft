@@ -576,6 +576,12 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.custom_look = app.ui.custom_look.clone();
     // Language is a global preference like the theme: recalling a configuration keeps the current one.
     st.language = app.ui.language;
+    // What was opened or said since, and the devices in use now, are not part of a window layout.
+    st.recent_sessions = app.ui.recent_sessions.clone();
+    st.audio = app.ui.audio.clone();
+    st.midi_inputs_off = app.ui.midi_inputs_off.clone();
+    st.workspace_dir = app.ui.workspace_dir.clone();
+    st.status = app.ui.status.clone();
     st.show_preferences = app.ui.show_preferences;
     st.preferences_page = app.ui.preferences_page;
     st.show_unavailable_preferences = app.ui.show_unavailable_preferences;
@@ -664,6 +670,39 @@ fn number_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<u32>
         }
     });
     combo.response.accessible_name(crate::localization::text(name));
+}
+
+/// The memory all files played from disk share (`setup.disk_cache`), and what they use now.
+/// Unlike the device choices above it applies at once.
+fn disk_cache_row(app: &mut SoundApp, ui: &mut egui::Ui) {
+    const MB: u64 = 1 << 20;
+    let size = |mb: u64| {
+        if mb.is_multiple_of(1024) { crate::localized_format!("{n} GB", n = mb / 1024) } else { crate::localized_format!("{n} MB", n = mb) }
+    };
+    let now = soundcraft_mix::stream_cache_limit() / MB;
+    let mut limit = now;
+    let name = crate::localization::text("Memory for files played from disk");
+    ui.horizontal(|ui| {
+        ui.label(name);
+        let combo = egui::ComboBox::from_id_salt("disk_cache").width(90.0).selected_text(size(now)).show_ui(ui, |ui| {
+            for mb in [256, 512, 1024, 2048, 4096, 8192, 16384, 32768] {
+                ui.selectable_value(&mut limit, mb, size(mb));
+            }
+        });
+        combo.response.accessible_name(name);
+        let used = soundcraft_mix::stream_cache_used().div_ceil(MB);
+        ui.label(crate::localized_format!("{n} MB in use", n = used));
+    });
+    if limit != now {
+        match app.run("setup.disk_cache", json!({"limit_mb": limit})) {
+            Ok(r) => {
+                if r["saved"] != true {
+                    app.ui.status = crate::localization::text("The memory limit applies until SoundCraft closes. It could not be saved.").to_string();
+                }
+            }
+            Err(e) => app.ui.status = e,
+        }
+    }
 }
 
 /// What a MIDI message is, for the "last received" readout.
@@ -922,6 +961,9 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         let mut dc = app.engine.session().edit.delay_compensation;
         if crate::widgets::checkbox(ui, &mut dc, crate::localization::text("Delay compensation")).changed() {
             let _ = app.run("options.delay_compensation", json!({"value": dc}));
+        }
+        if cfg!(not(target_arch = "wasm32")) {
+            disk_cache_row(app, ui);
         }
         if ui.button(crate::localization::text("Reconnect audio device")).clicked() {
             app.reconnect_audio();
