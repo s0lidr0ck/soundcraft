@@ -282,6 +282,8 @@ jobs:
           cargo build --release --locked -p soundcraft -p soundcraft-cli --target x86_64-pc-windows-msvc
           mkdir out
           cp target/x86_64-pc-windows-msvc/release/soundcraft{,-cli}.exe NOTICE LICENSE* out/
+          # A trial branch can bring files to try it with.
+          if [[ -d try-files ]]; then cp -r try-files/. out/; fi
           # Keeps this build's settings beside it, away from an installed SoundCraft's.
           echo 'SoundCraft portable mode: settings and logs are stored in SoundCraftData beside the executable.' >out/portable.txt
           out/soundcraft-cli.exe --version
