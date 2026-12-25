@@ -262,10 +262,11 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     let wants_keys = crate::framework::widget_has_keyboard(ctx) && !in_window;
     // Space, Shift+Space and Cmd+Space play, stop and record from a control in a plugin window as from the session
     // (#2007), besides the chords below. Enter still presses a focused button. A Step
-    // Sequencer cell and a fret do the same, so Space plays and stops while notes are written and Enter toggles the step
+    // Sequencer cell, a fret and a note in the piano roll do the same, so Space plays and stops while notes are written and Enter toggles the step
     // or writes the fret; they leave Undo and Redo working too, as they have no text of their own to undo. So does a
     // surround panner, where they take back what its arrow keys did.
-    let note_grid = wants_keys && (crate::panels::step_grid_has_keyboard(ctx) || crate::panels::fret_has_keyboard(ctx));
+    let roll = wants_keys && crate::panels::roll_has_keyboard(ctx);
+    let note_grid = roll || (wants_keys && (crate::panels::step_grid_has_keyboard(ctx) || crate::panels::fret_has_keyboard(ctx)));
     let panner = wants_keys && crate::widgets::surround_panner_has_keyboard(ctx);
     let transport = note_grid || panner || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
     // Every focused control keeps the keys it could use itself and leaves the chords (Undo, Save, a window's
@@ -306,7 +307,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         // A Space chord that runs a command here is taken out of the input (with its auto-repeats), so the focused
         // button doesn't also take it as a press. Any other Space chord, such as Alt+Space or one given to a command
         // that doesn't run from here, stays the control's.
-        let given = |mods| transport_key(Key::Space, mods, mac, text) || note_grid && history_key(Key::Space, mods, mac);
+        let given = |mods| transport_key(Key::Space, mods, mac, text) || note_grid && history_key(Key::Space, mods, mac).is_some();
         let taken = |mods| given(mods) && space_runs_a_command(mods, mac);
         ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: Key::Space, pressed: true, modifiers, .. } if taken(*modifiers))));
     }
@@ -357,10 +358,15 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             continue;
         }
         let named = rebound_key(key, physical, mods, mac);
-        let history = (note_grid || panner) && history_key(named, mods, mac);
+        let undoes = history_key(named, mods, mac).is_some();
+        let history = (note_grid || panner) && undoes;
         let chord = passes_focus(key, mods);
+        // A focused marker runs Undo and Redo itself: in turn with its nudges, and keeping itself in view.
+        // Cmd+A in the piano roll selects its notes, not the session's clips, and the note edits act on them.
+        let own = undoes && crate::edit_window::marker_has_keyboard(ctx)
+            || roll && (key == Key::A && mods.command || rebound_for(named, mods, mac).is_none() && focused_roll_edits(app, key, mods, windows, mac));
         let starts_edit = !chord && !(note_grid && note_grid_key(key));
-        let passes = chord && chords && !covered(app, ctx) || transport && transport_key(named, mods, mac, text) || history;
+        let passes = chord && chords && !own && !covered(app, ctx) || transport && transport_key(named, mods, mac, text) || history;
         // Space aside, a key given to play, stop or record counts here even without Cmd, Ctrl or Alt: it could be text.
         let fields = (mods.command || mods.ctrl || mods.alt || wants_keys) && key != Key::Space || clipboard_chord(key, mods, windows).is_some();
         if wants_keys && !passes || focused && may_edit && fields && !history {
@@ -636,7 +642,7 @@ fn run_shortcut(app: &mut SoundApp, id: &str) {
     }
 }
 
-/// Select All, Clear and Cut with the pointer over a MIDI editor, or a Step Sequencer cell or fret focused, stay inside the clip it has open,
+/// Select All, Clear and Cut with the pointer over a MIDI editor, or a note, Step Sequencer cell or fret focused, stay inside the clip it has open,
 /// whatever else is selected: the other clips are out of sight there. With no clip open, Clear and Cut take
 /// nothing and say so. False when `id` is another command, or no editor is under the pointer.
 fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
@@ -646,7 +652,10 @@ fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
     }
     // (the MIDI Event List can float over the docked editor)
     let listed = event_list_has_pointer(app);
-    let grid = app.docking_context.as_ref().is_some_and(|c| crate::panels::step_grid_has_keyboard(c) || crate::panels::fret_has_keyboard(c));
+    let grid = app
+        .docking_context
+        .as_ref()
+        .is_some_and(|c| crate::panels::step_grid_has_keyboard(c) || crate::panels::fret_has_keyboard(c) || crate::panels::roll_has_keyboard(c));
     let docked = !listed && midi_editor_front(app) && (grid || midi_dock_has_pointer(app));
     if !docked && !listed {
         return false;
@@ -743,9 +752,14 @@ fn transport_key(key: Key, mods: Modifiers, mac: bool, text: bool) -> bool {
     }
 }
 
-/// Whether a press undoes or redoes, by the keys the two have now.
-fn history_key(key: Key, mods: Modifiers, mac: bool) -> bool {
-    matches!(rebound_for(key, mods, mac).or_else(|| command_for(key, mods, mac)), Some("edit.undo" | "edit.redo"))
+/// Undo or Redo, when a press runs it, by the keys the two have now.
+fn history_key(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
+    rebound_for(key, mods, mac).or_else(|| command_for(key, mods, mac)).filter(|id| matches!(*id, "edit.undo" | "edit.redo"))
+}
+
+/// [`history_key`] for a control that runs Undo and Redo itself, from the press as egui reports it.
+pub(crate) fn history_command(key: Key, physical: Option<Key>, mods: Modifiers, mac: bool) -> Option<&'static str> {
+    history_key(rebound_key(key, physical, mods, mac), mods, mac)
 }
 
 /// Run the command a shortcut the person set names for this press. Returns true when there is one.
@@ -1250,12 +1264,13 @@ fn notes_take_keys(app: &SoundApp) -> bool {
 }
 
 /// Whether a key now is not for the notes selected in the piano roll: the editor stays on a clip the selection has
-/// left, and the pointer isn't over the editor.
+/// left, and neither the pointer nor the keyboard is in the editor.
 pub(crate) fn keys_are_elsewhere(app: &SoundApp) -> bool {
     use crate::panels::midi_editor::{selected_clip, target_clip};
     let over_editor =
         midi_dock_has_pointer(app) && !window_has_pointer(app, crate::panels::windows::EVENT_LIST) && !window_has_pointer(app, "Score Editor");
-    selected_clip(app) != target_clip(app) && !over_editor
+    let in_roll = app.docking_context.as_ref().is_some_and(crate::panels::roll_has_keyboard);
+    selected_clip(app) != target_clip(app) && !over_editor && !in_roll
 }
 
 /// Whether the MIDI editor is on screen, in any of its views. The Mix window has none, and leaves the rect as it was.
@@ -1284,6 +1299,17 @@ fn notes_take_clipboard(app: &SoundApp, key: Key, m: Modifiers, windows: bool, m
             Some(Clip::Paste) => roll_has_pointer(app) && !app.engine.note_clipboard.is_empty(),
             None => false,
         }
+}
+
+/// Whether a chord edits notes while the piano roll has the keyboard. Copy, Cut, Duplicate and Join need no selection
+/// there: they take the focused note. Split and Paste go by the pointer, so without it on the roll they are the session's.
+fn focused_roll_edits(app: &SoundApp, key: Key, m: Modifiers, windows: bool, mac: bool) -> bool {
+    match note_clipboard_chord(key, m, windows, mac) {
+        Some(Clip::Copy | Clip::Cut) => true,
+        Some(Clip::Paste) => notes_take_clipboard(app, key, m, windows, mac),
+        None if !mods_match(Modifiers::COMMAND, m, mac) => false,
+        None => matches!(key, Key::D | Key::H) || key == Key::E && roll_has_pointer(app),
+    }
 }
 
 /// Whether the pointer is on the piano roll itself, not the keys, header or velocity lane.
