@@ -2224,12 +2224,19 @@ fn names_itself(path: &Path) -> bool {
     name.is_some_and(|name| is_named(path, &name))
 }
 
+#[cfg(test)]
+pub(crate) static WITHOUT_FIX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Whether the file at `path` has the name `name`, without its extension. The disk is asked too: a
 /// Mac finds a file with the accents of its name in one character or split.
 fn is_named(path: &Path, name: &str) -> bool {
     let (Some(stem), Some(ext)) = (path.file_stem().and_then(OsStr::to_str), path.extension().and_then(OsStr::to_str)) else {
         return false;
     };
+    #[cfg(test)]
+    if WITHOUT_FIX.load(std::sync::atomic::Ordering::Relaxed) {
+        return stem.eq_ignore_ascii_case(name);
+    }
     // (the name comes from a session file: one with a path in it must not lead to another folder)
     let file = format!("{name}.{ext}");
     let plain = Path::new(&file).file_name() == Some(OsStr::new(&file));
