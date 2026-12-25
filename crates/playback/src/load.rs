@@ -84,6 +84,11 @@ impl LoadMeter {
         Self { reports_xruns: host.is_some_and(reports_output_xruns), ..Self::default() }
     }
 
+    /// Whether the output says when it skipped.
+    pub(crate) fn reports_xruns(&self) -> bool {
+        self.reports_xruns
+    }
+
     /// One callback: `busy` seconds rendering `audio` seconds of output. Audio thread only.
     pub(crate) fn record(&self, w: &mut LoadWindow, busy: f64, audio: f64) {
         if !(audio > 0.0 && audio.is_finite() && busy.is_finite() && busy >= 0.0) {

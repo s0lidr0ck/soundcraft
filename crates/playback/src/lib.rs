@@ -34,6 +34,7 @@ pub mod latency;
 mod load;
 pub mod midi;
 pub mod record;
+mod skip;
 
 pub use devices::AudioConfig;
 pub use load::AudioLoad;
@@ -449,6 +450,17 @@ impl Player {
     /// worst callback load.
     pub fn health(&self) -> AudioHealth {
         self.fault.health()
+    }
+
+    /// Dropouts the output device has reported since it opened. Unlike [`Player::health`] this never
+    /// starts over, so two readings tell whether there was one in between.
+    pub fn dropouts(&self) -> u64 {
+        self.fault.dropouts()
+    }
+
+    /// How the output is doing, for a take that starts now ([`record::Recorder::watch_output`]).
+    pub fn output_watch(&self) -> record::OutputWatch {
+        record::OutputWatch { fault: Arc::clone(&self.fault), reports: self.load.reports_xruns() }
     }
 
     /// [`Player::health`] so far, then count afresh (a stress run measures from a take). No

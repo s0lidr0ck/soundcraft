@@ -28,6 +28,14 @@ pub(crate) struct Fault {
     late_callbacks: std::sync::atomic::AtomicU64,
     worst_load: AtomicU32,
     callbacks: std::sync::atomic::AtomicU64,
+    /// Underruns the device reported since the stream opened; [`Player::take_health`] leaves it.
+    dropouts: std::sync::atomic::AtomicU64,
+    /// Callbacks that came clearly later than the one before asked for ([`Fault::note_wait`]).
+    late_calls: std::sync::atomic::AtomicU64,
+    /// When each block it asked for will be heard, for the log of a take that plays along, and
+    /// the rate of its frames.
+    pub(crate) blocks: crate::skip::BlockRing,
+    pub(crate) rate: AtomicU32,
 }
 
 /// How the realtime audio path keeps up, for the UI and for stress tests: since the output
@@ -82,9 +90,35 @@ impl Fault {
             self.gone.store(true, Ordering::Relaxed);
         } else if e.kind() == cpal::ErrorKind::Xrun {
             self.xruns.fetch_add(1, Ordering::Relaxed);
+            self.dropouts.fetch_add(1, Ordering::Relaxed);
             return true;
         }
         false
+    }
+
+    /// The output was called `waited` after the call before, which asked for `asked` of sound. An
+    /// output that doesn't report its skips can have had one when that is much longer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn note_wait(&self, waited: std::time::Duration, asked: std::time::Duration) {
+        if waited > asked * 3 / 2 {
+            self.late_calls.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The output asked for `frames` at `rate` Hz, heard from `at` on. Nothing reads them outside a
+    /// take: the ring then stays full until the next one clears it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn note_block(&self, at: cpal::StreamInstant, frames: usize, rate: u32) {
+        self.rate.store(rate, Ordering::Relaxed);
+        self.blocks.push(u64::try_from(at.as_nanos()).unwrap_or(u64::MAX), frames);
+    }
+
+    pub(crate) fn late_calls(&self) -> u64 {
+        self.late_calls.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn dropouts(&self) -> u64 {
+        self.dropouts.load(Ordering::Relaxed)
     }
 
     pub(crate) fn health(&self) -> AudioHealth {

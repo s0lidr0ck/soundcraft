@@ -111,6 +111,8 @@ where
     let meter = Arc::clone(out.load);
     let xruns = Arc::clone(out.load);
     let mut window = LoadWindow::default();
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut last_call: Option<(std::time::Instant, std::time::Duration)> = None;
     let host = device.id().ok().map(|id| id.host().name());
     let hz = config.sample_rate;
     device.build_output_stream(
@@ -121,6 +123,14 @@ where
             let Some(state) = state.state() else { return };
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let asked = std::time::Duration::from_secs_f64((data.len() / frame) as f64 / f64::from(hz.max(1)));
+                if let Some((before, asked)) = last_call.replace((started, asked)) {
+                    failed.note_wait(started.duration_since(before), asked);
+                }
+                failed.note_block(info.timestamp().playback, data.len() / frame, hz);
+            }
             for out in data.chunks_mut(chunk) {
                 let Some(s) = scratch.get_mut(..out.len()) else { return };
                 guarded_block(&failed, &guard, s, |d| state.fill(d, channels));

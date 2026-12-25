@@ -70,6 +70,8 @@ impl SoundApp {
             take_notice: None,
             take_just_ended: false,
             take_unsaved: false,
+            pass_dropouts: 0,
+            take_skipped: false,
             ui: UiState::default(),
             document_command_status: None,
             save_note: None,
