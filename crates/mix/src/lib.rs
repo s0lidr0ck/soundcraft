@@ -200,6 +200,15 @@ pub fn strip_processing_format(t: &Track, main_ch: usize) -> ChannelFormat {
     strip::strip_format(t, strip::strip_channels(t, main_ch))
 }
 
+/// Gives each instance on `track` the audition naming it, or none.
+fn audition_strip(track: TrackId, strip: &mut Strip, a: &Auditions) {
+    for (i, slot) in strip.plugins.iter_mut().enumerate() {
+        if let Some(slot) = slot {
+            slot.audition = a.iter().flatten().find(|x| x.track == track && x.slot == i).map(|x| x.band);
+        }
+    }
+}
+
 /// Renders sessions. Keep one per playback stream; plugin state persists across blocks.
 pub struct MixEngine {
     /// Bands held soloed for listening (see [`BandAudition`]).
@@ -532,30 +541,7 @@ impl MixEngine {
     /// Reset all plugin state (on stop / seek).
     pub fn reset(&mut self) {
         for s in self.strips.values_mut() {
-            for p in s.plugins.iter_mut().flatten() {
-                p.plugin.reset();
-                if p.failed && !p.retried {
-                    p.failed = false;
-                    p.retried = true;
-                }
-            }
-            if let Some(i) = &mut s.instrument {
-                i.plugin.all_notes_off();
-                i.plugin.reset();
-                if i.failed && !i.retried {
-                    i.failed = false;
-                    i.retried = true;
-                }
-            }
-            s.held.clear();
-            s.chase = true;
-            s.forget_faders();
-            s.live.clear();
-            s.forget_delay();
-            s.lfe.reset();
-            for fx in s.clip_fx.values_mut() {
-                fx.reset();
-            }
+            s.reset();
         }
         // Playback starts anew, also when it goes on from where it stopped.
         self.last_end = Samples::MIN;
@@ -889,11 +875,7 @@ impl MixEngine {
     fn place_auditions(&mut self) {
         let a = self.auditions;
         for (id, strip) in &mut self.strips {
-            for (i, slot) in strip.plugins.iter_mut().enumerate() {
-                if let Some(slot) = slot {
-                    slot.audition = a.iter().flatten().find(|x| x.track == *id && x.slot == i).map(|x| x.band);
-                }
-            }
+            audition_strip(*id, strip, &a);
         }
     }
 

@@ -512,6 +512,34 @@ impl Strip {
             failures: PluginFailures::default(),
         }
     }
+
+    /// Reset the track's plugins, notes and delay lines (on stop / seek). Allocation-free.
+    pub(crate) fn reset(&mut self) {
+        for p in self.plugins.iter_mut().flatten() {
+            p.plugin.reset();
+            if p.failed && !p.retried {
+                p.failed = false;
+                p.retried = true;
+            }
+        }
+        if let Some(i) = &mut self.instrument {
+            i.plugin.all_notes_off();
+            i.plugin.reset();
+            if i.failed && !i.retried {
+                i.failed = false;
+                i.retried = true;
+            }
+        }
+        self.held.clear();
+        self.chase = true;
+        self.forget_faders();
+        self.live.clear();
+        self.forget_delay();
+        self.lfe.reset();
+        for fx in self.clip_fx.values_mut() {
+            fx.reset();
+        }
+    }
 }
 
 /// Where a buffer is and how much room it has. A buffer that grows or is replaced shows up here;
@@ -1058,7 +1086,13 @@ pub(crate) fn listens(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
 }
 
 pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
-    let Block { pos, frames, soloed_out, .. } = blk;
+    process_source(s, t, strip, busses, live, blk);
+    finish_strip(s, t, strip, blk);
+}
+
+/// The first part of [`process_strip`]: source, trim and inserts.
+pub(crate) fn process_source(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
+    let Block { pos, frames, .. } = blk;
     zero_buf(&mut strip.buf, frames);
     // A track that stops hearing its input (the option or its monitor switch turned off, or the
     // recording pass over) drops the input its delay compensation still holds, instead of playing
@@ -1149,6 +1183,11 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     if strip.live.auditioning() {
         strip.live.hear(loudest(&strip.buf, frames));
     }
+}
+
+/// The second part of [`process_strip`]: solo, the pre-fader copy, mute and fader.
+pub(crate) fn finish_strip(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
+    let Block { frames, soloed_out, .. } = blk;
     strip.muted = t.mixer.mute || soloed_out;
     if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
         // Room for the longest block from the start: this one may be short.
