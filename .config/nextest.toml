@@ -15,3 +15,9 @@ fail-fast = false
 platform = 'cfg(windows)'
 filter = 'package(soundcraft-automation) & test(/^control_token::tests::/)'
 retries = 2
+
+# Test run only: the same rule for the fork's own profile.
+[[profile.fork-build.overrides]]
+platform = 'cfg(windows)'
+filter = 'package(soundcraft-automation) & test(/^control_token::tests::/)'
+retries = 2
