@@ -494,3 +494,22 @@ fn undo_by_command_keeps_a_freeze_that_a_plugins_own_report_kept() {
         assert!(source(&e, "Kick").is_some(), "{id}");
     }
 }
+
+/// A frozen track plays its render, so a file that goes away afterwards is not missing from a bounce.
+#[test]
+fn a_bounce_names_no_missing_file_of_a_frozen_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = demo_engine();
+    freeze(&mut e, "Kick");
+    let clip = &track(e.session(), "Kick").clips()[0];
+    let (start, take) = (clip.start, clip.source().unwrap());
+    e.session_mut().pool.remove(take);
+    let mut named = |file: &str| {
+        let mix = json!({"path": dir.path().join(file), "start": start, "end": start + 48_000});
+        let r = e.execute("file.bounce_mix", &mix).unwrap();
+        e.execute("track.freeze", &json!({"tracks": ["Kick"], "value": false})).unwrap();
+        r["missing_audio"].to_string().contains("Kick")
+    };
+    assert!(!named("frozen.wav"));
+    assert!(named("live.wav"));
+}
