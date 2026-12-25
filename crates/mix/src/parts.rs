@@ -168,6 +168,11 @@ impl Offered {
         }
     }
 
+    /// Whether clip effects wait to be placed.
+    pub(crate) fn has_clip_fx(&self) -> bool {
+        self.offers.iter().any(|p| !p.clip_fx_placed && !p.clip_fx.is_empty())
+    }
+
     pub(crate) fn bus(&mut self, id: BusId) -> Option<BusBuf> {
         self.take(|p| &mut p.busses, |(bus, _)| *bus == id).map(|(_, buf)| buf)
     }
@@ -255,6 +260,9 @@ pub struct PartsMaker {
     busses: HashMap<BusId, usize>,
     clip_fx: ClipEffects,
     room: Room,
+    /// Blocks the engine renders tracks ahead, 0 when it does not.
+    #[cfg(not(target_arch = "wasm32"))]
+    ahead: usize,
 }
 
 /// For each track the clips with effects, and whether each has an EQ and a compressor.
@@ -310,6 +318,12 @@ impl PartsMaker {
         self.slots.len()
     }
 
+    /// The engine renders tracks this many blocks ahead ([`MixEngine::start_ahead`]): the parts bring what that needs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_ahead(&mut self, blocks: usize) {
+        self.ahead = blocks;
+    }
+
     /// The engine may not have taken the last parts' larger tables: the next ones bring them again.
     pub fn forget_room(&mut self) {
         self.room = Room::default();
@@ -335,6 +349,8 @@ impl PartsMaker {
         let fresh = PartsMaker::default();
         let had = if same_engine { self } else { &fresh };
         let mut now = PartsMaker { sample_rate, key, room: had.room, ..Default::default() };
+        #[cfg(not(target_arch = "wasm32"))]
+        now.set_ahead(self.ahead);
         let (mut strips, mut slots, mut widths) = (Vec::new(), Vec::new(), Vec::new());
         let mut new_clip_fx = Vec::new();
         let main_ch = main_channels(s);
@@ -346,6 +362,10 @@ impl PartsMaker {
             if had_ch.is_some_and(|had| *had != ch) {
                 let mut room = Strip::new();
                 room.make_room(ch, max_block);
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.ahead > 0 && super::ahead::has_lane(t) {
+                    room.lane_room = Some(super::ahead::LaneRoom::new(self.ahead, ch, max_block));
+                }
                 widths.push((t.id, room));
             }
             let (fx, had_fx) = (clip_fx.get(&t.id), had.clip_fx.get(&t.id));
@@ -361,6 +381,10 @@ impl PartsMaker {
             if had_ch.is_none() {
                 let mut strip = Strip::new();
                 strip.make_room(ch, max_block);
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.ahead > 0 && super::ahead::has_lane(t) {
+                    strip.lane_room = Some(super::ahead::LaneRoom::new(self.ahead, ch, max_block));
+                }
                 strip.plugins.resize_with(t.mixer.inserts.len(), || None);
                 if lfe && !t.inactive {
                     strip.lfe.prepare(t.mixer.sends.len(), max_block);

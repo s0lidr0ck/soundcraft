@@ -71,8 +71,12 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod ahead;
 mod automation;
 mod clips;
+#[cfg(not(target_arch = "wasm32"))]
+mod helper_priority;
 mod instances;
 mod lfe;
 mod live_midi;
@@ -83,7 +87,7 @@ mod offline;
 mod overview;
 mod pan;
 mod parts;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod priority;
 mod routing;
 mod send_automation;
@@ -95,10 +99,14 @@ mod stream;
 mod strip;
 mod threads;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use ahead::{AheadConfig, AheadStats};
 use automation::{
     Level, apply_gain_span, copy_with_gain, fader_ramp, pan_pair, pan_segment, send_fader, send_gain, send_ramp, transport_at, volume_level,
     with_level,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use helper_priority::{Raise, Raised, helper_priority, leave_priority, raise_priority};
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_channels,
     instance_specs, is_third_party, made_outside, param_text_on_this_thread,
@@ -121,7 +129,7 @@ use pan::{PanSpec, apply_matrix_span, build_matrix};
 pub use pan::{itu_stereo_fold, mono_instrument_pan};
 pub use parts::{MAX_OFFERS, Parts, PartsMaker, offers, swap_larger_map};
 use parts::{Offered, bus_channels, new_bus, structure_key};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub use priority::{PriorityRefused, lower_audio_priority, raise_audio_priority};
 use routing::{active_vca, processing_order, solo_muted_tracks};
 pub use routing::{hears_audio_input, plays_live_input, reads_bus, solo_mutes};
@@ -134,8 +142,8 @@ pub use stream::{
     source_frames, source_span, stream_cache_default, stream_cache_limit, stream_cache_used, streamed, track_read_failures, whole,
 };
 use strip::{
-    ArmedInput, Block, BusAge, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels,
-    strip_format,
+    ArmedInput, Block, BusAge, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, finish_strip, note_insert_latency, process_strip,
+    strip_channels, strip_format,
 };
 #[cfg(test)]
 use strip::{DelayLine, MAX_LATENCY};
@@ -324,6 +332,11 @@ pub struct MixEngine {
     work: Vec<(usize, Strip)>,
     /// What a send with a moving level taps, with that level.
     send_buf: Vec<Vec<f32>>,
+    /// Tracks rendered ahead on helper threads, when the host asked for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    ahead: Option<ahead::Ahead>,
+    /// The session was synced already, or cannot be yet: `begin_block` leaves it alone.
+    hold_sync: bool,
 }
 
 /// The weight ITU-R BS.1770 gives a speaker's channel in programme loudness: the LFE is left out,
@@ -416,6 +429,9 @@ impl MixEngine {
             start_values: true,
             work: Vec::new(),
             send_buf: vec![vec![0.0; max_block]; MAX_CHANNELS],
+            #[cfg(not(target_arch = "wasm32"))]
+            ahead: None,
+            hold_sync: false,
         }
     }
 
@@ -493,6 +509,8 @@ impl MixEngine {
     /// retired and waiting ones, leaving the engine empty: hand them to another thread to drop
     /// before replacing the engine.
     pub fn drain_plugins(&mut self) -> Vec<Box<dyn Plugin>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.stop_ahead();
         let mut out = std::mem::take(&mut self.retired);
         for st in self.strips.values_mut() {
             out.extend(st.plugins.iter_mut().filter_map(Option::take).map(|s| s.plugin));
@@ -545,6 +563,8 @@ impl MixEngine {
         }
         // Playback starts anew, also when it goes on from where it stopped.
         self.last_end = Samples::MIN;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.reset_ahead();
         // Zeroed in place: rebuilding the entries would allocate on the audio thread at every
         // play, stop and locate.
         self.meters.values_mut().for_each(StripMeter::reset_levels);
@@ -883,6 +903,23 @@ impl MixEngine {
     /// since the last sync (or instances were adopted). `render` calls it; a realtime host may
     /// also call it right after swapping sessions so slots are filled before playback starts.
     pub fn ensure_synced(&mut self, s: &Session) {
+        if self.hold_sync {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.ahead.is_some() {
+            return self.ensure_synced_ahead(s);
+        }
+        self.sync_now(s);
+    }
+
+    /// Whether plugins and order fit `s`. Not yet when a helper was busy with a track at the last
+    /// [`MixEngine::ensure_synced`]: the next block tries again.
+    pub fn is_synced(&self, s: &Session) -> bool {
+        structure_key(s) == self.synced && !self.offered.has_clip_fx()
+    }
+
+    fn sync_now(&mut self, s: &Session) {
         let key = structure_key(s);
         let resynced = key != self.synced;
         if resynced {
@@ -966,6 +1003,8 @@ impl MixEngine {
                 st.lfe.prepare(s.tracks.get(*i).map_or(0, |t| t.mixer.sends.len()), self.max_block);
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.pull_ahead(&mut work, frames);
         let busses = std::mem::take(&mut self.busses);
         let first = std::mem::take(&mut self.start_values);
         let live_in = self.live_input(armed_input);
@@ -974,7 +1013,11 @@ impl MixEngine {
         run_strips(&mut work, here, |(i, st)| {
             if let Some(t) = s.tracks.get(*i) {
                 let blk = Block { soloed_out: solo_muted.get(*i).copied().unwrap_or(false), ..blk };
-                process_strip(s, t, st, &busses, &live_in, blk);
+                if st.away {
+                    finish_strip(s, t, st, blk);
+                } else {
+                    process_strip(s, t, st, &busses, &live_in, blk);
+                }
             }
         });
         self.busses = busses;

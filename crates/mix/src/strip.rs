@@ -264,6 +264,20 @@ pub(crate) struct Strip {
     /// The low-passes of this strip's LFE sends, when the session filters them.
     pub(crate) lfe: super::lfe::LfeFeeds,
     pub(crate) failures: PluginFailures,
+    /// The lane this track may render ahead in, and the frames of the current block it has given so
+    /// far (see `ahead.rs`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) lane: Option<usize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) got: usize,
+    /// Buffers for a lane, until it takes them, and then what it had before.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) lane_room: Option<super::ahead::LaneRoom>,
+    /// Whether the track's source and inserts are in its lane now.
+    pub(crate) away: bool,
+    /// The last sample of each channel, and whether the track faded out because it was not ready.
+    pub(crate) tail: Vec<f32>,
+    pub(crate) gone: bool,
 }
 
 /// Most clip notes a strip keeps track of for their note-offs.
@@ -453,6 +467,7 @@ impl Strip {
         self.buf = vec![vec![0.0; mb]; ch];
         self.clipbuf = vec![vec![0.0; mb]; ch];
         self.scratch.resize(self.scratch.len().max(mb), 0.0);
+        self.tail.resize(ch, 0.0);
         for copies in [&mut self.pre, &mut self.outbuf] {
             copies.clear();
             copies.resize_with(ch, || Vec::with_capacity(mb));
@@ -472,6 +487,8 @@ impl Strip {
         self.align.move_to(&mut room.align);
         self.align_pre.move_to(&mut room.align_pre);
         self.out_extra.move_to(&mut room.out_extra);
+        #[cfg(not(target_arch = "wasm32"))]
+        std::mem::swap(&mut self.lane_room, &mut room.lane_room);
     }
 
     pub(crate) fn new() -> Self {
@@ -510,6 +527,15 @@ impl Strip {
             outbuf: Vec::new(),
             lfe: super::lfe::LfeFeeds::new(),
             failures: PluginFailures::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            lane: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            lane_room: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            got: 0,
+            away: false,
+            tail: Vec::new(),
+            gone: false,
         }
     }
 
@@ -534,11 +560,34 @@ impl Strip {
         self.chase = true;
         self.forget_faders();
         self.live.clear();
+        // A start begins at once, not with the fade of a block missed before it.
+        self.gone = false;
+        self.tail.fill(0.0);
         self.forget_delay();
         self.lfe.reset();
         for fx in self.clip_fx.values_mut() {
             fx.reset();
         }
+    }
+
+    /// Exchanges what renders the source and the inserts, and leaves each strip its own buffers,
+    /// fader and delay lines.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn swap_source(&mut self, o: &mut Strip) {
+        use std::mem::swap;
+        swap(&mut self.scratch, &mut o.scratch);
+        swap(&mut self.plugins, &mut o.plugins);
+        swap(&mut self.instrument, &mut o.instrument);
+        swap(&mut self.sample, &mut o.sample);
+        swap(&mut self.held, &mut o.held);
+        swap(&mut self.live, &mut o.live);
+        swap(&mut self.chase, &mut o.chase);
+        swap(&mut self.restore_controllers, &mut o.restore_controllers);
+        swap(&mut self.clips_played, &mut o.clips_played);
+        swap(&mut self.clip_fx, &mut o.clip_fx);
+        swap(&mut self.clip_fx_made, &mut o.clip_fx_made);
+        swap(&mut self.clipbuf, &mut o.clipbuf);
+        swap(&mut self.failures, &mut o.failures);
     }
 }
 
