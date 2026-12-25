@@ -124,7 +124,7 @@ where
             guard.output_latency.observe(crate::latency::report_of(host, crate::latency::output_report(info)), data.len() / frame, hz);
             let Some(state) = state.state() else { return };
             #[cfg(not(target_arch = "wasm32"))]
-            let started = std::time::Instant::now();
+            let (started, gaps) = (std::time::Instant::now(), state.gaps());
             for out in data.chunks_mut(chunk) {
                 let Some(s) = scratch.get_mut(..out.len()) else { return };
                 guarded_block(&failed, &guard, s, |d| state.fill(d, channels));
@@ -135,8 +135,13 @@ where
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let took = started.elapsed();
-                meter.record(&mut window, took.as_secs_f64(), (data.len() / frame) as f64 / rate);
+                let lasts = (data.len() / frame) as f64 / rate;
+                meter.record(&mut window, took.as_secs_f64(), lasts);
                 failed.note_callback(took, data.len() / frame, rate);
+                if state.gaps() > gaps && took.as_secs_f64() <= lasts {
+                    meter.note_gap();
+                    failed.note_gap();
+                }
             }
             #[cfg(target_arch = "wasm32")]
             let _ = (&meter, &mut window, rate);

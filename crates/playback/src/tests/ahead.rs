@@ -63,6 +63,7 @@ impl Pair {
                 output_latency: Default::default(),
                 audition: Default::default(),
                 preview: Default::default(),
+                cores: Default::default(),
             });
             let (tx, rx) = channel();
             let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s.clone()), 48_000.0, channel().0);
@@ -285,4 +286,44 @@ fn a_bounce_while_playing_changes_neither() {
         }
     });
     p.check();
+}
+
+#[test]
+fn the_song_sounds_the_same_on_as_many_cores_as_there_are() {
+    use crate::cores::{Cores, OneCore};
+    let (s, _) = song();
+    let play = |cores: Cores| {
+        let shared = Shared::on(cores);
+        let (tx, rx) = channel();
+        let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s.clone()), 48_000.0, channel().0);
+        st.ahead_patience = Some(Duration::from_secs(20));
+        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        let mut heard = Vec::new();
+        for _ in 0..60 {
+            let mut out = vec![0.0f32; 2 * 256];
+            st.fill(&mut out, 2);
+            heard.extend(out);
+        }
+        (heard, shared.cores.in_use(), st.mix.ahead_stats().ready)
+    };
+    let (one, ..) = play(Cores::with(true, 8, leave_priority));
+    assert!(one.iter().any(|x| x.abs() > 0.01), "something plays");
+    // With helpers the start may wait for the first blocks: the same sound, a little later.
+    let (several, cores, ready) = play(Cores::with(false, 8, leave_priority));
+    let first = |x: &[f32]| x.iter().position(|v| *v != 0.0).unwrap();
+    let (a, b) = (first(&one), first(&several));
+    let n = one.len() - a.max(b);
+    assert!(one[a..a + n] == several[b..b + n], "{a} {b}");
+    assert!(cores.is_ok_and(|n| n > 1) && ready > 0, "{cores:?} {ready}");
+    let refused = || Err("no".to_string());
+    for (cores, why) in [
+        (Cores::with(true, 8, leave_priority), OneCore::Chosen),
+        (Cores::with(false, 1, leave_priority), OneCore::SmallComputer),
+        (Cores::with(false, 2, leave_priority), OneCore::SmallComputer),
+        (Cores::with(false, 8, refused), OneCore::NoPriority),
+    ] {
+        let (heard, now, ready) = play(cores);
+        assert!(heard == one, "{why:?}");
+        assert_eq!((now, ready), (Err(why), 0));
+    }
 }

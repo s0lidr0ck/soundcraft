@@ -15,6 +15,11 @@
 //!   that block, counted in [`AheadStats::missed`], and back in when it returns. The other tracks
 //!   play on, and the block is on time.
 //!
+//! A track that a helper keeps for [`GIVE_UP_SECONDS`] ends all of this: the audio thread takes every
+//! other track back and renders alone until the host starts the helpers again
+//! ([`MixEngine::stopped_answering`]). An edit of the tracks or plug-ins then no longer waits for that
+//! helper, and the track stays silent until the engine starts again.
+//!
 //! Time in a lane is counted in frames rendered since the engine started ([`Back::at`]), not in
 //! timeline positions, so a loop that comes round to the same place is not taken for the past.
 //! Audio in the ring is dropped only when playback is reset or jumps where the loop did not say.
@@ -26,8 +31,9 @@ use super::strip::{ArmedInput, Block, LiveInput, Strip, process_source};
 use super::{BusBuf, BusId, MixEngine, PluginFailures, Range, Samples, Session, Track, TrackId, TrackKind, is_live};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
-use std::thread::JoinHandle;
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 /// Tracks that can be rendered ahead; the ones after that stay on the audio thread.
@@ -35,6 +41,16 @@ const LANES: usize = 256;
 
 /// Length of the fades around a block a track missed.
 const DECLICK: usize = 64;
+
+/// How long a track may be missing before its helper counts as one that no longer answers.
+const GIVE_UP_SECONDS: f64 = 0.5;
+
+/// How much of the longest rest of a block still counts one block later.
+const REST_KEPT: f64 = 0.95;
+
+/// The longest the control thread waits for the helpers to answer or to end. One that hangs in a plug-in
+/// is left to itself.
+const HELPER_LIMIT: Duration = Duration::from_secs(1);
 
 /// How to render ahead ([`MixEngine::start_ahead`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,7 +70,8 @@ pub struct AheadStats {
     pub fell_back: u64,
     /// Track blocks that came while the audio thread had time to spare for them.
     pub waited: u64,
-    /// Track blocks that faded to silence: a helper was in the middle of the track all the while.
+    /// Track blocks that faded to silence: a helper was in the middle of the track all the while. Each is a gap that
+    /// can be heard, as when the whole block is late. A track that hangs is not counted here any more.
     pub missed: u64,
 }
 
@@ -111,6 +128,8 @@ struct Back {
     looped: Option<Range>,
     end: Option<Samples>,
     recording: bool,
+    /// What a block of the track takes to render: the most of the last ones.
+    takes: Duration,
 }
 
 struct Lane {
@@ -151,6 +170,7 @@ impl Back {
             looped: None,
             end: None,
             recording: false,
+            takes: Duration::ZERO,
         }
     }
 
@@ -173,6 +193,7 @@ impl Back {
     fn render(&mut self, frames: usize, no_busses: &HashMap<BusId, BusBuf>) -> bool {
         let Some(s) = self.session.clone() else { return false };
         let Some(t) = s.track(self.track) else { return false };
+        let began = Instant::now();
         if std::mem::take(&mut self.reset) {
             self.strip.reset();
         }
@@ -199,6 +220,7 @@ impl Back {
         self.pos = self.pos.saturating_add(i64::try_from(frames).unwrap_or(i64::MAX));
         self.last_end = self.pos;
         self.at += frames as u64;
+        self.takes = began.elapsed().max(self.takes.mul_f64(REST_KEPT));
         true
     }
 }
@@ -241,9 +263,11 @@ impl Lane {
     }
 
     /// A helper renders one block ahead. False when there was nothing to do or the track is taken.
-    fn advance(&self, no_busses: &HashMap<BusId, BusBuf>) -> bool {
+    /// Nor when the track is still where playback was before a jump (`now`): what it makes there is thrown away, and
+    /// the audio thread, which has to tell it where playback is, would find it busy again and again.
+    fn advance(&self, now: &Now, no_busses: &HashMap<BusId, BusBuf>) -> bool {
         let Some(mut back) = take(&self.back) else { return false };
-        if !self.wants_more() {
+        if !self.wants_more() || now.is_past(&back) {
             return false;
         }
         let frames = back.next_frames();
@@ -276,14 +300,64 @@ fn copy_part(dst: &mut [f32], to: usize, src: &[f32], from: usize, n: usize) {
     }
 }
 
+/// Where playback is, for the helpers.
+struct Now {
+    epoch: AtomicU64,
+    at: AtomicU64,
+}
+
+impl Now {
+    /// Whether the track's next block belongs before a reset or a jump, or its time has begun.
+    fn is_past(&self, back: &Back) -> bool {
+        back.epoch != self.epoch.load(Ordering::Acquire) || back.at < self.at.load(Ordering::Acquire)
+    }
+}
+
 struct Shared {
+    now: Now,
     lanes: Box<[Lane]>,
     /// Lanes in use are below this.
     used: AtomicUsize,
     quit: AtomicBool,
+    /// Each helper, and whether it sleeps because there was nothing to do.
+    helpers: OnceLock<Vec<(Thread, AtomicBool)>>,
+    /// Counts the times the audio thread asked for more.
+    asked: AtomicU64,
 }
 
 impl Shared {
+    /// The audio thread has taken blocks: there is work.
+    fn ask(&self) {
+        // Either this then finds the helper asleep, or the helper sees in `rest` that it was asked.
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.wake_one();
+    }
+
+    /// Wakes one helper that sleeps, if there is work for it; it wakes the next. So the audio thread's part takes as
+    /// long with many helpers as with one, and helpers that are not needed sleep on.
+    fn wake_one(&self) {
+        let mut asleep = self.helpers.get().into_iter().flatten();
+        if self.has_work()
+            && let Some((t, _)) = asleep.find(|(_, asleep)| asleep.swap(false, Ordering::SeqCst))
+        {
+            t.unpark();
+        }
+    }
+
+    fn has_work(&self) -> bool {
+        self.lanes.iter().take(self.used.load(Ordering::Acquire)).any(Lane::wants_more)
+    }
+
+    /// Helper `me` sleeps until it is woken, unless the audio thread has asked since it was at `asked`.
+    fn rest(&self, me: usize, asked: u64) {
+        let asleep = self.helpers.get().and_then(|h| h.get(me)).map(|(_, asleep)| asleep);
+        asleep.into_iter().for_each(|a| a.store(true, Ordering::SeqCst));
+        if self.asked.load(Ordering::SeqCst) == asked {
+            std::thread::park_timeout(Duration::from_millis(50));
+        }
+        asleep.into_iter().for_each(|a| a.store(false, Ordering::SeqCst));
+    }
+
     /// Renders until every ring is full, the emptiest first.
     fn fill(&self, no_busses: &HashMap<BusId, BusBuf>) {
         loop {
@@ -296,7 +370,7 @@ impl Shared {
                         return;
                     }
                     if l.wants_more() && l.filled() <= level {
-                        did |= l.advance(no_busses);
+                        did |= l.advance(&self.now, no_busses);
                     }
                 }
                 if did {
@@ -325,8 +399,6 @@ pub(crate) struct Ahead {
     at_epoch: u64,
     /// Where a jump went whose first block is being made ready.
     primed: Option<Samples>,
-    /// This is the first block after a start or a jump.
-    fresh: bool,
     /// The block being rendered: in frames since the start, on the timeline, and its length.
     at: u64,
     pos: Samples,
@@ -335,9 +407,13 @@ pub(crate) struct Ahead {
     looped: Option<Range>,
     end: Option<Samples>,
     stats: AheadStats,
-    /// How long after a block began the audio thread still looks for tracks a helper has. None: a
-    /// quarter of the block.
+    /// How long after a block began the audio thread still looks for tracks a helper has, less what the
+    /// rest of the block takes. None: three quarters of the block.
     patience: Option<Duration>,
+    /// What the rest of a block takes once every track is there: the most of the last blocks.
+    rest: Duration,
+    /// When the block being rendered had its tracks.
+    pulled: Instant,
     /// When the block being rendered began.
     began: Instant,
     /// Where the engine's last block ended, and where playback last started or jumped to.
@@ -347,6 +423,8 @@ pub(crate) struct Ahead {
     refused: usize,
     /// Which plug-ins, by id, must stay on the audio thread, and so their tracks.
     keep: fn(&str) -> bool,
+    /// The track whose helper no longer answers: every other track is rendered by the audio thread.
+    given_up: Option<TrackId>,
 }
 
 impl Ahead {
@@ -354,8 +432,14 @@ impl Ahead {
     /// refuses any of them, all of them end again.
     fn new(cfg: AheadConfig, raise: Raise) -> Result<Self, String> {
         let blocks = cfg.blocks.max(1);
-        let shared =
-            Arc::new(Shared { lanes: (0..LANES).map(|_| Lane::new(blocks)).collect(), used: AtomicUsize::new(0), quit: AtomicBool::new(false) });
+        let shared = Arc::new(Shared {
+            now: Now { epoch: AtomicU64::new(1), at: AtomicU64::new(0) },
+            lanes: (0..LANES).map(|_| Lane::new(blocks)).collect(),
+            used: AtomicUsize::new(0),
+            quit: AtomicBool::new(false),
+            helpers: OnceLock::new(),
+            asked: AtomicU64::new(0),
+        });
         let (tell, told) = std::sync::mpsc::channel();
         let threads = (0..cfg.helpers)
             .map(|i| {
@@ -374,18 +458,37 @@ impl Ahead {
                     // Helpers follow the audio thread's rules: nothing here may block on a disk.
                     super::mark_audio_thread();
                     let none = HashMap::new();
+                    let mut passed_on = 0;
                     while !sh.quit.load(Ordering::Acquire) {
+                        let asked = sh.asked.load(Ordering::SeqCst);
+                        // Once each time the audio thread asks. The work may be a track another helper is in the middle
+                        // of, and those with nothing to do would wake each other until it is done.
+                        if asked != passed_on {
+                            passed_on = asked;
+                            sh.wake_one();
+                        }
                         sh.fill(&none);
-                        std::thread::park_timeout(Duration::from_millis(50));
+                        sh.rest(i, asked);
                     }
                 })
             })
             .collect::<Vec<_>>();
         drop(tell);
         let mut refused = None;
-        let threads = threads.into_iter().filter_map(|t| t.map_err(|e| refused = Some(e.to_string())).ok()).collect();
-        // Until every helper has answered.
-        let refused = told.iter().fold(refused, |r, answer| r.or(answer.err()));
+        let threads: Vec<_> = threads.into_iter().filter_map(|t| t.map_err(|e| refused = Some(e.to_string())).ok()).collect();
+        let _ = shared.helpers.set(threads.iter().map(|t| (t.thread().clone(), AtomicBool::new(false))).collect());
+        // Until every helper has answered: then the channel has no sender left.
+        let limit = Instant::now() + HELPER_LIMIT;
+        loop {
+            match told.recv_timeout(limit.saturating_duration_since(Instant::now())) {
+                Ok(answer) => refused = refused.or(answer.err()),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    refused = refused.or_else(|| Some("a helper thread did not start in time".into()));
+                    break;
+                }
+            }
+        }
         let mut a = Ahead {
             shared,
             threads,
@@ -395,7 +498,6 @@ impl Ahead {
             epoch: 1,
             at_epoch: 0,
             primed: None,
-            fresh: false,
             at: 0,
             pos: 0,
             quantum: 0,
@@ -404,11 +506,14 @@ impl Ahead {
             end: None,
             stats: AheadStats::default(),
             patience: None,
+            rest: Duration::ZERO,
+            pulled: Instant::now(),
             began: Instant::now(),
             last_end: 0,
             start: 0,
             refused: 0,
             keep: runs_only_here,
+            given_up: None,
         };
         match refused {
             Some(why) => {
@@ -421,15 +526,28 @@ impl Ahead {
 
     fn stop(&mut self) {
         self.shared.quit.store(true, Ordering::Release);
+        self.threads.iter().for_each(|t| t.thread().unpark());
+        let limit = Instant::now() + HELPER_LIMIT;
         for t in self.threads.drain(..) {
-            t.thread().unpark();
-            let _ = t.join();
+            while !t.is_finished() && Instant::now() < limit {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            // One that hangs keeps the track it is in the middle of, and ends when it is done with it.
+            if t.is_finished() {
+                let _ = t.join();
+            }
         }
     }
 
     /// Whether a plug-in of this track must stay on the audio thread.
     fn keeps(&self, t: &Track) -> bool {
         t.instrument.iter().chain(t.mixer.inserts.iter().flatten()).any(|i| (self.keep)(&i.plugin))
+    }
+
+    /// What was rendered ahead so far belongs elsewhere.
+    fn new_epoch(&mut self) {
+        self.epoch += 1;
+        self.shared.now.epoch.store(self.epoch, Ordering::Release);
     }
 
     fn lane(&self, st: &Strip) -> Option<&Lane> {
@@ -448,6 +566,9 @@ impl Ahead {
     /// it yet.
     fn place(&self, t: &Track, st: &mut Strip, ahead: bool, pause: bool) {
         let Some(lane) = self.lane(st) else { return };
+        if st.lost {
+            return;
+        }
         if ahead == st.away {
             if ahead {
                 lane.held.store(pause, Ordering::Release);
@@ -466,6 +587,7 @@ impl Ahead {
             back.at = self.at;
             st.away = true;
             st.gone = false;
+            (st.gone_for, st.gone_since) = (0, None);
             drop(back);
             lane.held.store(pause, Ordering::Release);
             lane.active.store(true, Ordering::Release);
@@ -483,6 +605,14 @@ impl Ahead {
             st.swap_source(&mut back.strip);
             st.away = false;
         }
+    }
+
+    /// Whether the block that plays next is in the ring. Not one from before a jump, which a helper may have put there
+    /// just now.
+    fn is_ready(&self, lane: &Lane) -> bool {
+        self.drop_stale(lane);
+        let next = |slot: MutexGuard<'_, Slot>| slot.epoch == self.epoch && slot.at <= self.at;
+        lane.filled() > 0 && lane.slot(lane.read.load(Ordering::Relaxed)).and_then(take).is_some_and(next)
     }
 
     /// Drops blocks from before the last reset or jump, and ones whose time has passed.
@@ -534,8 +664,12 @@ impl Ahead {
     }
 
     /// Gets `frames` of the track into `st.buf`: from the ring, or by rendering what is missing.
-    /// False when a helper is in the middle of it; what it got so far is in `st.got`.
-    fn pull(&mut self, st: &mut Strip, frames: usize) -> bool {
+    /// False when a helper is in the middle of it, or when what is missing would not be done by `until`, in time since
+    /// the block began; what it got so far is in `st.got`.
+    fn pull(&mut self, st: &mut Strip, frames: usize, until: Option<Duration>) -> bool {
+        if st.lost {
+            return false;
+        }
         let shared = Arc::clone(&self.shared);
         let Some(lane) = st.lane.and_then(|l| shared.lanes.get(l)) else { return true };
         loop {
@@ -567,6 +701,9 @@ impl Ahead {
                 continue;
             }
             self.brief_back(&mut back, st.got);
+            if until.is_some_and(|until| self.began.elapsed() + back.takes > until) {
+                return false;
+            }
             // Nothing is ready, so this block is the track's next one: also when playback has just gone round the
             // loop, which the track, still at the loop's end, has not done yet.
             back.at = self.at + st.got as u64;
@@ -586,6 +723,12 @@ impl Ahead {
     }
 }
 
+/// Whether a helper has kept the track for so long that it counts as hanging: in audio, and in time, as a device
+/// that catches up asks for many blocks at once.
+fn hangs(st: &Strip, rate: f64) -> bool {
+    st.lost || (st.gone_for as f64 >= rate * GIVE_UP_SECONDS && st.gone_since.is_some_and(|t| t.elapsed().as_secs_f64() >= GIVE_UP_SECONDS))
+}
+
 /// Fades from the track's last sample to silence in place of what is missing of the block.
 fn fade_out(st: &mut Strip, frames: usize) {
     let got = st.got.min(frames);
@@ -603,6 +746,7 @@ fn fade_out(st: &mut Strip, frames: usize) {
 /// Fades back in after [`fade_out`], and remembers where the block ends.
 fn arrived(st: &mut Strip, frames: usize) {
     let back = std::mem::take(&mut st.gone);
+    (st.gone_for, st.gone_since) = (0, None);
     for (c, last) in st.buf.iter_mut().zip(&mut st.tail) {
         if back {
             c.iter_mut().take(frames.min(DECLICK)).enumerate().for_each(|(i, x)| *x *= i as f32 / DECLICK as f32);
@@ -648,8 +792,8 @@ impl MixEngine {
     }
 
     /// How long after a block begins the audio thread may still look for tracks a helper is in the
-    /// middle of: part of the time the block has, by the device's real deadline. Zero: once, when
-    /// the other tracks are done. The first block after a start or a jump gets three times as long.
+    /// middle of: most of the time the block has, by the device's real deadline. What the rest of the
+    /// block takes comes off it, down to a third. Zero: once, when the other tracks are done.
     pub fn set_ahead_patience(&mut self, patience: Duration) {
         if let Some(a) = &mut self.ahead {
             a.patience = Some(patience);
@@ -671,6 +815,10 @@ impl MixEngine {
         a.stop();
         for st in self.strips.values_mut().filter(|st| st.away) {
             st.away = false;
+            if std::mem::take(&mut st.lost) {
+                st.lane = None;
+                continue;
+            }
             if let Some(mut b) = st.lane.take().and_then(|l| a.shared.lanes.get(l)).and_then(|l| take(&l.back)) {
                 st.swap_source(&mut b.strip);
             }
@@ -688,15 +836,21 @@ impl MixEngine {
         }
     }
 
+    /// The track a helper has kept for so long that the engine gave up on all helpers and renders alone, until
+    /// [`MixEngine::start_ahead`]. That track is silent until its helper lets go of it.
+    pub fn stopped_answering(&self) -> Option<TrackId> {
+        self.ahead.as_ref()?.given_up
+    }
+
     pub fn ahead_stats(&self) -> AheadStats {
         self.ahead.as_ref().map(|a| a.stats).unwrap_or_default()
     }
 
     /// Whether every track is as far ahead as it goes, for tests and measurements.
     pub fn ahead_settled(&self) -> bool {
-        self.ahead
-            .as_ref()
-            .is_none_or(|a| a.shared.lanes.iter().filter(|l| l.wants_more()).all(|l| take(&l.back).is_some_and(|mut b| b.next_frames() == 0)))
+        self.ahead.as_ref().is_none_or(|a| {
+            a.shared.lanes.iter().all(|l| take(&l.back).is_some_and(|mut b| !l.wants_more() || a.shared.now.is_past(&b) || b.next_frames() == 0))
+        })
     }
 
     /// The sessions the tracks rendered ahead are done with, to drop off the audio thread, in
@@ -741,7 +895,7 @@ impl MixEngine {
         // A jump the loop did not announce: what was rendered ahead belongs elsewhere.
         let wrapped = a.looped.is_some_and(|l| pos == l.start && self.last_end >= l.end);
         if !self.monitor_only && pos != self.last_end && !wrapped && a.primed != Some(pos) {
-            a.epoch += 1;
+            a.new_epoch();
             a.primed = Some(pos);
         }
         let playing = !self.monitor_only;
@@ -758,8 +912,11 @@ impl MixEngine {
             let Some(st) = self.strips.get_mut(&t.id) else { continue };
             // A band held soloed for listening is heard at once, so its track stays here.
             let solo_held = held.iter().flatten().any(|x| x.track == t.id);
-            let ahead =
-                can_go_ahead(t, playing, &self.audition) && !solo_held && !a.keeps(t) && (st.away || !(st.live.touched() || st.live.auditioning()));
+            let ahead = a.given_up.is_none()
+                && can_go_ahead(t, playing, &self.audition)
+                && !solo_held
+                && !a.keeps(t)
+                && (st.away || !(st.live.touched() || st.live.auditioning()));
             // A reset or a jump reaches the track before it is handed over or taken back.
             if st.away && !a.brief(st) && ahead {
                 continue;
@@ -776,10 +933,9 @@ impl MixEngine {
             }
         }
         // Nothing is ready after a start or a jump: the helpers start now.
-        a.fresh = a.at_epoch != a.epoch;
-        if a.fresh {
+        if a.at_epoch != a.epoch {
             a.at_epoch = a.epoch;
-            a.threads.iter().for_each(|t| t.thread().unpark());
+            a.shared.ask();
         }
         (now, synced)
     }
@@ -789,6 +945,11 @@ impl MixEngine {
     /// silence instead and calls this again, so playback starts a little later and not in pieces.
     pub fn prepare_ahead(&mut self, s: &Arc<Session>, pos: Samples, frames: usize, budget: Duration) -> bool {
         let Some(mut a) = self.ahead.take() else { return true };
+        if a.given_up.is_some() {
+            // Nothing is made ahead any more, and the track that hangs is not waited for.
+            self.ahead = Some(a);
+            return true;
+        }
         let began = Instant::now();
         let frames = frames.min(self.max_block);
         let ready = loop {
@@ -796,17 +957,21 @@ impl MixEngine {
             let mut ready = synced;
             for st in self.strips.values().filter(|st| st.away) {
                 let Some(lane) = a.lane(st) else { continue };
-                if lane.filled() == 0 && began.elapsed() < budget {
-                    lane.advance(&a.no_busses);
+                if !a.is_ready(lane) && began.elapsed() < budget {
+                    lane.advance(&a.shared.now, &a.no_busses);
                 }
                 // Nothing in the ring and nothing to come: playback ends here.
-                ready &= lane.filled() > 0 || take(&lane.back).is_some_and(|mut b| b.epoch == a.epoch && b.next_frames() == 0);
+                ready &= a.is_ready(lane) || take(&lane.back).is_some_and(|mut b| b.epoch == a.epoch && b.next_frames() == 0);
             }
             if ready || began.elapsed() >= budget {
                 break ready;
             }
             std::hint::spin_loop();
         };
+        if !ready {
+            // Also after a wait for a helper, when the tracks were not theirs yet at the first look.
+            a.shared.ask();
+        }
         self.ahead = Some(a);
         ready
     }
@@ -815,6 +980,7 @@ impl MixEngine {
     pub fn render_shared(&mut self, s: &Arc<Session>, pos: Samples, frames: usize, out: &mut [Vec<f32>]) {
         let Some(mut a) = self.ahead.take() else { return self.render(s, pos, frames, out) };
         a.began = Instant::now();
+        a.shared.now.at.store(a.at, Ordering::Release);
         let frames = frames.min(self.max_block);
         let playing = !self.monitor_only;
         let (now, synced) = self.brief_ahead(&mut a, s, pos, frames);
@@ -830,14 +996,21 @@ impl MixEngine {
             && playing
         {
             a.at += frames as u64;
+            a.rest = a.pulled.elapsed().max(a.rest.mul_f64(REST_KEPT));
         }
     }
 
     /// The first half of [`MixEngine::render`] for the tracks rendered ahead: gets each one's block.
     pub(crate) fn pull_ahead(&mut self, work: &mut [(usize, Strip)], frames: usize) {
         let Some(mut a) = self.ahead.take() else { return };
+        let playing = !self.monitor_only;
         for (_, st) in work.iter_mut() {
             st.got = 0;
+            if st.away && !playing {
+                // Playback has stopped and a helper is not done with the track yet: silence, as from every other one.
+                st.buf.iter_mut().chain(std::iter::once(&mut st.tail)).for_each(|c| c.fill(0.0));
+                st.got = frames;
+            }
             if st.away && std::mem::take(&mut st.listening) {
                 st.forget_delay();
             }
@@ -847,20 +1020,21 @@ impl MixEngine {
             }
         }
         // The tracks a helper is busy with come last: it has until then to finish them, and after
-        // that while the block has time to spare.
+        // that while the block has time to spare, less what is still to do when they are here.
         let rate = f64::from(self.sample_rate).max(1.0);
-        let patience = a.patience.unwrap_or_else(|| Duration::from_secs_f64(frames as f64 / rate / 4.0));
-        // The first block after a start or a jump has everything still to do, and is worth more of its time.
-        let patience = if a.fresh { patience * 3 } else { patience };
+        let patience = a.patience.unwrap_or_else(|| Duration::from_secs_f64(frames as f64 / rate * 0.75));
+        // What the rest takes has to fit into the block in any case, also when that leaves no time to wait.
+        let until = (patience * 4 / 3).saturating_sub(a.rest.mul_f64(1.1));
+        let patience = patience.saturating_sub(a.rest.mul_f64(1.25)).max(patience / 3).min(until);
         let mut round = 0;
         loop {
             let mut missing = false;
             for (_, st) in work.iter_mut().rev().filter(|(_, st)| st.away && st.got < frames) {
-                if a.pull(st, frames) {
+                if a.pull(st, frames, (round > 0).then_some(until)) {
                     arrived(st, frames);
                     a.stats.waited += u64::from(round > 1);
                 } else {
-                    missing = true;
+                    missing |= !hangs(st, rate);
                 }
             }
             if !missing || (round > 0 && a.began.elapsed() >= patience) {
@@ -869,24 +1043,32 @@ impl MixEngine {
             round += 1;
             std::hint::spin_loop();
         }
-        for (_, st) in work.iter_mut().filter(|(_, st)| st.away && st.got < frames) {
+        for (i, st) in work.iter_mut().filter(|(_, st)| st.away && st.got < frames) {
             fade_out(st, frames);
-            a.stats.missed += 1;
+            // One that hangs is reported as such, not block by block.
+            a.stats.missed += u64::from(!hangs(st, rate));
+            st.gone_for = st.gone_for.saturating_add(frames);
+            st.gone_since.get_or_insert_with(Instant::now);
+            if a.given_up.is_none() && hangs(st, rate) {
+                a.given_up = a.session.as_ref().and_then(|s| s.tracks.get(*i)).map(|t| t.id);
+            }
         }
         // From here on this thread takes no track: the helpers have until the next block.
-        a.threads.iter().for_each(|t| t.thread().unpark());
+        a.shared.ask();
+        a.pulled = Instant::now();
         self.ahead = Some(a);
     }
 
     /// Resets the tracks that are with a helper: each is reset when it is next free.
     pub(crate) fn reset_ahead(&mut self) {
         if let Some(a) = &mut self.ahead {
-            a.epoch += 1;
+            a.new_epoch();
         }
     }
 
     /// Takes every track back, syncs plug-ins with `s`, and gives each track a lane. False (and
-    /// nothing done) while a helper is in the middle of a track.
+    /// nothing done) while a helper is in the middle of a track. Not for one that hangs, once the engine has given up
+    /// on the helpers: its track is lost to them, and the edit goes on without it.
     fn sync_ahead(&mut self, a: &mut Ahead, s: &Session) -> bool {
         a.shared.lanes.iter().for_each(|l| l.held.store(true, Ordering::Release));
         let shared = Arc::clone(&a.shared);
@@ -894,12 +1076,18 @@ impl MixEngine {
         let mut backs: [Option<MutexGuard<'_, Back>>; LANES] = [const { None }; LANES];
         for (b, l) in backs.iter_mut().zip(shared.lanes.iter()).take(used) {
             *b = take(&l.back);
-            if b.is_none() {
+            if b.is_none() && a.given_up.is_none() {
                 return false;
             }
         }
+        let rate = f64::from(self.sample_rate).max(1.0);
+        let taken = |st: &Strip| st.away && st.lane.and_then(|l| backs.get(l)).is_some_and(Option::is_none);
+        if self.strips.values().any(|st| taken(st) && !hangs(st, rate)) {
+            return false;
+        }
+        self.strips.values_mut().filter(|st| taken(st)).for_each(|st| st.lost = true);
         let mut swap = |strips: &mut HashMap<TrackId, Strip>| {
-            for st in strips.values_mut().filter(|st| st.away) {
+            for st in strips.values_mut().filter(|st| st.away && !st.lost) {
                 if let Some(Some(b)) = st.lane.and_then(|l| backs.get_mut(l)) {
                     st.swap_source(&mut b.strip);
                 }
@@ -1049,16 +1237,16 @@ mod tests {
         let none = HashMap::new();
         m.render_shared(&Arc::new(s.clone()), 0, FRAMES, &mut out);
         let shared = lanes(&m);
-        assert!(active(&shared).iter().all(|l| l.advance(&none)), "before the edit the helpers go on");
+        assert!(active(&shared).iter().all(|l| l.advance(&shared.now, &none)), "before the edit the helpers go on");
         add_track(&mut s, 9);
         let now = Arc::new(s);
         let mut a = m.ahead.take().unwrap();
         assert!(m.sync_ahead(&mut a, &now));
-        assert!(active(&shared).iter().all(|l| !l.advance(&none)), "after the edit no helper starts with the old song");
+        assert!(active(&shared).iter().all(|l| !l.advance(&shared.now, &none)), "after the edit no helper starts with the old song");
         m.brief_ahead(&mut a, &now, FRAMES as Samples, FRAMES);
         assert_eq!(active(&shared).len(), 4);
         for l in active(&shared) {
-            assert!(l.advance(&none), "told about the new song they go on");
+            assert!(l.advance(&shared.now, &none), "told about the new song they go on");
             assert!(take(&l.back).unwrap().session.as_ref().is_some_and(|b| Arc::ptr_eq(b, &now)));
         }
     }
@@ -1105,5 +1293,112 @@ mod tests {
             assert_eq!(outs[0][0][..n], outs[1][0][..n], "block {block}");
             pos = if pos + n as Samples >= l.end { l.start } else { pos + n as Samples };
         }
+    }
+
+    /// One track that has played its first block, and the next one with a helper in the middle of that track for `ms`.
+    /// `before` comes in between.
+    fn with_a_busy_helper(ms: u64, before: impl FnOnce(&mut MixEngine), then: impl FnOnce(&mut MixEngine, &Arc<Session>)) {
+        let s = Arc::new(song(1));
+        let mut m = engine();
+        m.render_shared(&s, 0, FRAMES, &mut [vec![0.0; FRAMES], vec![0.0; FRAMES]]);
+        let shared = lanes(&m);
+        before(&mut m);
+        std::thread::scope(|threads| {
+            let (tell, told) = std::sync::mpsc::channel();
+            threads.spawn(move || {
+                let back = take(&active(&shared).first().unwrap().back).unwrap();
+                tell.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(ms));
+                drop(back);
+            });
+            told.recv().unwrap();
+            then(&mut m, &s);
+        });
+    }
+
+    fn next_block(m: &mut MixEngine, s: &Arc<Session>) -> f32 {
+        let mut out = vec![vec![1.0; FRAMES]; 2];
+        m.render_shared(s, FRAMES as Samples, FRAMES, &mut out);
+        out.iter().flatten().fold(0.0, |a, x| x.abs().max(a))
+    }
+
+    #[test]
+    fn after_a_stop_a_track_that_is_with_a_helper_is_silent_and_not_a_gap() {
+        for patience in [Duration::from_secs(20), Duration::ZERO] {
+            let stop = |m: &mut MixEngine| {
+                m.set_ahead_patience(patience);
+                m.reset();
+                m.monitor_only = true;
+            };
+            with_a_busy_helper(30, stop, |m, s| {
+                assert_eq!(next_block(m, s), 0.0);
+                assert_eq!(m.ahead_stats().missed, 0);
+            });
+        }
+    }
+
+    /// What was made ahead before a jump is not what a start waits for.
+    #[test]
+    fn a_start_is_not_ready_with_what_was_made_before_it() {
+        let jump = |m: &mut MixEngine| {
+            let shared = lanes(m);
+            active(&shared).iter().for_each(|l| assert!(l.advance(&shared.now, &HashMap::new())));
+            m.reset();
+            assert!(active(&shared).iter().all(|l| !l.advance(&shared.now, &HashMap::new())), "nor is more of that made");
+        };
+        with_a_busy_helper(100, jump, |m, s| assert!(!m.prepare_ahead(s, 20_000, FRAMES, Duration::ZERO)));
+    }
+
+    /// The block lasts four seconds here, so the test does not depend on the computer's speed.
+    #[test]
+    fn a_wait_leaves_time_for_what_is_still_to_do() {
+        let long = |m: &mut MixEngine| m.set_ahead_patience(Duration::from_secs(3));
+        with_a_busy_helper(200, long, |m, s| assert!(next_block(m, s) > 0.0 && m.ahead_stats().missed == 0));
+        let much_to_do = |m: &mut MixEngine| {
+            long(m);
+            m.ahead.as_mut().unwrap().rest = Duration::from_secs(4);
+        };
+        with_a_busy_helper(700, much_to_do, |m, s| {
+            next_block(m, s);
+            let still_busy = active(&lanes(m)).iter().all(|l| take(&l.back).is_none());
+            assert!(still_busy && m.ahead_stats().missed == 1, "the rest takes the whole block: no wait");
+        });
+        let slow_track = |m: &mut MixEngine| {
+            long(m);
+            let shared = lanes(m);
+            active(&shared).iter().for_each(|l| take(&l.back).unwrap().takes = Duration::from_secs(5));
+        };
+        with_a_busy_helper(200, slow_track, |m, s| {
+            next_block(m, s);
+            assert_eq!(m.ahead_stats().missed, 1, "the track itself takes longer than what is left");
+        });
+    }
+
+    /// A track that takes long keeps one helper busy. The others can do nothing for it, so they sleep until the audio
+    /// thread asks again, and don't wake each other all the while.
+    #[test]
+    fn helpers_sleep_while_the_only_work_is_with_another_one() {
+        let s = Arc::new(song(1));
+        let mut m = MixEngine::new(48_000.0, 1024);
+        m.start_ahead(AheadConfig { helpers: 3, blocks: 3 }, leave_priority).unwrap();
+        m.render_shared(&s, 0, FRAMES, &mut [vec![0.0; FRAMES], vec![0.0; FRAMES]]);
+        let shared = lanes(&m);
+        while !m.ahead_settled() {
+            std::thread::yield_now();
+        }
+        let lane = *active(&shared).first().unwrap();
+        let busy = lane.back.lock().unwrap();
+        // The audio thread has taken a block.
+        lane.read.fetch_add(1, Ordering::AcqRel);
+        shared.ask();
+        let all_asleep = || shared.helpers.get().unwrap().iter().all(|(_, asleep)| asleep.load(Ordering::SeqCst));
+        let looks = 100;
+        let quiet = (0..looks).filter(|_| {
+            std::thread::sleep(Duration::from_millis(1));
+            all_asleep()
+        });
+        let quiet = quiet.count();
+        drop(busy);
+        assert!(quiet > looks / 2, "all asleep in {quiet} of {looks} looks");
     }
 }

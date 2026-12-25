@@ -5,6 +5,12 @@
 //! with several track counts while other programs keep the computer busy, and prints a table: about 16
 //! minutes with the 20 seconds a run it takes by itself.
 //!
+//! `... -- helpers [seconds]` measures big songs with 2 to 8 helpers, about 10 minutes with 10 seconds.
+//!
+//! A late block is "only started late" when it would have been in time had the system started it when it was due.
+//! The timer that starts blocks here is coarser than a device's on some systems, so with very short blocks look at
+//! the others.
+//!
 //! One run: `... --example ahead_bench -- <tracks> <block> <seconds> <helpers> <ahead> [rt|rt-audio|rt-helpers|-] [patience us|-] [folder|-] [jump|hold]`
 //! `rt` gives the audio thread and the helpers audio priority, the others only one of them. With a
 //! folder, every track plays its own ten-minute recording from there (made the first time). With
@@ -86,6 +92,8 @@ struct Setup {
 /// What came of it, times in microseconds.
 struct Outcome {
     late: usize,
+    /// The late ones that only the system's late start made late.
+    woken_late: usize,
     of: usize,
     avg: f64,
     slowest: f64,
@@ -135,6 +143,7 @@ fn play(setup: &Setup) -> Result<Outcome, String> {
     let (mut waits, mut firsts) = (Vec::new(), Vec::new());
     let (mut holding, mut first) = (false, false);
     let mut base = e.ahead_stats();
+    let (mut late, mut woken_late) = (0, 0);
     for k in 0..total + warm {
         due += period;
         // A late block does not make the next ones late: a device starts again.
@@ -158,6 +167,7 @@ fn play(setup: &Setup) -> Result<Outcome, String> {
             first = true;
         }
         let t = Instant::now();
+        let missed = e.ahead_stats().missed;
         if first {
             e.reset();
         }
@@ -173,16 +183,21 @@ fn play(setup: &Setup) -> Result<Outcome, String> {
         }
         if k >= warm {
             // From when it was due: the time before the system let the thread run counts too.
-            times.push(due.elapsed());
+            let took = due.elapsed();
+            // A track with a gap is as bad as a late block.
+            late += usize::from(took > period || e.ahead_stats().missed > missed);
+            // It would have been in time if the system had let the thread run when it was due.
+            woken_late += usize::from(took > period && t.elapsed() <= period);
+            times.push(took);
         }
     }
-    let late = times.iter().filter(|t| **t > period).count();
     times.sort_unstable();
     let avg = times.iter().map(|d| us(*d)).sum::<f64>() / times.len().max(1) as f64;
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().map_or(0.0, us);
     let st = e.ahead_stats();
     Ok(Outcome {
         late,
+        woken_late,
         of: times.len(),
         avg,
         slowest: at(0.99),
@@ -217,8 +232,8 @@ fn one_run(args: &[String]) -> Result<(), String> {
     let o = measure(&setup)?;
     let Setup { tracks, block, helpers, blocks, .. } = setup;
     println!(
-        "tracks {tracks} block {block} helpers {helpers} ahead {blocks}: avg {:.0} us, slowest 1% {:.0}, worst {:.0}, late {} of {}; ready {}, fell back {}, came in time {}, silent {}; {} samples not read",
-        o.avg, o.slowest, o.worst, o.late, o.of, o.stats.ready, o.stats.fell_back, o.stats.waited, o.stats.missed, o.unread
+        "tracks {tracks} block {block} helpers {helpers} ahead {blocks}: avg {:.0} us, slowest 1% {:.0}, worst {:.0}, late {} of {} ({} only because the system started them late); ready {}, fell back {}, came in time {}, silent {}; {} samples not read",
+        o.avg, o.slowest, o.worst, o.late, o.of, o.woken_late, o.stats.ready, o.stats.fell_back, o.stats.waited, o.stats.missed, o.unread
     );
     if !o.waits.is_empty() {
         let ms = block as f64 / RATE as f64 * 1000.0;
@@ -265,23 +280,25 @@ fn keep_busy(secs: usize) {
 fn table(secs: usize) -> Result<(), String> {
     const ROUNDS: usize = 2;
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let helpers = cores.saturating_sub(1).clamp(1, 3);
+    // As many as the player starts.
+    let helpers = (cores / 2).clamp(1, 6);
     println!("{} {}, {cores} cores; {helpers} helpers, 4 blocks ahead; {ROUNDS} runs of {secs} s each", std::env::consts::OS, std::env::consts::ARCH);
     println!();
     println!(
-        "| Tracks | Samples a block | Busy programs | Blocks | One core: late | slowest 1% | worst | Helpers: late | slowest 1% | worst | silent track blocks |"
+        "| Tracks | Samples a block | Busy programs | Blocks | One core: late | of these only started late | slowest 1% | worst | Helpers: late | of these only started late | slowest 1% | worst | silent track blocks |"
     );
-    println!("|---|---|---|---|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|");
     for busy in [0, cores, 4 * cores] {
         for (tracks, block) in [(24, 32), (24, 128), (60, 128), (80, 128)] {
             let _others = Busy::start(busy, (secs + 30) * 2 * ROUNDS)?;
-            let (mut late, mut slowest, mut worst, mut of, mut silent) = ([0; 2], [0.0f64; 2], [0.0f64; 2], 0, 0);
+            let (mut late, mut started, mut slowest, mut worst, mut of, mut silent) = ([0; 2], [0; 2], [0.0f64; 2], [0.0f64; 2], 0, 0);
             for _ in 0..ROUNDS {
                 for (i, helpers) in [0, helpers].into_iter().enumerate() {
                     eprintln!("{busy} busy programs, {tracks} tracks, {block} samples, {helpers} helpers");
                     let setup = Setup { tracks, block, secs, helpers, blocks: 4, audio_priority: true, helper_priority: true, ..Setup::default() };
                     let o = measure(&setup)?;
                     late[i] += o.late;
+                    started[i] += o.woken_late;
                     slowest[i] = slowest[i].max(o.slowest);
                     worst[i] = worst[i].max(o.worst);
                     silent += o.stats.missed;
@@ -290,15 +307,45 @@ fn table(secs: usize) -> Result<(), String> {
             }
             let ms = |us: f64| us / 1000.0;
             println!(
-                "| {tracks} | {block} ({:.2} ms) | {busy} | {of} | {} | {:.2} ms | {:.2} ms | {} | {:.2} ms | {:.2} ms | {silent} |",
+                "| {tracks} | {block} ({:.2} ms) | {busy} | {of} | {} | {} | {:.2} ms | {:.2} ms | {} | {} | {:.2} ms | {:.2} ms | {silent} |",
                 block as f64 / RATE as f64 * 1000.0,
                 late[0],
+                started[0],
                 ms(slowest[0]),
                 ms(worst[0]),
                 late[1],
+                started[1],
                 ms(slowest[1]),
                 ms(worst[1])
             );
+        }
+    }
+    Ok(())
+}
+
+/// Late blocks of a big song on a busy computer with more and more helpers, to see how many are enough.
+fn helpers_table(secs: usize) -> Result<(), String> {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    println!("{} {}, {cores} cores, 4 blocks ahead, 2 runs of {secs} s each", std::env::consts::OS, std::env::consts::ARCH);
+    println!();
+    println!(
+        "| Tracks | Samples a block | Busy programs | Helpers | Blocks | Late | of these only started late | slowest 1% | silent track blocks |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|");
+    for (tracks, block, busy) in [(24, 32, 0), (100, 128, cores), (160, 128, 4), (160, 128, cores)] {
+        for helpers in [2, 3, 4, 6, 8].into_iter().filter(|h| *h < cores) {
+            let _others = Busy::start(busy, 2 * (secs + 30))?;
+            let (mut late, mut started, mut of, mut slowest, mut silent) = (0, 0, 0, 0.0f64, 0);
+            for _ in 0..2 {
+                eprintln!("{busy} busy programs, {tracks} tracks, {block} samples, {helpers} helpers");
+                let o = measure(&Setup { tracks, block, secs, helpers, blocks: 4, audio_priority: true, helper_priority: true, ..Setup::default() })?;
+                late += o.late;
+                started += o.woken_late;
+                of += o.of;
+                slowest = slowest.max(o.slowest);
+                silent += o.stats.missed;
+            }
+            println!("| {tracks} | {block} | {busy} | {helpers} | {of} | {late} | {started} | {:.2} ms | {silent} |", slowest / 1000.0);
         }
     }
     Ok(())
@@ -309,6 +356,7 @@ fn main() -> std::process::ExitCode {
     let secs = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(20);
     let done = match args.first().map(String::as_str) {
         Some("table") => table(secs),
+        Some("helpers") => helpers_table(secs),
         Some("busy") => {
             keep_busy(secs);
             Ok(())

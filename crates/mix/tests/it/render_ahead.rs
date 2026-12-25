@@ -425,6 +425,136 @@ fn a_helper_that_hangs_fades_out_one_track_and_never_holds_up_the_block() {
     assert!(same[DEPTH..].iter().all(|x| *x), "{same:?}");
 }
 
+/// Shuts the gate and plays until the engine gives up on its helpers, and on to where both engines play the other
+/// track alike. The blocks come back to back, as when a device catches up: that alone is no reason to give up.
+fn give_up(p: &mut Pair, s: &Arc<Session>, stuck: TrackId, gate: &Open, pos: &mut i64) {
+    gate.0.0.store(true, Ordering::Release);
+    p.ahead.set_ahead_patience(Duration::ZERO);
+    let began = Instant::now();
+    while p.ahead.stopped_answering().is_none() {
+        assert!(began.elapsed() < Duration::from_secs(60), "it never gives up");
+        p.ahead.render_shared(s, *pos, 128, &mut p.outs[1]);
+        while !gate.0.1.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        *pos += 128;
+    }
+    assert!(began.elapsed() >= Duration::from_millis(400), "it gives up after a time, not after an amount of audio");
+    assert_eq!(p.ahead.stopped_answering(), Some(stuck));
+    // The other track is worth waiting for again. A block it missed before fades back in, from the start of the song.
+    p.ahead.set_ahead_patience(Duration::from_secs(20));
+    *pos = 0;
+    p.ahead.render_shared(s, *pos, 128, &mut p.outs[1]);
+    p.plain.render(s, *pos, 128, &mut p.outs[0]);
+    *pos += 128;
+}
+
+#[test]
+fn edits_go_on_after_a_helper_never_answered() {
+    let (mut p, s, stuck, gate, mut pos) = gated();
+    let shared = Arc::new(s.clone());
+    give_up(&mut p, &shared, stuck, &gate, &mut pos);
+    let mut s = s;
+    let mut silent = true;
+    let mut play = |p: &mut Pair, s: &Session, what: &str| {
+        let mut without = s.clone();
+        // Deleted and brought back, it is a new track with a source of its own.
+        silent &= s.track(stuck).is_some();
+        if let Some(t) = without.track_mut(stuck).filter(|_| silent) {
+            t.mixer.mute = true;
+        }
+        let (s, without) = (Arc::new(s.clone()), Arc::new(without));
+        let mut loudest = 0.0f32;
+        for k in 0..30 {
+            p.plain.render(&without, pos, 128, &mut p.outs[0]);
+            p.ahead.render_shared(&s, pos, 128, &mut p.outs[1]);
+            assert!(p.ahead.is_synced(&s), "{what}: the engine plays the edited song");
+            assert!(k < 2 || p.outs[0].iter().zip(&p.outs[1]).all(|(a, b)| a[..128] == b[..128]), "{what}: block {k}");
+            loudest = loudest.max(p.peak_of(128));
+            pos += 128;
+        }
+        loudest
+    };
+    let one = play(&mut p, &s, "nothing changed");
+    let third = audio_track(&mut s, 3, &[]);
+    assert!(play(&mut p, &s, "a new track") != one);
+    s.track_mut(stuck).unwrap().mixer.inserts.clear();
+    play(&mut p, &s, "the hanging plug-in removed");
+    let kept = s.clone();
+    s.tracks.retain(|t| t.id != stuck);
+    play(&mut p, &s, "the hanging track deleted");
+    play(&mut p, &kept, "and brought back");
+    s.tracks.iter_mut().for_each(|t| t.mixer.mute = true);
+    play(&mut p, &s, "all muted");
+    assert_eq!(p.peak_of(128), 0.0);
+    s.track_mut(third).unwrap().mixer.mute = false;
+    // The helper lets go in the end: nothing of the old track comes back.
+    drop(gate);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(play(&mut p, &s, "after it let go") > 0.0);
+}
+
+#[test]
+fn a_helper_that_never_answers_leaves_the_rest_to_one_thread() {
+    let (mut p, s, stuck, gate, mut pos) = gated();
+    let only_fine = {
+        let mut o = s.clone();
+        o.track_mut(stuck).unwrap().mixer.mute = true;
+        Arc::new(o)
+    };
+    let mut s = Arc::new(s);
+    give_up(&mut p, &s, stuck, &gate, &mut pos);
+    // The other track plays on without a helper, through a jump and a fader move as well.
+    for k in 0..60 {
+        if k == 20 {
+            pos = 0;
+        }
+        let mut only_fine = Session::clone(&only_fine);
+        if k >= 40 {
+            let mut o = Session::clone(&s);
+            for x in [&mut o, &mut only_fine] {
+                x.tracks.iter_mut().filter(|t| t.id != stuck).for_each(|t| t.mixer.volume_db = -9.0);
+            }
+            s = Arc::new(o);
+        }
+        p.plain.render(&only_fine, pos, 128, &mut p.outs[0]);
+        p.ahead.render_shared(&s, pos, 128, &mut p.outs[1]);
+        assert!(p.outs[0].iter().zip(&p.outs[1]).all(|(a, b)| a[..128] == b[..128]), "block {k}");
+        assert!(p.peak() > 0.01, "something plays");
+        pos += 128;
+    }
+    let st = p.ahead.ahead_stats();
+    // It lets go: the track comes back, on this thread, and sounds as it should.
+    drop(gate);
+    std::thread::sleep(Duration::from_millis(50));
+    let mut off = f32::MAX;
+    for _ in 0..200 {
+        p.plain.render(&s, pos, 128, &mut p.outs[0]);
+        p.ahead.render_shared(&s, pos, 128, &mut p.outs[1]);
+        off = apart(&p, 128);
+        pos += 128;
+    }
+    assert!(off < 1e-4, "{off}");
+    let now = p.ahead.ahead_stats();
+    assert_eq!((st.ready, st.fell_back), (now.ready, now.fell_back), "no helper works any more");
+}
+
+#[test]
+fn an_engine_can_end_while_a_helper_hangs() {
+    let (mut p, s, _, gate, mut pos) = gated();
+    let s = Arc::new(s);
+    p.ahead.set_ahead_patience(Duration::ZERO);
+    gate.0.0.store(true, Ordering::Release);
+    while !gate.0.1.load(Ordering::Acquire) {
+        p.ahead.render_shared(&s, pos, 128, &mut p.outs[1]);
+        std::thread::sleep(Duration::from_millis(1));
+        pos += 128;
+    }
+    // Without a limit this would wait for the gate, which opens only after it.
+    drop(p);
+    drop(gate);
+}
+
 #[test]
 fn a_track_that_comes_while_the_block_has_time_to_spare_is_heard_in_it() {
     let (mut p, s, _, gate, mut pos) = gated();

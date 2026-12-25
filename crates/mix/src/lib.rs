@@ -813,6 +813,10 @@ impl MixEngine {
                     strip.outbuf.resize_with(ch, || Vec::with_capacity(mb));
                 }
             }
+            if strip.lost {
+                // It has no source to sync: a helper that hangs has it.
+                continue;
+            }
             while strip.plugins.len() > t.mixer.inserts.len() {
                 let p = strip.plugins.pop().flatten();
                 cx.retire(p);

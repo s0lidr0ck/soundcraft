@@ -278,6 +278,13 @@ pub(crate) struct Strip {
     /// The last sample of each channel, and whether the track faded out because it was not ready.
     pub(crate) tail: Vec<f32>,
     pub(crate) gone: bool,
+    /// For how many frames in a row it has been missing, and since when.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) gone_for: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) gone_since: Option<std::time::Instant>,
+    /// Its source stays with a helper that hangs, and an edit went on without it: silent for good.
+    pub(crate) lost: bool,
 }
 
 /// Most clip notes a strip keeps track of for their note-offs.
@@ -536,6 +543,11 @@ impl Strip {
             away: false,
             tail: Vec::new(),
             gone: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            gone_for: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            gone_since: None,
+            lost: false,
         }
     }
 

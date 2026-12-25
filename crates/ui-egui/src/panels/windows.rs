@@ -6,6 +6,7 @@ use egui::{Color32, Sense, vec2};
 use serde_json::{Value, json};
 use soundcraft_model::{AutomationMode, ClipContent, SESSION_EXTENSION};
 use soundcraft_playback::AudioConfig;
+use soundcraft_playback::cores::{CoresInUse, OneCore};
 use soundcraft_playback::devices::{AudioSystem, DeviceInfo, open_name};
 use std::sync::{Arc, OnceLock};
 
@@ -879,6 +880,17 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                 .unwrap_or_else(|| soundcraft_playback::devices::STANDARD_BUFFERS.to_vec());
             number_combo(ui, "pe-buffer", "Buffer size", &mut draft.buffer_size, &buffers, "samples");
             ui.end_row();
+            if cfg!(not(target_arch = "wasm32")) {
+                ui.label(crate::localization::text("Processor"));
+                let mut several = !draft.one_core;
+                crate::widgets::checkbox(ui, &mut several, crate::localization::text("Play on several cores")).on_hover_text(
+                    crate::localization::text(
+                        "Shares the tracks between processor cores, so big sessions play with fewer dropouts. Plugin knobs are heard a few milliseconds later.",
+                    ),
+                );
+                draft.one_core = !several;
+                ui.end_row();
+            }
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -944,6 +956,14 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             ui.label(crate::localization::text("Latency"));
             ui.label(latency_line(app));
             ui.end_row();
+            if let Some(cores) = app.player().filter(|p| !p.silent).map(soundcraft_playback::Player::cores) {
+                ui.label(crate::localization::text("Playing on"));
+                let text = egui::RichText::new(cores_text(cores));
+                // What the user chose, or what the computer has, needs no attention.
+                let trouble = matches!(cores, Err(OneCore::NoPriority | OneCore::NotAnswering(_)));
+                ui.label(if trouble { text.color(ui.visuals().warn_fg_color) } else { text });
+                ui.end_row();
+            }
             ui.label(crate::localization::text("Session rate"));
             let sr = app.engine.session().sample_rate.hz();
             let note = app
@@ -1011,13 +1031,14 @@ pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<s
 /// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices (`systems` is
 /// null while the output device has not answered yet: the audio system may be stuck, so it is not
 /// asked to list them);
-/// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
-/// the choice and reopens the devices. Always returns the choice, the open device (with its `id`, the
+/// `{system?, output?, input?, sample_rate?, buffer_size?, one_core?: bool}` (a `null` value means "default") sets
+/// the choice and reopens the devices; `one_core: true` keeps the whole song on one processor core. Always returns the choice, the open device (with its `id`, the
 /// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
 /// reports it runs at), a `buffer_note` when the device does not run at the chosen buffer size
 /// (`input_buffer_note` for the open input), and the `latency` the backend reports for the output
 /// and input (`{samples, ms}` each, the typical full-period report of the last half to one second;
-/// null when nothing was reported, the report was zero, or the stream was lost).
+/// null when nothing was reported, the report was zero, or the stream was lost). `cores` says how many
+/// processor cores play (`in_use`), and `why` when it is one.
 pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut changed = false;
@@ -1037,6 +1058,10 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
             changed = true;
         }
     }
+    if let Some(v) = p.get("one_core") {
+        cfg.one_core = !v.is_null() && v.as_bool().ok_or("`one_core` must be true, false or null")?;
+        changed = true;
+    }
     if changed {
         app.apply_audio_config(cfg)?;
     }
@@ -1053,6 +1078,7 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         "buffer_note": buffer_note(app).map(|n| n.english()),
         "input_buffer_note": input_buffer_note(app).map(|n| n.english()),
         "latency": latency_json(app),
+        "cores": cores_json(app),
     });
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
         // Not while the output device has not answered: the audio system may be stuck, and
@@ -1099,6 +1125,28 @@ fn latency_json(app: &SoundApp) -> serde_json::Value {
     let (output, input) = reported_latency(app);
     let part = |m: Option<(u64, f64)>| m.map_or(serde_json::Value::Null, |(frames, ms)| json!({"samples": frames, "ms": ms}));
     json!({"output": part(output), "input": part(input)})
+}
+
+/// The Playback Engine's processor row.
+fn cores_text(cores: CoresInUse) -> String {
+    match cores {
+        Ok(n) => crate::localized_format!("{} cores", n),
+        Err(OneCore::Chosen | OneCore::NoDevice | OneCore::Web) => crate::localization::text("one core").into(),
+        Err(OneCore::SmallComputer) => crate::localization::text("one core: this computer has none to spare").into(),
+        Err(OneCore::NoPriority) => crate::localization::text("one core: the others could not start with audio priority").into(),
+        Err(OneCore::NotAnswering(_)) => crate::localization::text("one core: a track stopped answering on another").into(),
+    }
+}
+
+/// How many cores play, for `ui.audio_device`.
+fn cores_json(app: &SoundApp) -> serde_json::Value {
+    app.player().map_or(serde_json::Value::Null, |p| match p.cores() {
+        Ok(n) => json!({"in_use": n}),
+        Err(why) => {
+            let track = if let OneCore::NotAnswering(track) = why { Some(track) } else { None };
+            json!({"in_use": 1, "why": why.english(), "track": track})
+        }
+    })
 }
 
 /// Why the open output does not run at the chosen buffer, when it does not (#1757).

@@ -83,6 +83,7 @@ mod tests {
                 output_latency: latency::ReportedLatency::default(),
                 audition: Default::default(),
                 preview: Default::default(),
+                cores: Default::default(),
             });
             let (tx, sent) = channel();
             let (to_callback, rx) = channel();

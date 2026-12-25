@@ -63,6 +63,7 @@ pub use soundcraft_mix::{mark_audio_thread, on_audio_thread};
 
 mod audition;
 mod callback;
+pub mod cores;
 mod line;
 mod preview;
 #[cfg(not(target_arch = "wasm32"))]
@@ -226,10 +227,16 @@ struct Shared {
     audition: audition::AuditionQueue,
     /// The file being listened to ([`Player::preview`]).
     preview: Arc<preview::PreviewRing>,
+    /// The processor cores the engine plays on.
+    cores: Arc<cores::Cores>,
 }
 
 impl Shared {
     fn new() -> Arc<Shared> {
+        Shared::on(cores::Cores::default())
+    }
+
+    fn on(cores: cores::Cores) -> Arc<Shared> {
         Arc::new(Shared {
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
@@ -238,6 +245,7 @@ impl Shared {
             output_latency: latency::ReportedLatency::default(),
             audition: audition::AuditionQueue::default(),
             preview: Arc::default(),
+            cores: Arc::new(cores),
         })
     }
 }
@@ -436,6 +444,17 @@ impl Player {
     /// the restart. The in-progress window is dropped on the next callback.
     pub fn take_audio_load(&self) -> AudioLoad {
         self.load.take()
+    }
+
+    /// How many processor cores render the song's tracks, or why it is one. Tracks with VST3 or Audio Unit
+    /// plug-ins, and tracks that hear a live input, stay on the audio thread's core either way.
+    pub fn cores(&self) -> cores::CoresInUse {
+        self.shared.cores.in_use()
+    }
+
+    /// The track that stopped answering on another core, once ([`cores::OneCore::NotAnswering`]).
+    pub fn hanging_track(&self) -> Option<TrackId> {
+        self.shared.cores.news()
     }
 
     /// What stopped the audio output, once: a bug in the engine, or the device went away or
@@ -676,13 +695,16 @@ impl Player {
 
     /// The player on what opening the output came to: the device, else a silent clock.
     fn on(tried: Tried, session: &Arc<Session>) -> Player {
-        let new_side = |garbage: Receiver<Vec<Box<dyn Plugin>>>| {
+        let new_side = |garbage: Receiver<Vec<Box<dyn Plugin>>>, shared: &Shared| {
             // It learns of the opening session, its tracks included, when `started` publishes it.
-            Arc::new(Mutex::new(Side::new(session.sample_rate.as_f64() as f32, garbage)))
+            let mut side = Side::new(session.sample_rate.as_f64() as f32, garbage);
+            side.play_with(&shared.cores);
+            Arc::new(Mutex::new(side))
         };
         match tried {
             Tried::Opened(output) => {
                 let OpenOutput { shared, stream, returned, tx, grx, fault, load, name, id, config, buffer_range, running } = *output;
+                let side = new_side(grx, &shared);
                 Player {
                     shared,
                     asked: asked::Asked::new(&tx),
@@ -691,7 +713,7 @@ impl Player {
                     #[cfg(not(target_arch = "wasm32"))]
                     watch: Mutex::new(None),
                     tx,
-                    side: new_side(grx),
+                    side,
                     _stream: Some(stream),
                     #[cfg(not(target_arch = "wasm32"))]
                     late: Mutex::new(None),
@@ -714,12 +736,16 @@ impl Player {
             Tried::NoStream => {
                 let (tx, rx) = channel();
                 let (gtx, grx) = channel();
-                Player::silent_clock(Shared::new(), tx, rx, session.sample_rate.hz(), new_side(grx), gtx)
+                let shared = Shared::new();
+                let side = new_side(grx, &shared);
+                Player::silent_clock(shared, tx, rx, session.sample_rate.hz(), side, gtx)
             }
             Tried::NoDevice => {
                 let (tx, rx) = channel();
                 let (gtx, grx) = channel();
-                Player::silent_clock_with(Shared::new(), tx, rx, Arc::clone(session), new_side(grx), gtx)
+                let shared = Shared::new();
+                let side = new_side(grx, &shared);
+                Player::silent_clock_with(shared, tx, rx, Arc::clone(session), side, gtx)
             }
         }
     }
@@ -1269,7 +1295,7 @@ impl LivePlugins for PlayerLive {
 fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
     let want = session.sample_rate.hz();
     let want_ch = u16::try_from(main_channels(session)).unwrap_or(2);
-    let shared = Shared::new();
+    let shared = Shared::on(cores::Cores::of(cfg.one_core));
     // The audio system every candidate is found on. It does not depend on the device's own id.
     let host_name = devices::host(cfg).id().name();
     let (candidates, is_default, expected) = devices::candidates(cfg, true);
