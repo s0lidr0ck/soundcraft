@@ -142,3 +142,171 @@ fn merge_midi_maps_tracks_like_paste_and_refuses_the_wrong_kind() {
     assert_eq!(names_at(&r.e, r.keys, 96_000), ["m"]);
     assert!(starts(&r.e, more).is_empty(), "one copied track goes only to the first selected track");
 }
+
+/// The start and pitch of every note a track plays, with starts in ticks from the session's start.
+fn played(e: &Engine, t: TrackId) -> Vec<(i64, u8)> {
+    let smf = soundcraft_midi::read_smf(&soundcraft_engine::io::export_midi(e, Some(&[t])).unwrap()).unwrap();
+    let mut notes: Vec<_> = smf.tracks.iter().flat_map(|t| t.sequence.notes.iter().map(|n| (n.start, n.pitch))).collect();
+    notes.sort_unstable();
+    notes
+}
+
+/// Merge MIDI keeps the notes that were there and adds every copied one, also when the clips on the
+/// track begin after the paste point, and when there is more than one of them.
+#[test]
+fn merge_midi_keeps_every_note_when_clips_begin_after_the_paste_point() {
+    let phrase = |pitch: u8, notes: i64| {
+        let mut sequence = soundcraft_midi::Sequence::default();
+        for i in 0..notes {
+            sequence.notes.push(soundcraft_midi::Note { start: i * 480, length: 240, pitch, velocity: 100, release_velocity: 64, channel: 0 });
+        }
+        sequence
+    };
+    // One copied note every 24,000 samples, from 0 to 192,000.
+    for there in [vec![(48_000, 48_000)], vec![(48_000, 48_000), (144_000, 24_000)], vec![(0, 48_000), (96_000, 24_000)], vec![(144_000, 96_000)]] {
+        for locked in [false, true] {
+            let mut s = Session::default();
+            let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+            let onto = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+            let id = s.new_clip_id();
+            ops::place_clip(&mut s, from, Clip::midi(id, "copied", 0, 192_000, phrase(60, 8)));
+            for (start, length) in &there {
+                let id = s.new_clip_id();
+                let mut clip = Clip::midi(id, "there", *start, *length, phrase(72, length / 24_000));
+                clip.time_locked = locked;
+                ops::place_clip(&mut s, onto, clip);
+            }
+            let mut e = Engine::new(s);
+            let mut want = played(&e, from);
+            want.extend(played(&e, onto));
+            want.sort_unstable();
+            e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 192_000})).unwrap();
+            e.execute("edit.paste_merge_midi", &json!({"tracks": [onto.0], "at": 0})).unwrap();
+            assert_eq!(played(&e, onto), want, "{there:?}, locked: {locked}");
+        }
+    }
+}
+
+/// A clip that Merge MIDI makes longer at the front still gets its performance back in its place.
+#[test]
+fn restore_performance_is_in_place_after_merge_midi_moved_the_clips_start() {
+    let one = |start: i64, pitch: u8| {
+        let note = soundcraft_midi::Note { start, length: 240, pitch, velocity: 100, release_velocity: 64, channel: 0 };
+        soundcraft_midi::Sequence { notes: vec![note], ..Default::default() }
+    };
+    let mut s = Session::default();
+    let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let onto = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let (copied, there) = (s.new_clip_id(), s.new_clip_id());
+    ops::place_clip(&mut s, from, Clip::midi(copied, "copied", 0, 96_000, one(0, 60)));
+    ops::place_clip(&mut s, onto, Clip::midi(there, "there", 48_000, 48_000, one(40, 72)));
+    let mut e = Engine::new(s);
+    let performance = played(&e, onto);
+    e.execute("event.flatten_performance", &json!({"clips": [there.0]})).unwrap();
+    e.execute("event.quantize", &json!({"clips": [there.0], "grid": "1/4"})).unwrap();
+    assert_ne!(played(&e, onto), performance, "the quantize must move the note for this test to say anything");
+    e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 96_000})).unwrap();
+    e.execute("edit.paste_merge_midi", &json!({"tracks": [onto.0], "at": 0})).unwrap();
+    e.execute("event.restore_performance", &json!({"clips": [there.0]})).unwrap();
+    let restored: Vec<_> = played(&e, onto).into_iter().filter(|(_, pitch)| *pitch == 72).collect();
+    assert_eq!(restored, performance);
+}
+
+/// Notes that an earlier trim hid past a clip's end stay silent when Merge MIDI makes that clip longer, and a
+/// note the trim cut keeps the length it was heard with.
+#[test]
+fn merge_midi_leaves_notes_hidden_past_a_clips_end_silent() {
+    let phrase = |pitch: u8, length: i64| {
+        let note = |start| soundcraft_midi::Note { start, length, pitch, velocity: 100, release_velocity: 64, channel: 0 };
+        soundcraft_midi::Sequence { notes: vec![note(0), note(960)], ..Default::default() }
+    };
+    let mut s = Session::default();
+    let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let onto = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let (copied, there) = (s.new_clip_id(), s.new_clip_id());
+    ops::place_clip(&mut s, from, Clip::midi(copied, "copied", 0, 96_000, phrase(60, 240)));
+    // The clip ends at tick 480: its first note is cut there, and its second one is hidden.
+    ops::place_clip(&mut s, onto, Clip::midi(there, "there", 0, 24_000, phrase(72, 720)));
+    let mut e = Engine::new(s);
+    let heard = |e: &Engine| {
+        let smf = soundcraft_midi::read_smf(&soundcraft_engine::io::export_midi(e, Some(&[onto])).unwrap()).unwrap();
+        let notes = smf.tracks.iter().flat_map(|t| &t.sequence.notes);
+        notes.filter(|n| n.pitch == 72).map(|n| (n.start, n.length)).collect::<Vec<_>>()
+    };
+    let before = heard(&e);
+    assert_eq!(before.len(), 1, "the trim hides the second note");
+    e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 96_000})).unwrap();
+    e.execute("edit.paste_merge_midi", &json!({"tracks": [onto.0], "at": 0})).unwrap();
+    assert_eq!(played(&e, onto).iter().filter(|(_, pitch)| *pitch == 60).count(), 2, "both copied notes are there");
+    assert_eq!(heard(&e), before);
+}
+
+/// The notes that fall beside a muted clip are heard: it takes only those that fall on it. In front of it the case is
+/// MaxFairwinds' (#3455).
+#[test]
+fn merge_midi_beside_a_muted_clip_is_heard() {
+    const BAR: i64 = 96_000;
+    let phrase = |pitch: u8, bars: i64| {
+        let note = |i| soundcraft_midi::Note { start: i * 960, length: 480, pitch, velocity: 100, release_velocity: 64, channel: 0 };
+        soundcraft_midi::Sequence { notes: (0..bars * 4).map(note).collect(), ..Default::default() }
+    };
+    let mut s = Session::default();
+    let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let onto = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let (copied, there) = (s.new_clip_id(), s.new_clip_id());
+    // Three bars are copied. On the other track there is only a muted clip in bar 2.
+    ops::place_clip(&mut s, from, Clip::midi(copied, "copied", 0, 3 * BAR, phrase(60, 3)));
+    let mut muted = Clip::midi(there, "there", BAR, BAR, phrase(72, 1));
+    muted.muted = true;
+    ops::place_clip(&mut s, onto, muted);
+    let mut e = Engine::new(s);
+    e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 3 * BAR})).unwrap();
+    e.execute("edit.paste_merge_midi", &json!({"tracks": [onto.0], "at": 0})).unwrap();
+    let clips = e.session().track(onto).unwrap().clips();
+    let parts: Vec<_> = clips
+        .iter()
+        .map(|c| {
+            let soundcraft_model::ClipContent::Midi { sequence } = &c.content else { panic!("a MIDI clip") };
+            let pasted: Vec<_> = sequence.notes.iter().filter(|n| n.pitch == 60).map(|n| n.start).collect();
+            (c.start / BAR, c.length / BAR, c.muted, pasted, sequence.notes.len())
+        })
+        .collect();
+    let bar = vec![0, 960, 1920, 2880];
+    assert_eq!(parts, [(0, 1, false, bar.clone(), 4), (1, 1, true, bar.clone(), 8), (2, 1, false, bar, 4)]);
+}
+
+/// The pause between two copied clips is part of what was copied: pasted over other material, it is silent there too. What
+/// lies before the first pasted clip and after the last one stays, and so does a locked clip.
+#[test]
+fn a_paste_clears_the_gaps_between_its_clips() {
+    let mut s = Session::default();
+    let a = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A"));
+    let b = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("B"));
+    for (t, start, len) in [(a, 1_000, 1_000), (a, 4_000, 1_000), (b, 0, 100_000)] {
+        let id = s.new_clip_id();
+        ops::place_clip(&mut s, t, Clip::audio(id, "c", SourceId(1), 0, start, len));
+    }
+    let mut e = Engine::new(s);
+    let spans = |e: &Engine| e.session().track(b).unwrap().clips().iter().map(|c| (c.start, c.end())).collect::<Vec<_>>();
+    let whole = spans(&e);
+    e.execute("edit.copy", &json!({"tracks": [a.0], "start": 0, "end": 6_000})).unwrap();
+    e.execute("edit.paste", &json!({"tracks": [b.0], "at": 10_000})).unwrap();
+    assert_eq!(spans(&e), [(0, 11_000), (11_000, 12_000), (14_000, 15_000), (15_000, 100_000)]);
+    assert!(e.undo());
+    assert_eq!(spans(&e), whole);
+
+    // Two repeats: silent in the pause between them, and in the one after the last clip up to the end of the range.
+    e.execute("edit.paste_repeat_to_fill", &json!({"tracks": [b.0], "start": 10_000, "end": 22_000})).unwrap();
+    assert_eq!(spans(&e), [(0, 11_000), (11_000, 12_000), (14_000, 15_000), (17_000, 18_000), (20_000, 21_000), (22_000, 100_000)]);
+    assert!(e.undo());
+
+    // The range ends in the pause of the second repeat: silent up to there.
+    e.execute("edit.paste_repeat_to_fill", &json!({"tracks": [b.0], "start": 10_000, "end": 19_000})).unwrap();
+    assert_eq!(spans(&e), [(0, 11_000), (11_000, 12_000), (14_000, 15_000), (17_000, 18_000), (19_000, 100_000)]);
+    assert!(e.undo());
+
+    let id = e.session().track(b).unwrap().clips()[0].id;
+    e.execute("clip.time_lock", &json!({"clips": [id.0]})).unwrap();
+    e.execute("edit.paste", &json!({"tracks": [b.0], "at": 10_000})).unwrap();
+    assert!(spans(&e).contains(&whole[0]), "{:?}", spans(&e));
+}

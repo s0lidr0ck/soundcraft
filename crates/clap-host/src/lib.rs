@@ -57,6 +57,9 @@ use std::path::{Path, PathBuf};
 /// Prefix of every hosted-CLAP plugin id.
 pub const ID_PREFIX: &str = "clap:";
 
+/// The format's name in plugin activity notes.
+pub const FORMAT: &str = "CLAP";
+
 /// The CLAP plugin id inside a `clap:<id>` SoundCraft id (`None` for other ids or an empty id).
 pub fn parse_id(id: &str) -> Option<&str> {
     id.strip_prefix(ID_PREFIX).filter(|s| !s.is_empty() && !s.contains('\0'))
@@ -168,6 +171,9 @@ mod api {
     pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         registry::plugin_info(id)
     }
+    pub fn held_name(id: &str) -> Option<String> {
+        registry::held_name(id)
+    }
     pub fn mono_to_stereo(id: &str) -> bool {
         registry::mono_to_stereo(id)
     }
@@ -243,6 +249,9 @@ mod api {
         Err(ClapError::Unsupported)
     }
     pub fn plugin_info(_id: &str) -> Option<&'static PluginInfo> {
+        None
+    }
+    pub fn held_name(_id: &str) -> Option<String> {
         None
     }
     pub fn mono_to_stereo(_id: &str) -> bool {
@@ -421,6 +430,12 @@ pub fn create(id: &str) -> Option<Box<dyn Plugin>> {
 /// read its parameters; the result is cached (and leaked, see the crate docs).
 pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     api::plugin_info(id)
+}
+
+/// The name of this plugin while it is kept switched off because an earlier run ended inside it
+/// (`soundcraft_dsp::plugin_activity::hold`).
+pub fn held_name(id: &str) -> Option<String> {
+    api::held_name(id)
 }
 
 /// Whether a `clap:<id>` plugin turns a mono input into a stereo output. Learned with its

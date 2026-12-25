@@ -12,6 +12,18 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
         app.ui.say(crate::localization::text("A bounce is already running").into());
         return false;
     }
+    app.finish_waiting_pass();
+    // The session being read couldn't take over while the bounce runs. The menu bar of macOS still gets here.
+    if app.opening.busy() {
+        app.ui.say(crate::opening::wait_for_it().into());
+        return false;
+    }
+    // Once the mix is being published no command runs, and a freeze that finished then could not
+    // be stored.
+    if app.freeze.is_some() {
+        app.ui.say(crate::localization::text("Finish or cancel the freeze first").to_owned());
+        return false;
+    }
     // Publication refuses to run during a take.
     if app.engine.transport.recording {
         app.ui.say(crate::localization::text("Finish recording before bouncing").to_owned());
@@ -47,7 +59,7 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     }
     // Control commands run before this slice, but their transport requests are applied later
     // in the frame. Do not start a publication while a new take is about to be recorded.
-    if !publishing && app.engine.transport_requests.iter().any(|r| matches!(r, soundcraft_engine::TransportRequest::Record)) {
+    if !publishing && app.engine.transport_requests.iter().any(|r| matches!(r, soundcraft_engine::TransportRequest::Record(_))) {
         app.bounce = None;
         app.ui.say(crate::localization::text("Finish or cancel the bounce before recording").to_owned());
         return;
@@ -70,12 +82,13 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
                 done.peak_db,
                 done.lufs
             );
+            let missing: Vec<(&str, &str)> = done.missing_audio.iter().map(|m| (m.audio.as_str(), m.track.as_str())).collect();
             let failed: Vec<(&str, &str)> = done.failed_plugins.iter().map(|f| (f.plugin.as_str(), f.track.as_str())).collect();
-            match failed_plugins(&failed) {
-                // First, so a narrow window doesn't cut it off.
-                Some(failed) => format!("{failed} {bounced}"),
-                None => bounced,
-            }
+            let off = app.engine.switched_off_plugins();
+            let off: Vec<&str> = off.iter().map(String::as_str).collect();
+            // What is missing comes first, so a narrow window doesn't cut it off.
+            let said = [missing_audio(&missing), failed_plugins(&failed), switched_off(&off), Some(bounced)];
+            said.into_iter().flatten().collect::<Vec<_>>().join(" ")
         }
         Err(e) => crate::localization::error_text(&e.to_string()),
     };
@@ -162,35 +175,95 @@ fn failed_plugins(failed: &[(&str, &str)]) -> Option<String> {
     }
 }
 
-/// Puts the plugins that a command's `reply` says dropped out of what it rendered on the status line.
-pub(crate) fn explain_failed_plugins(app: &mut SoundApp, reply: &Value) {
-    let named = reply["failed_plugins"].as_array().into_iter().flatten();
-    let failed: Vec<(&str, &str)> = named.filter_map(|f| Some((f["plugin"].as_str()?, f["track"].as_str()?))).collect();
-    if let Some(status) = failed_plugins(&failed) {
+/// The status line about audio (each with its track) that a bounce was rendered without.
+fn missing_audio(missing: &[(&str, &str)]) -> Option<String> {
+    match missing {
+        [] => None,
+        [(name, track)] => Some(crate::localized_format!(
+            "The audio file of {name} on {track} is missing, so this was rendered without it.",
+            name = name,
+            track = track
+        )),
+        many => {
+            let named = many.iter().take(soundcraft_engine::io::NAMED_MISSING_AUDIO);
+            let names: Vec<String> = named.map(|(name, track)| crate::localized_format!("{name} on {track}", name = name, track = track)).collect();
+            let more = many.len().saturating_sub(names.len());
+            let mut names = names.join(", ");
+            if more > 0 {
+                names = crate::localized_format!("{names} and {count} more", names = names, count = more);
+            }
+            Some(crate::localized_format!(
+                "{count} audio files are missing, so this was rendered without them: {names}.",
+                count = many.len(),
+                names = names
+            ))
+        }
+    }
+}
+
+/// The status line about plugins a render went without because they are switched off after a crash.
+fn switched_off(names: &[&str]) -> Option<String> {
+    (!names.is_empty()).then(|| crate::localized_format!("Rendered without {plugins}, switched off after a crash.", plugins = names.join(", ")))
+}
+
+/// Puts what command `id` says is missing from what it rendered, and the plugins it left alone, on the status line.
+pub(crate) fn explain_what_is_missing(app: &mut SoundApp, id: &str, reply: &Value) {
+    let listed = |list: &str, name: &str| -> Vec<(&str, &str)> {
+        let all = reply[list].as_array().into_iter().flatten();
+        all.filter_map(|x| Some((x[name].as_str()?, x["track"].as_str()?))).collect()
+    };
+    let missing = missing_audio(&listed("missing_audio", "audio"));
+    let failed = failed_plugins(&listed("failed_plugins", "plugin"));
+    let off: Vec<&str> = reply["left_out"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let off = match (id, off.as_slice()) {
+        (
+            "automation.write_to_all"
+            | "edit.automation_trim_to_all"
+            | "edit.automation_glide_to_all"
+            | "edit.automation_trim_to_current"
+            | "edit.automation_glide_to_current",
+            [_, ..],
+        ) => Some(crate::localized_format!("The automation of {plugins} stays as it is: switched off after a crash.", plugins = off.join(", "))),
+        (_, off) => switched_off(off),
+    };
+    let status = [missing, failed, off].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    if !status.is_empty() {
         app.ui.say(status);
     }
 }
 
-/// Refuses to replace the session while a bounce holds its own copy: two large sessions could run
-/// out of memory. True when refused; the status line says why.
+/// Refuses to replace the session while a bounce, or a command running in the background, or a freeze holds its
+/// own copy, or another session is being opened: two large sessions could run out of memory. A
+/// control request is also refused while one that is read waits for an answer. True when refused; the
+/// status line says why.
 pub fn refuses_session_switch(app: &mut SoundApp) -> bool {
+    if crate::work::refuses(app, "session.open") {
+        return true;
+    }
+    let opening = app.opening.busy() || (app.remote_request && app.opening.pending());
+    if app.freeze.is_some() {
+        app.ui.status = crate::localization::text("Finish or cancel the freeze first").into();
+        return true;
+    }
     if let Some(job) = &app.bounce {
         let message = if job.is_publishing() { "Wait for the bounce to finish publishing" } else { "Finish or cancel the bounce first" };
         app.ui.say(crate::localization::text(message).into());
+    } else if opening {
+        app.ui.say(crate::opening::wait_for_it().into());
     }
-    app.bounce.is_some()
+    app.bounce.is_some() || opening
 }
 
 /// Whether to render another block in this call: for 30 ms.
 #[cfg(not(target_arch = "wasm32"))]
-fn slice() -> impl FnMut() -> bool {
+pub(crate) fn slice() -> impl FnMut() -> bool {
     let until = std::time::Instant::now() + std::time::Duration::from_millis(30);
     move || std::time::Instant::now() < until
 }
 
 /// The browser has no `Instant` (it panics there), so a call renders 32 blocks.
 #[cfg(target_arch = "wasm32")]
-fn slice() -> impl FnMut() -> bool {
+pub(crate) fn slice() -> impl FnMut() -> bool {
     let mut blocks = 32;
     move || {
         blocks -= 1;

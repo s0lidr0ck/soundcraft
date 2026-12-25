@@ -24,6 +24,7 @@ mod file;
 mod health;
 pub(crate) mod impulse;
 mod instrument;
+mod merge_strip;
 mod midi;
 pub(crate) mod midi_clipboard;
 mod midi_overlaps;
@@ -53,6 +54,7 @@ mod video;
 pub(crate) mod view;
 mod view_more;
 mod vst3;
+mod width_pan;
 mod zoom_toggle;
 
 /// See [`Engine::plugin_slots_moved`].
@@ -90,18 +92,22 @@ mod panic_probe {
 
 #[cfg(test)]
 pub(crate) use clap::leave_out_system_plugin_folders;
+pub use clip::selected_gain_is_bypassed;
 pub use clip_more::is_looped;
 pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS};
 pub use file::bounce_job;
+#[cfg(not(target_arch = "wasm32"))]
+pub use file::save_ahead;
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
 pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
+pub(crate) use midi::sort_edited_notes;
 pub use midi::{
     MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, midi_editor_note_names, midi_reference_tracks, scientific_note_name,
 };
-pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute};
+pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute, group_members};
 
 pub(crate) use edit::remember_selection;
-pub(crate) use mix::current_value;
+pub(crate) use mix::{LinkedMoves, current_value};
 pub use mix::{route_to_track_destinations, route_to_track_refusal};
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
@@ -302,6 +308,14 @@ pub(crate) fn not_automatable<'a>(track: &soundcraft_model::Track, param: &'a so
     let ins = soundcraft_model::TrackPlugins::plugin_at(track, *slot)?;
     let info = clap::plugin_info(&ins.plugin)?;
     (!info.param(param)?.automatable).then_some((info.name, param.as_str()))
+}
+
+/// Whether automation of `param` that comes from another track can't go on `track`: the plug-in there marks the
+/// parameter as not automatable, or it is kept switched off and nothing is automated there yet. A lane holds its first
+/// and last value, so the new one would need the value the parameter stands at, which isn't known then.
+pub(crate) fn takes_no_automation(track: &soundcraft_model::Track, param: &soundcraft_model::AutoParam) -> bool {
+    let empty = || track.lane(param).is_none_or(|l| l.points.is_empty());
+    not_automatable(track, param).is_some() || (empty() && clap::held_lane(track, param).is_some())
 }
 
 pub fn f64_or(p: &Value, key: &str, d: f64) -> f64 {

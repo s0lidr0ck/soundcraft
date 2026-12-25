@@ -6665,6 +6665,7 @@ dependencies = [
  "serde_json",
  "soundcraft-automation",
  "soundcraft-clap-host",
+ "soundcraft-dsp",
  "soundcraft-engine",
  "soundcraft-playback",
  "soundcraft-ui-egui",
@@ -6814,6 +6815,7 @@ version = "0.21.0"
 dependencies = [
  "craft-midi",
  "proptest",
+ "serde",
 ]
 
 [[package]]
@@ -6867,6 +6869,7 @@ dependencies = [
 name = "soundcraft-ui-egui"
 version = "0.21.0"
 dependencies = [
+ "craft-aaf",
  "craft-audio",
  "craft-automation",
  "craft-behavior",

@@ -626,6 +626,93 @@ fn live_input_states_of_restored_tracks_start_disabled() {
     assert!(e.session().track(b).unwrap().mixer.input_monitor);
 }
 
+/// During a record pass an audio track keeps its record enable and its input (its take file is
+/// open); a MIDI or instrument track changes both. A call that also names a MIDI track changes
+/// that one and lists the audio tracks it left.
+#[test]
+fn a_record_pass_keeps_the_audio_tracks_arm_and_input() {
+    let mut e = Engine::default();
+    let new = |e: &mut Engine, kind: &str| TrackId(e.execute("track.new", &json!({"kind": kind})).unwrap()["tracks"][0].as_u64().unwrap());
+    let (mic, spare, keys) = (new(&mut e, "audio"), new(&mut e, "audio"), new(&mut e, "instrument"));
+    e.execute("mix.record_arm", &json!({"tracks": [mic.0], "value": true})).unwrap();
+    e.transport.recording = true;
+    let arm = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.record_arm;
+    let refused = |r: Result<Value>| matches!(r, Err(EngineError::Disabled(..)));
+    assert!(refused(e.execute("mix.record_arm", &json!({"tracks": [mic.0], "value": false}))), "taking the recording track out");
+    assert!(refused(e.execute("mix.record_arm", &json!({"tracks": [spare.0], "value": true}))), "putting another audio track in");
+    assert!(arm(&e, mic) && !arm(&e, spare));
+    assert!(refused(e.execute("track.input", &json!({"tracks": [mic.0], "input": "In 2"}))), "the recording track's input");
+    assert_ne!(e.session().track(mic).unwrap().mixer.input, soundcraft_model::Route::Hardware("In 2".into()));
+    // Undo keeps it too: the take file goes on with the input it was opened with.
+    let input = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.input.clone();
+    e.transport.recording = false;
+    let first = input(&e, mic);
+    e.execute("track.input", &json!({"tracks": [mic.0], "input": "In 2"})).unwrap();
+    let recorded = input(&e, mic);
+    assert_ne!(first, recorded);
+    e.transport.recording = true;
+    assert!(e.undo());
+    assert_eq!(input(&e, mic), recorded, "undo during the pass");
+    assert!(e.redo());
+    assert_eq!(input(&e, mic), recorded, "redo during the pass");
+    // A MIDI track changes; an audio track named with it stays as it was.
+    let r = e.execute("mix.record_arm", &json!({"tracks": [spare.0, keys.0], "value": true})).unwrap();
+    assert_eq!(r["unchanged"], json!([spare.0]));
+    assert!(arm(&e, keys) && !arm(&e, spare));
+    e.execute("track.input", &json!({"tracks": [keys.0], "input": "MIDI:2:*"})).unwrap();
+    e.execute("track.input", &json!({"tracks": [spare.0], "input": "In 3"})).unwrap();
+    // After the pass all of it changes again.
+    e.transport.recording = false;
+    e.execute("mix.record_arm", &json!({"tracks": [mic.0], "value": false})).unwrap();
+    e.execute("track.input", &json!({"tracks": [mic.0], "input": "In 2"})).unwrap();
+    assert!(!arm(&e, mic));
+}
+
+/// During a pass, R on a selection that holds an audio track decides by the tracks it can change:
+/// an unarmed audio track left as it was does not keep a second press from taking the MIDI track
+/// out again.
+#[test]
+fn a_toggle_during_a_pass_goes_by_the_tracks_it_can_change() {
+    let mut e = Engine::default();
+    let new = |e: &mut Engine, kind: &str| TrackId(e.execute("track.new", &json!({"kind": kind})).unwrap()["tracks"][0].as_u64().unwrap());
+    let (mic, keys) = (new(&mut e, "audio"), new(&mut e, "instrument"));
+    e.transport.recording = true;
+    let arm = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.record_arm;
+    let r = e.execute("mix.record_arm", &json!({"tracks": [mic.0, keys.0]})).unwrap();
+    assert_eq!((r["value"].clone(), r["unchanged"].clone()), (json!(true), json!([mic.0])));
+    assert!(arm(&e, keys) && !arm(&e, mic));
+    let r = e.execute("mix.record_arm", &json!({"tracks": [mic.0, keys.0]})).unwrap();
+    assert_eq!(r["value"], json!(false), "the second press takes the MIDI track out");
+    assert!(!arm(&e, keys) && !arm(&e, mic));
+    // Only audio tracks named: still refused, whichever way the toggle would go.
+    assert!(matches!(e.execute("mix.record_arm", &json!({"tracks": [mic.0]})), Err(EngineError::Disabled(..))));
+}
+
+/// During a pass, R on an audio track grouped with a MIDI track goes by the MIDI track its group
+/// reaches: a second press takes that track out again.
+#[test]
+fn a_toggle_during_a_pass_goes_by_the_midi_tracks_a_group_reaches() {
+    let mut e = Engine::default();
+    let new = |e: &mut Engine, kind: &str| TrackId(e.execute("track.new", &json!({"kind": kind})).unwrap()["tracks"][0].as_u64().unwrap());
+    let (mic, keys) = (new(&mut e, "audio"), new(&mut e, "instrument"));
+    e.execute("track.group", &json!({"tracks": [mic.0, keys.0]})).unwrap();
+    e.transport.recording = true;
+    let arm = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.record_arm;
+    let r = e.execute("mix.record_arm", &json!({"tracks": [mic.0]})).unwrap();
+    assert_eq!((r["value"].clone(), r["unchanged"].clone()), (json!(true), json!([mic.0])));
+    assert!(arm(&e, keys) && !arm(&e, mic));
+    let r = e.execute("mix.record_arm", &json!({"tracks": [mic.0]})).unwrap();
+    assert_eq!(r["value"], json!(false), "the second press takes the grouped MIDI track out");
+    assert!(!arm(&e, keys) && !arm(&e, mic));
+    // Both named: each reaches the other, and the audio track is still listed once.
+    let r = e.execute("mix.record_arm", &json!({"tracks": [mic.0, keys.0], "value": true})).unwrap();
+    assert_eq!(r["unchanged"], json!([mic.0]));
+    // The Solo and Mute window's R changes the one track it is on.
+    e.execute("mix.record_arm", &json!({"tracks": [keys.0], "value": false})).unwrap();
+    assert!(e.execute("mix.record_arm", &json!({"tracks": [mic.0], "value": true, "follow_groups": false})).is_err());
+    assert!(!arm(&e, keys), "the group is left alone");
+}
+
 fn instrument_params(e: &Engine, t: TrackId) -> std::collections::BTreeMap<String, f32> {
     e.session().track(t).and_then(|tr| tr.instrument.as_ref()).map(|i| i.params.clone()).unwrap_or_default()
 }
@@ -3114,6 +3201,39 @@ fn the_reply_reports_the_width_the_strip_processes() {
     assert_eq!(format("Vox"), ChannelFormat::Mono.label());
 }
 
+/// Anchors around a write on a plugin parameter come from the insert. A key the insert does not
+/// store uses the default the plugin reports, which is not 0 for this generator, and a stored
+/// value still wins over that default. Nothing here is written onto the plugin.
+#[test]
+fn an_unstored_plugin_param_anchors_a_write_at_its_reported_default() {
+    let info = soundcraft_dsp::plugin_info("signal_generator").unwrap();
+    let reported = info.params.iter().find(|p| p.id == "level").unwrap().default;
+    let stored = reported * 0.5;
+    assert!((reported - 0.0).abs() > 1.0 && (stored - reported).abs() > 1.0 && (stored - 0.0).abs() > 1.0, "{reported}");
+    let mut s = Session::default();
+    let open = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let held = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(open).unwrap().mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    let mut with = Insert::new("signal_generator");
+    with.params.insert("level".into(), stored);
+    s.track_mut(held).unwrap().mixer.inserts[0] = Some(with);
+    s.edit.selection = Range::new(100, 200);
+    let mut e = Engine::new(s);
+    let anchors = |e: &Engine, t: TrackId| {
+        let param = AutoParam::parse("plugin:a:level").unwrap();
+        let lane = e.session().track(t).unwrap().lane(&param).unwrap();
+        let before = lane.points.iter().find(|p| p.at < 100).unwrap().value;
+        let after = lane.points.iter().find(|p| p.at > 200).unwrap().value;
+        (before, after)
+    };
+    e.execute("automation.write_range", &json!({ "track": open.0, "param": "plugin:a:level", "start": 100, "end": 200, "value": stored })).unwrap();
+    let (before, after) = anchors(&e, open);
+    assert!((before - reported).abs() < 1e-3 && (after - reported).abs() < 1e-3, "unstored anchors {before} {after}, reported {reported}");
+    e.execute("automation.write_range", &json!({ "track": held.0, "param": "plugin:a:level", "start": 100, "end": 200, "value": reported })).unwrap();
+    let (before, after) = anchors(&e, held);
+    assert!((before - stored).abs() < 1e-3 && (after - stored).abs() < 1e-3, "stored anchors {before} {after}, stored {stored}, reported {reported}");
+}
+
 /// Inserting on many tracks takes parameter text like a single insert, and refuses `params` that
 /// is not an object instead of ignoring it.
 #[test]
@@ -3288,5 +3408,110 @@ fn live_toggles_can_leave_mix_groups_out() {
             assert!(e.execute(cmd, &json!({"tracks": [ids[0].0], "value": true, "follow_groups": malformed})).is_err(), "{cmd}: {malformed}");
             assert_eq!(on(&e, f), [false, false, false], "{cmd}: refused before any track changed");
         }
+    }
+}
+
+/// One drag to an end of the range and back leaves the balance of the group as it was; one Undo takes it all back.
+#[test]
+fn a_drag_to_the_end_and_back_keeps_the_balance_of_the_group() {
+    let mut e = linked_pair(&["volume", "pan", "send_a_level", "send_a_pan"]);
+    let b = e.session().track_by_name("B").unwrap().id;
+    let tb = e.session_mut().track_mut(b).unwrap();
+    tb.mixer.volume_db = -14.0;
+    tb.mixer.pan[0] = 0.8;
+    let send = tb.mixer.sends[0].as_mut().unwrap();
+    (send.level_db, send.pan) = (-5.0, -0.5);
+    let a = e.session().track_by_name("A").unwrap().id;
+    e.session_mut().track_mut(a).unwrap().mixer.sends[4] = None;
+    let state = |e: &Engine| {
+        ["A", "B"].map(|n| {
+            let m = &track(e, n).mixer;
+            let send = m.sends[0].clone().unwrap();
+            [m.volume_db, m.pan[0], send.level_db, send.pan]
+        })
+    };
+    let near = |x: [[f32; 4]; 2], y: [[f32; 4]; 2]| x.iter().flatten().zip(y.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-3);
+    let start = state(&e);
+    let a = start[0];
+    let drags = [
+        ("mix.volume", "db", [-60.0, -144.0, 12.0, a[0]]),
+        ("mix.pan", "pan", [0.5, 1.0, -1.0, a[1]]),
+        ("mix.send_level", "db", [-60.0, -144.0, 12.0, a[2]]),
+        ("mix.send_level", "pan", [-0.7, -1.0, 1.0, a[3]]),
+    ];
+    for (cmd, field, ticks) in drags {
+        for v in ticks {
+            let target = if cmd == "mix.send_level" { json!({"track": "A", "slot": 0, field: v}) } else { json!({"tracks": ["A"], field: v}) };
+            e.execute_merged(cmd, &target, "drag").unwrap();
+            // A move that is refused changes nothing, also for the drag it is part of.
+            let refused = if cmd == "mix.send_level" { json!({"track": "A", "slot": 4}) } else { json!({"tracks": ["A"], "index": 1, "pan": 0.0}) };
+            assert!(e.execute_merged(cmd, &refused, "drag").is_err());
+        }
+        e.end_merge();
+        assert!(near(state(&e), start), "{cmd} {field}: {:?}, started at {start:?}", state(&e));
+    }
+
+    // A new drag starts from what is there: the wait is over once the first one ends.
+    e.execute_merged("mix.volume", &json!({"tracks": ["A"], "db": -144.0}), "drag").unwrap();
+    e.end_merge();
+    assert_eq!(track(&e, "B").mixer.volume_db, -144.0);
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert!(near(state(&e), start), "one Undo takes the whole drag back");
+}
+
+/// A member set by something else during the drag moves on from its new value.
+#[test]
+fn a_member_changed_during_the_drag_moves_from_its_new_value() {
+    let mut e = linked_pair(&["volume"]);
+    let ids = ["A", "B"].map(|n| e.session().track_by_name(n).unwrap().id);
+    for (id, db) in ids.into_iter().zip([-6.0, -20.0]) {
+        e.session_mut().track_mut(id).unwrap().mixer.volume_db = db;
+    }
+    e.execute_merged("mix.volume", &json!({"tracks": ["A"], "db": -144.0}), "drag").unwrap();
+    e.session_mut().track_mut(ids[1]).unwrap().mixer.volume_db = -100.0;
+    e.execute_merged("mix.volume", &json!({"tracks": ["A"], "db": -134.0}), "drag").unwrap();
+    assert_eq!(track(&e, "B").mixer.volume_db, -90.0);
+}
+
+/// A VCA master in the group waits at the end of the range like any other member.
+#[test]
+fn a_drag_to_the_end_and_back_keeps_a_grouped_vca_master() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"count": 1, "name": "A", "format": "mono"})).unwrap();
+    e.execute("track.new", &json!({"count": 1, "name": "V", "kind": "vca"})).unwrap();
+    e.execute("mix.volume", &json!({"tracks": ["V"], "db": -20.0})).unwrap();
+    e.execute("track.group", &json!({"tracks": ["A", "V"], "attributes": ["volume"]})).unwrap();
+    for db in [-144.0, 0.0] {
+        e.execute_merged("mix.volume", &json!({"tracks": ["A"], "db": db}), "drag").unwrap();
+    }
+    e.end_merge();
+    assert_eq!([track(&e, "A").mixer.volume_db, track(&e, "V").mixer.volume_db], [0.0, -20.0]);
+}
+
+/// A ride gives the level of each member with every move: a member past the end of the range still waits there, also after
+/// a move that is refused.
+#[test]
+fn a_ride_to_the_end_and_back_keeps_the_balance_of_the_group() {
+    let mut e = linked_pair(&["volume", "send_a_level"]);
+    let [a, b] = ["A", "B"].map(|n| e.session().track_by_name(n).unwrap().id);
+    for (cmd, slot) in [("mix.volume", None), ("mix.send_level", Some(0))] {
+        let level = |e: &Engine, t| {
+            let m = &e.session().track(t).unwrap().mixer;
+            slot.map_or(m.volume_db, |slot: usize| m.sends[slot].as_ref().unwrap().level_db)
+        };
+        // The member plays its curve at -20 dB, away from the level stored for it.
+        let mut plays = -20.0;
+        let start = level(&e, a);
+        for db in [-60.0, -144.0, -100.0, start] {
+            let ride = |levels: serde_json::Value| match slot {
+                Some(slot) => json!({"track": a.0, "slot": slot, "db": db, "group_levels": levels}),
+                None => json!({"tracks": [a.0], "db": db, "group_levels": levels}),
+            };
+            assert!(e.execute_merged(cmd, &ride(json!([{"track": b.0, "db": 40.0}])), "ride").is_err());
+            e.execute_merged(cmd, &ride(json!([{"track": b.0, "db": plays}])), "ride").unwrap();
+            plays = level(&e, b);
+        }
+        e.end_merge();
+        assert!((plays - -20.0).abs() < 1e-3, "{cmd}: the member ends at {plays}");
     }
 }

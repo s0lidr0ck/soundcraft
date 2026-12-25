@@ -2,6 +2,7 @@
 
 use crate::ffi::{EVENT_CAP, Event, GuiLink, Hosted, Instance, NotePort, PortBuffers, ProcessInput};
 use clap_sys::ext::note_ports::{CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI};
+use soundcraft_dsp::plugin_activity::{Action, note};
 use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -40,9 +41,15 @@ pub struct ClapPlugin {
     /// CLAP id of each `info.params` entry (same order).
     ids: Vec<u32>,
     values: Vec<f32>,
+    /// Whether each of `values` came from the plugin (read at creation or after a state load, or
+    /// set by us). One the plugin could not report holds the reported default for display, and
+    /// `param` does not pass it off as the plugin's own value.
+    known: Vec<bool>,
     /// Pending events, kept sorted by time (stable for equal times). Fixed capacity during
     /// processing; offline instances reserve all listed parameters before preparation.
     queue: Vec<Event>,
+    /// A parameter value did not reach the plugin: the queue was full, or it failed to process.
+    param_lost: bool,
     inputs: PortBuffers,
     outputs: PortBuffers,
     in_main: Option<usize>,
@@ -65,13 +72,17 @@ pub struct ClapPlugin {
 impl ClapPlugin {
     pub(crate) fn new(inst: Instance, info: &'static PluginInfo) -> ClapPlugin {
         let ids: Vec<u32> = info.params.iter().map(|p| p.id.parse::<u32>().unwrap_or(u32::MAX)).collect();
-        let values = info.params.iter().zip(&ids).map(|(p, id)| inst.param_value(*id).map_or(p.default, |v| p.clamp(v as f32))).collect();
+        let read: Vec<Option<f32>> = info.params.iter().zip(&ids).map(|(p, id)| inst.param_value(*id).map(|v| p.clamp(v as f32))).collect();
+        let known = read.iter().map(Option::is_some).collect();
+        let values = read.iter().zip(info.params).map(|(r, p)| r.unwrap_or(p.default)).collect();
         ClapPlugin {
             inst: Hosted::new(inst),
             info,
             ids,
             values,
+            known,
             queue: Vec::with_capacity(EVENT_CAP),
+            param_lost: false,
             inputs: PortBuffers::new(&[], 0),
             outputs: PortBuffers::new(&[], 0),
             in_main: None,
@@ -88,15 +99,19 @@ impl ClapPlugin {
         }
     }
 
-    /// Re-reads every parameter value from the plugin (after a state load).
+    /// Re-reads every parameter value from the plugin (after a state load). One it doesn't report
+    /// now is no longer known: the value from before the load says nothing about the loaded state.
     fn refresh_values(&mut self) {
-        for ((v, p), id) in self.values.iter_mut().zip(self.info.params).zip(&self.ids) {
-            if let Some(x) = self.inst.param_value(*id) {
+        for (((v, k), p), id) in self.values.iter_mut().zip(self.known.iter_mut()).zip(self.info.params).zip(&self.ids) {
+            let read = self.inst.param_value(*id);
+            if let Some(x) = read {
                 *v = p.clamp(x as f32);
             }
+            *k = read.is_some();
         }
         // Pending changes from before the load would undo it.
         self.queue.retain(|e| !matches!(e, Event::Param { .. }));
+        self.param_lost = false;
     }
 
     /// Queues an event other than a note release; see [`push_event`]. A note played while the plugin is off
@@ -105,7 +120,10 @@ impl ClapPlugin {
         if starts_note(&e) && self.inst.is_off() {
             return;
         }
-        push_event(&mut self.queue, e, false);
+        let param = matches!(e, Event::Param { .. });
+        if !push_event(&mut self.queue, e, false) {
+            self.param_lost |= param;
+        }
     }
 }
 
@@ -284,6 +302,7 @@ impl Plugin for ClapPlugin {
     }
 
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize) {
+        let _activity = note(crate::FORMAT, self.info.name, Action::SetUp);
         self.prepared = Some((sample_rate, max_block, channels));
         let sr = if sample_rate.is_finite() && sample_rate > 0.0 { f64::from(sample_rate) } else { 48_000.0 };
         let mb = max_block.clamp(1, MAX_BLOCK);
@@ -367,12 +386,21 @@ impl Plugin for ClapPlugin {
         if admission == ParamAdmission::Accepted {
             *slot = v;
         }
+        if admission == ParamAdmission::Accepted
+            && let Some(k) = self.known.get_mut(i)
+        {
+            *k = true;
+        }
         admission
+    }
+
+    fn has_params_set(&self) -> bool {
+        !self.param_lost && !self.queue.iter().any(|e| matches!(e, Event::Param { .. }))
     }
 
     fn param(&self, id: &str) -> Option<f32> {
         let i = self.info.params.iter().position(|p| p.id == id)?;
-        self.values.get(i).copied()
+        self.known.get(i).copied().unwrap_or(false).then(|| self.values.get(i).copied()).flatten()
     }
 
     fn value_text(&mut self, id: &str, value: f32) -> Option<String> {
@@ -445,7 +473,8 @@ impl Plugin for ClapPlugin {
                     transport: self.transport.as_ref(),
                 },
             );
-            self.queue.drain(..k);
+            let params = self.queue.drain(..k).filter(|e| matches!(e, Event::Param { .. })).count();
+            self.param_lost |= r.is_err() && params > 0;
             self.steady = self.steady.saturating_add(i64::try_from(n).unwrap_or(0));
             match (r, self.out_main) {
                 (Ok(_), Some(p)) => {
@@ -470,6 +499,7 @@ impl Plugin for ClapPlugin {
             if !self.inst.state().callback.load(Ordering::Relaxed) {
                 break;
             }
+            let _activity = note(crate::FORMAT, self.info.name, Action::Callback);
             self.inst.service_callback();
         }
         if self.inst.state().restart.swap(false, Ordering::Relaxed) {
@@ -525,6 +555,7 @@ impl Plugin for ClapPlugin {
     }
 
     fn load_state(&mut self, data: &[u8]) -> bool {
+        let _activity = note(crate::FORMAT, self.info.name, Action::RestoreState);
         let ok = self.inst.load_state(data);
         if ok {
             self.refresh_values();
@@ -533,6 +564,7 @@ impl Plugin for ClapPlugin {
     }
 
     fn open_editor(&mut self) -> Result<(), String> {
+        let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
         let link = self.inst.gui().ok_or_else(|| "this plugin has no editor".to_string())?;
         link.open(self.info.name)
     }
@@ -550,7 +582,11 @@ impl Plugin for ClapPlugin {
 
     fn state_reader(&mut self) -> Option<Box<dyn soundcraft_dsp::PluginStateReader>> {
         let link = self.inst.state_link()?;
-        Some(Box::new(move || link.save_state()))
+        let name = self.info.name;
+        Some(Box::new(move || {
+            let _activity = note(crate::FORMAT, name, Action::SaveState);
+            link.save_state()
+        }))
     }
 }
 
@@ -565,13 +601,32 @@ struct ClapEditor {
 }
 
 impl PluginEditor for ClapEditor {
+    fn edits_come_with_a_block(&self) -> bool {
+        true
+    }
+
+    fn has_run(&self) -> bool {
+        self.link.host().ran.load(Ordering::Relaxed)
+    }
+
+    fn values(&self) -> Vec<(String, f32)> {
+        let params = self.ids.iter().zip(self.info.params.iter());
+        params
+            .filter_map(|(&cid, p)| {
+                let value = self.link.param_value(cid)? as f32;
+                value.is_finite().then(|| (p.id.to_string(), p.clamp(value)))
+            })
+            .collect()
+    }
+
     fn has_window(&self) -> bool {
         self.window
     }
 
     fn open(&mut self) -> Result<(), String> {
         // Edits reported before the editor opened are stale.
-        let _ = self.link.idle();
+        let _ = self.link.idle(self.info.name);
+        let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
         self.link.open(self.info.name)
     }
 
@@ -588,7 +643,7 @@ impl PluginEditor for ClapEditor {
     }
 
     fn idle(&mut self) -> Vec<(String, f32)> {
-        let raw = self.link.idle();
+        let raw = self.link.idle(self.info.name);
         // What a plugin without an editor reports (a meter, say) is no edit of the user's.
         if !self.window {
             return Vec::new();

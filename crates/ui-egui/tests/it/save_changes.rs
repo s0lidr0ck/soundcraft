@@ -20,6 +20,11 @@ fn steps(h: &mut Harness<'_, SoundApp>) {
     for _ in 0..4 {
         h.step();
     }
+    // The demo session has enough audio to be saved in the background.
+    while h.state().saves.busy() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.step();
+    }
 }
 
 fn click(h: &mut Harness<'_, SoundApp>, label: &str) {
@@ -207,6 +212,12 @@ fn dont_save_lets_open_session_replace_the_modified_one() {
     steps(&mut h);
     assert_eq!(h.state().dialogs.open_name(), Some("save_changes"));
     click(&mut h, "Don't Save");
+    // The session is read on a thread of its own, which can take a while.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while h.state().opening.busy() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.step();
+    }
     assert!(h.state().dialogs.open.is_none());
     assert!(!h.state().engine.is_dirty(), "the open went through and dropped the change");
     assert!(!h.state().engine.session().track_by_name("Kick").unwrap().mixer.mute);
@@ -282,5 +293,29 @@ fn save_in_the_question_saves_before_opening_a_session_read_in_the_browser() {
     assert!(h.state().engine.session().tracks.is_empty());
     h.state_mut().run("session.open", json!({"path": path})).unwrap();
     assert!(h.state().engine.session().track_by_name("Kick").unwrap().mixer.mute);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Don't Save drops a take even right after a save made while it recorded, so the question names it.
+#[test]
+fn the_question_names_a_recording_the_saved_session_does_not_hold() {
+    const LOST: &str = "The new recording isn't saved yet. If you don't save, it will be lost.";
+    let mut h = harness();
+    mute_kick(&mut h);
+    close_session(&mut h);
+    assert!(h.query_by_label(LOST).is_none(), "only a fader move is unsaved");
+    click(&mut h, "Cancel");
+
+    let dir = std::env::temp_dir().join(format!("soundcraft-save-changes-take-{}", std::process::id()));
+    let take = dir.join("Kick_01.wav");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut wav = craft_audio::wav_float_header(48_000, 1, 4_800).unwrap();
+    wav.extend((0..4_800).flat_map(|_| 0.25_f32.to_le_bytes()));
+    std::fs::write(&take, wav).unwrap();
+    let kick = h.state().engine.session().track_by_name("Kick").unwrap().id;
+    let clips = soundcraft_engine::io::add_recording(&mut h.state_mut().engine, 0, vec![(kick, take)], None);
+    assert_eq!(clips.len(), 1);
+    close_session(&mut h);
+    assert!(h.query_by_label(LOST).is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }

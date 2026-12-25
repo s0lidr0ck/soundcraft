@@ -12,7 +12,7 @@ const SYNTH: &str = "clap:org.soundcraft.test.synth";
 fn scan_lists_both_fixture_plugins() {
     let dir = fixture_dir();
     let found = soundcraft_clap_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 9);
+    assert_eq!(found.len(), 11);
     let g = found.iter().find(|d| d.id == GAIN).unwrap();
     assert_eq!(g.name, "Fixture Gain");
     assert_eq!(g.vendor, "SoundCraft tests");
@@ -105,6 +105,22 @@ fn gain_processes_audio_and_follows_params() {
     p.prepare(f32::NAN, 0, 0);
     let mut io = vec![vec![0.1f32; 8]];
     p.process(&mut io, 8);
+}
+
+/// A value counts as the plugin's once a block took it there, not while it waits for one, also when
+/// playback starts elsewhere meanwhile.
+#[test]
+fn a_value_is_set_once_a_block_took_it_to_the_plugin() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(GAIN).unwrap();
+    assert!(p.has_params_set(), "none was given");
+    p.prepare(44_100.0, 256, 2);
+    let mut io = vec![vec![0.5f32; 64], vec![0.5f32; 64]];
+    p.set_param("7", 2.0);
+    p.reset();
+    assert!(!p.has_params_set());
+    p.process(&mut io, 64);
+    assert!(p.has_params_set() && io[0][63] == 1.0, "{}", io[0][63]);
 }
 
 #[test]
@@ -302,6 +318,13 @@ fn state_saves_and_restores_into_a_new_instance() {
     assert!(!q.load_state(&[0xff; 16]), "NaN gain rejected by the plugin");
     assert!(!q.load_state(&[0u8; 4096]));
     assert_eq!(q.param("7"), Some(1.5));
+    // A value read before a load says nothing about the loaded state.
+    let mut unreadable = blob.clone();
+    unreadable[8..].copy_from_slice(&0.5f64.to_le_bytes());
+    assert!(q.load_state(&unreadable));
+    assert_eq!((q.param("7"), q.param("3")), (Some(1.5), None), "the plugin reports no mode");
+    assert!(q.set_param("3", 1.0));
+    assert_eq!(q.param("3"), Some(1.0), "a value the session sets is known again");
     // Plugins without clap.state.
     let mut s = soundcraft_clap_host::create(SYNTH).unwrap();
     assert!(s.save_state().is_none());

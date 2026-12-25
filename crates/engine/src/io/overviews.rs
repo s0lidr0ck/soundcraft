@@ -105,6 +105,12 @@ impl Overviews {
         Some(Overviews { dir, media: e.media_folders.clone(), cleaned: Arc::default() })
     }
 
+    /// These, for the session file at `session` instead.
+    pub(crate) fn beside(self, session: &Path) -> Option<Overviews> {
+        let dir = std::path::absolute(session).ok()?.parent()?.to_path_buf();
+        Some(Overviews { dir, ..self })
+    }
+
     /// The peak file of the audio file at `audio`. It is named after the audio file's place in
     /// the session's folder, so a session moved or copied with its media keeps its overviews;
     /// for a take elsewhere, after its whole path.
@@ -401,7 +407,7 @@ mod tests {
         };
         let open = |name: &str| {
             let store = Stuck { writer: &writer, file: overviews.file_of(&dir.join(name)) };
-            let opened = soundcraft_mix::open_streamed_kept(&take, 48_000, 1, &store).unwrap().unwrap();
+            let opened = soundcraft_mix::open_streamed_kept(&take, 48_000, 1, &|| false, &store).unwrap().unwrap();
             assert!(soundcraft_mix::streamed(&opened).unwrap().overview()[0].iter().any(|p| p.1 > 0.4), "the waveform is there");
         };
         open("the same.wav");

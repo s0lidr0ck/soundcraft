@@ -36,6 +36,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.clip_list_view", "Clip List", "View > Other Displays > Clip List", None),
     ("window.narrow_mix", "Narrow Mix", "View > Narrow Mix", Some("Cmd+Alt+M")),
     ("file.import_audio.cancel", "Cancel Import", "", None),
+    ("session.save.cancel", "Cancel Save", "", None),
+    ("session.open.cancel", "Cancel Opening Session", "", None),
     ("window.session_info", "Session Info", "", None),
     ("window.audio_health", "Session Audio Health", "", None),
     ("window.about", "About SoundCraft", "", None),
@@ -123,8 +125,13 @@ pub fn ui_aliases() -> Vec<(&'static str, &'static str)> {
     v.extend(mix_view_aliases().iter().copied());
     v.extend(AUDIOSUITE.iter().map(|(p, _)| (*p, "audiosuite.process")));
     v.extend(MENU_WINDOWS.iter().copied());
+    v.extend(RULER_ITEMS.iter().copied());
     v
 }
+
+/// The items for the rulers whose own name is a submenu of the reference menu.
+const RULER_ITEMS: &[(&str, &str)] =
+    &[("View > Rulers > Tempo > Tempo Ruler", "view.ruler"), ("View > Rulers > Key Signature > Key Signature Ruler", "view.ruler")];
 
 /// The Mix Window Views leaves the Mix window implements. Object, Analog Saturation and Delay
 /// Compensation are left out: their menu items stay disabled until the behaviour exists.
@@ -195,9 +202,12 @@ const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
     "clip.unloop",
     "track.delete",
+    "track.commit",
+    "track.bounce",
     "track.playlist_delete_unused",
     "markers.add",
     "track.new",
+    "track.duplicate",
     "file.bounce_mix",
     "session.new",
     "file.import_audio",
@@ -212,6 +222,9 @@ const DIALOG_COMMANDS: &[&str] = &[
     "edit.fades_create",
     "setup.session",
     "setup.midi_input_filter",
+    "setup.current_timecode",
+    "setup.current_feet_frames",
+    "setup.video_sync_offset",
     "event.quantize",
     "event.transpose",
     "edit.strip_silence",
@@ -335,6 +348,16 @@ pub fn tree() -> Vec<MenuNode> {
         let label = "Merge into Stereo";
         let at = track.children.iter().position(|n| n.path == "Track > Split into Mono").map_or(track.children.len(), |i| i + 1);
         track.children.insert(at, MenuNode { label: label.into(), path: format!("Track > {label}"), children: Vec::new() });
+    }
+    // Not in the observed catalog: these two rulers share their name with a submenu, so the ruler's
+    // own item leads it.
+    if let Some(rulers) = roots.iter_mut().find(|n| n.path == "View").and_then(|n| n.children.iter_mut().find(|n| n.path == "View > Rulers")) {
+        for (path, _) in RULER_ITEMS {
+            let Some((menu, label)) = path.rsplit_once(" > ") else { continue };
+            if let Some(menu) = rulers.children.iter_mut().find(|n| n.path == menu) {
+                menu.children.insert(0, MenuNode { label: label.into(), path: path.to_string(), children: Vec::new() });
+            }
+        }
     }
     for (path, _) in MENU_WINDOWS {
         insert_path(&mut roots, path);
@@ -640,6 +663,7 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
     match id {
         Some("window.plugins") => app.ui.show_plugins,
         Some("window.plugin_browser") => app.ui.show_plugin_browser,
+        Some("clip.gain_bypass") => soundcraft_engine::cmd::selected_gain_is_bypassed(&app.engine),
         Some("options.loop_playback") => e.loop_playback,
         Some("options.loop_record") => e.loop_record,
         Some("options.quickpunch") => e.quickpunch,
@@ -683,10 +707,10 @@ fn ruler_id(label: &str) -> &'static str {
         "Timecode" => "timecode",
         "Feet+Frames" => "feet_frames",
         "Samples" => "samples",
-        "Tempo" => "tempo",
+        "Tempo" | "Tempo Ruler" => "tempo",
         "Meter" => "meter",
         "Markers" => "markers",
-        "Key Signature" => "key",
+        "Key Signature" | "Key Signature Ruler" => "key",
         "Chord Symbols" => "chords",
         _ => "",
     }
@@ -859,7 +883,7 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     if id == "app.quit" && crate::bounce::defer_close(app) {
         return;
     }
-    if crate::bounce::publication_command(app, id).is_some() {
+    if crate::bounce::publication_command(app, id).is_some() || crate::work::refuses(app, id) {
         return;
     }
     if let Some((item, why)) = unavailable_parts(id, path) {
@@ -879,6 +903,10 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = app.run(id, json!({"value": true}));
         return;
     }
+    if id == "transport.record" {
+        let _ = app.record_from_window();
+        return;
+    }
     // A caller with no menu path (Search, for the UI rows) opens a window by its own id, and an open one stays open. A
     // real menu item keeps its own behaviour: Window › UI Customization, a path of no `MENU_WINDOWS` entry, toggles.
     if let Some((_, w)) =
@@ -893,13 +921,16 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         app.ui.audiosuite = p.get("process").and_then(Value::as_str).map(str::to_string);
         return;
     }
-    if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
+    if crate::save::already_saving(app, id) || (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) {
         return;
     }
     if menu_only(app, id) {
         return;
     }
     let params = params_for(path, id);
+    if crate::save::start(app, id, &params) {
+        return;
+    }
     let _ = crate::dialogs::run_or_ask(app, id, params);
 }
 
@@ -935,6 +966,7 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
         "event.tempo_scale" => open_tempo_op(app, "scale"),
         "event.tempo_stretch" => open_tempo_op(app, "stretch"),
         "track.playlist_delete_unused" => crate::dialogs::delete_playlists::say_none(app),
+        "track.freeze" => crate::freeze::start(app, json!({})),
         // The amount is chosen in the MIDI Operations window.
         "event.change_velocity" => {
             app.ops.midi_op = "change velocity".into();
@@ -942,6 +974,11 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
         }
         // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
         "view.zoom_toggle" => crate::edit_window::zoom_toggle_to_track_area(app),
+        // How the lengths change is chosen in the MIDI Operations window.
+        "event.change_duration" => {
+            app.ops.midi_op = "change duration".into();
+            app.ui.show_midi_ops = true;
+        }
         _ => return false,
     }
     true
@@ -957,7 +994,7 @@ fn open_tempo_op(app: &mut SoundApp, curve: &str) {
 /// open its dialog, or do it. Returns true when handled, also when the command must wait for the take being recorded.
 pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
     // Cmd+Q waits for a publication, as the menu's Quit does.
-    if id == "app.quit" && crate::bounce::defer_close(app) {
+    if (id == "app.quit" && crate::bounce::defer_close(app)) || crate::work::refuses(app, id) {
         return true;
     }
     // Keys saved for one of these before it was refused (or typed into the state): the menu item says it is not available.
@@ -979,7 +1016,11 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
     if refuse_while_recording(app, id).is_some() {
         return true;
     }
-    (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) || menu_only(app, id) || crate::dialogs::ask_to_save(app, id, &json!({}))
+    crate::save::already_saving(app, id)
+        || (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id))
+        || menu_only(app, id)
+        || crate::save::start(app, id, &json!({}))
+        || crate::dialogs::ask_to_save(app, id, &json!({}))
 }
 
 /// Commands that open a dialog first: the listed ones, Score Setup, and anything that needs a path.
@@ -1145,6 +1186,12 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             crate::import::cancel_imports(app);
             json!({"cancelled": busy})
         }
+        "session.save.cancel" => {
+            let busy = app.saves.busy();
+            crate::save::cancel_saves(app);
+            json!({"cancelled": busy})
+        }
+        "session.open.cancel" => json!({"cancelled": crate::opening::cancel(app)}),
         "window.session_info" => toggle(&mut app.ui.show_session_info),
         "window.audio_health" => {
             app.audio_health_report = None;

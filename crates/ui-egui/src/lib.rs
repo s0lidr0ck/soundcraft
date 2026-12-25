@@ -27,9 +27,11 @@ pub mod edit_window;
 mod export;
 pub mod fonts;
 pub mod framework;
+mod freeze;
 pub mod icons;
 pub mod import;
 pub mod keymap;
+mod knob;
 pub mod localization;
 pub mod look;
 #[cfg(any(unix, windows))]
@@ -37,6 +39,7 @@ pub mod media_catalog;
 pub mod menus;
 pub mod mix_window;
 mod name_fit;
+pub mod opening;
 pub mod os_window;
 pub mod palette;
 pub mod panels;
@@ -45,6 +48,8 @@ pub mod plugin_manager;
 pub mod plugin_slot;
 pub mod plugin_windows;
 pub mod preferences;
+#[cfg_attr(target_arch = "wasm32", path = "save_wasm.rs")]
+pub mod save;
 pub mod shortcuts;
 pub mod theme;
 pub mod toolbar;
@@ -52,6 +57,7 @@ pub mod updates_ui;
 pub mod video_track;
 pub mod waveform;
 pub mod widgets;
+pub mod work;
 
 use serde_json::{Value, json};
 use soundcraft_engine::{Engine, TransportRequest};
@@ -64,6 +70,7 @@ use std::sync::mpsc::Receiver;
 
 pub use control::ControlRequest;
 pub use dialogs::ops_windows;
+use dialogs::plugin_crash;
 use dialogs::recent;
 pub use dialogs::recovery;
 pub use dialogs::spot;
@@ -579,6 +586,34 @@ pub(crate) struct DeferredOpen {
     generation: u64,
 }
 
+/// How preparing the session for a graphics-device restart went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphicsRestartSave {
+    /// The session had no unsaved changes, so no autosave was needed.
+    NoChanges,
+    /// Unsaved changes were written to the autosave folder.
+    Written,
+    /// Unsaved changes could not be written because no autosave folder is configured.
+    Unavailable,
+    /// Writing unsaved changes to the autosave folder failed.
+    Failed,
+}
+
+/// What the process that replaces this one opens ([`SoundApp::hand_over_session`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionHandover {
+    /// The autosave folder holding the session's unsaved work.
+    Recover(std::path::PathBuf),
+    /// The session file.
+    Open(std::path::PathBuf),
+    /// A session that was never saved and has nothing to keep.
+    Nothing,
+}
+
+/// What a test puts in place of making the audio input ready for a record pass.
+#[cfg(test)]
+type ArmInTest = Box<dyn FnOnce() -> Result<Vec<soundcraft_engine::io::Take>, String>>;
+
 pub struct SoundApp {
     pub engine: Engine,
     /// The Plugin Manager.s table, search and settings.
@@ -600,9 +635,24 @@ pub struct SoundApp {
     /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
     /// MIDI take starts that much earlier: MIDI is placed where it was heard.
     record_heard_lag: Samples,
+    /// Whether a Stop the user asked for kept `take_plan` (a take Stop couldn't read), so recovery
+    /// places it by the Stop's rule; false for a plan a stop nobody asked for kept.
+    take_plan_stopped: bool,
+    /// Whether the pass that ended last left anything: a clip, a take waiting to be placed, or a
+    /// file that couldn't be read. Read by the status of a stop nobody asked for.
+    last_take_kept: bool,
     /// Punch range to trim the take to (pre/post-roll recordings), or the loop range the passes
     /// start at when loop recording.
     punch: Option<Range>,
+    /// The edit selection was moved during the record pass (a marker recall, Tab): Stop leaves
+    /// the insertion there instead of where the transport stopped.
+    selection_cued: bool,
+    /// The edit selection when the record pass started. One changed by the end of the pass (a
+    /// drag in the track area) counts as moved: Stop leaves it there too.
+    record_selection: Option<Range>,
+    /// The record pass got to the start of `punch` at some time, also when the playhead was moved
+    /// back before it later: the pass ran through its range, so a take it couldn't read waits.
+    punch_reached: bool,
     recorder_failed: bool,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
@@ -619,8 +669,15 @@ pub struct SoundApp {
     midi_take: Vec<soundcraft_playback::midi::RecordedMidi>,
     /// Recorded MIDI events of the current pass that were dropped before they got here.
     midi_take_lost: u64,
-    /// Per-track routes and the recording filter captured when this pass started.
+    /// Where the playhead of the current pass is, as noted beside the autosave.
+    midi_playhead: app::PassPlayhead,
+    /// What each record-enabled MIDI and instrument track had selected when the current pass
+    /// started (its input, the recording filter and Input Quantize), for the tracks that record
+    /// from the start to the end.
     midi_take_inputs: Vec<soundcraft_engine::io::MidiRecordInput>,
+    /// The MIDI takes of the current pass that start or end during it: a track put in or taken
+    /// out of record, or given another input.
+    midi_take_changes: app::MidiTakeChanges,
     /// The loop the transport is playing round, when it was started with one.
     play_loop: Option<Range>,
     /// Input this take lost to a slow disk, as last reported (ms).
@@ -628,6 +685,22 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// Stands in for opening the audio input and making the take files at the next Record.
+    #[cfg(test)]
+    arm_in_test: Option<ArmInTest>,
+    /// The last Stop couldn't read a take back, and its status says what becomes of it.
+    take_unread: bool,
+    /// The status Stop (or the failure that ended the recording) left about that take: a later fault
+    /// is said after it, replacing what an earlier one said there. Cleared with `take_unread`.
+    take_notice: Option<String>,
+    /// The recording that ended with `take_unread` ended since the input was last checked: a fault of
+    /// its disk that the recorder reports now is that recording's, and its status already says what
+    /// becomes of the take. Cleared by the first check of the input after that.
+    take_just_ended: bool,
+    /// The plan in `take_plan` isn't known to be in an autosave: the last write of it failed.
+    take_unsaved: bool,
+    /// The pass Stop ended whose takes aren't placed yet: their files are still being finished.
+    finishing: Option<app::playback::FinishingPass>,
     pub ui: UiState,
     /// The status text of the last invalid-parameter error from a document edit command, which
     /// a session replacement should clear. A later command error, an explicit status or a
@@ -637,7 +710,7 @@ pub struct SoundApp {
     pub services: Services,
     /// Set only by a desktop host after installing an OS menu bar.
     pub native_menu_bar: bool,
-    /// Folder for crash-recovery autosaves (native apps set it).
+    /// Folder for crash-recovery autosaves (native apps set it, with [`SoundApp::set_autosave_dir`]).
     pub autosave_dir: Option<std::path::PathBuf>,
     /// Where the takes of a session never saved go without an autosave folder: made once per run, under the temporary folder.
     fallback_take_dir: Option<std::path::PathBuf>,
@@ -645,8 +718,21 @@ pub struct SoundApp {
     autosaver: Option<soundcraft_engine::autosave::Autosaver>,
     /// The document revision last handed to the autosaver (0 once that autosave is stale).
     autosaved_rev: u64,
+    /// The open session is work `session.recovery.open` brought back, not saved since.
+    recovered_by_command: bool,
     /// Unsaved work that earlier runs left in the autosave folder, offered for recovery.
     pub leftovers: Vec<soundcraft_engine::autosave::Leftover>,
+    /// Plugins an earlier run was inside when it ended unexpectedly, still to be shown.
+    pub plugin_crash_notices: Vec<soundcraft_dsp::plugin_activity::Note>,
+    /// The session that was playing through installed plugins when an earlier run ended unexpectedly, until the person
+    /// has chosen how to go on. Every installed plugin is kept switched off meanwhile.
+    pub playback_crash: Option<String>,
+    /// What was last put on record about playback: whether audio was live, the document revision and the count of
+    /// plugins let go again (see `note_playback`).
+    playback_noted: (bool, u64, u64),
+    /// Files given at launch or dropped on the window, opened once those notices were seen: a session among them may load the same
+    /// plugin and crash again.
+    pub open_after_crash_notice: Vec<std::path::PathBuf>,
     /// The document revision last autosaved after a caught panic.
     panic_rev: u64,
     /// Folder for user plugin presets (native apps set it).
@@ -788,6 +874,8 @@ pub struct SoundApp {
     shown_plugin_windows: Vec<(TrackId, usize)>,
     /// `Engine::state_generation_count` as of the last session handed to the player.
     last_gen_count: u64,
+    /// The player was last given the session with this many crashed plugins switched on again.
+    last_releases: u64,
     fonts_ready: bool,
     fonts_installed: bool,
     /// Whether the system fonts are loaded next to the bundled ones; set before the first frame.
@@ -813,6 +901,8 @@ pub struct SoundApp {
     /// When Record last found nothing to record on, and why: the Record buttons show it for a moment.
     record_hint: Option<(f64, &'static str)>,
     pub quit_requested: bool,
+    /// The quit came over the control channel, where nobody is asked to save: unsaved work stays in its autosave.
+    pub(crate) quit_keeps_work: bool,
     pub(crate) bounce_close_pending: bool,
     /// The held close was answered in Save Changes (Don't Save): it quits without asking again.
     pub(crate) bounce_close_decided: bool,
@@ -833,6 +923,12 @@ pub struct SoundApp {
     write_pass: WritePass,
     /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).
     editor_states: Vec<(TrackId, usize)>,
+    /// Plugins whose last change the session doesn't hold: their settings couldn't be read or stored. Leaving the
+    /// session asks about them.
+    unstored_plugins: Vec<(TrackId, usize)>,
+    /// The states width changes stored in each plugin slot, oldest first, each with the one it replaced (see
+    /// `update_player_session`).
+    replaced_states: std::collections::BTreeMap<(TrackId, usize), Vec<(Vec<u8>, Option<Vec<u8>>)>>,
     /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
     linked_echoes: app::LinkEchoes,
     /// Source controls updated by the panel since the last editor poll.
@@ -857,6 +953,9 @@ pub struct SoundApp {
     /// Tests stand in for an editor that shows host values: the corrections it was given.
     #[cfg(test)]
     editor_corrections: Option<Vec<(TrackId, usize, String, f32)>>,
+    /// The plugin parameters given their own value back, for tests.
+    #[cfg(test)]
+    given_own: Vec<(TrackId, usize, &'static str)>,
     pub frame_ms: f32,
     last_frame: Option<f64>,
     /// Plugin scans started from the native menu bar that have not finished (#2632).
@@ -868,8 +967,18 @@ pub struct SoundApp {
     pub video: video_track::VideoPool,
     /// The Bounce Mix in progress, rendered a slice per frame.
     pub bounce: Option<soundcraft_engine::io::Bounce>,
+    /// The Freeze in progress, rendered a slice per frame, and what it was asked for.
+    pub(crate) freeze: Option<(soundcraft_engine::freeze::FreezeJob, serde_json::Value)>,
+    /// That Freeze is rendered and being stored: the only `track.freeze` that may run beside it.
+    pub(crate) freeze_storing: bool,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
+    /// Saves writing their audio in the background.
+    pub saves: save::Saves,
+    /// The command rendering audio in the background.
+    pub work: work::Works,
+    /// The session being read in the background, to open next.
+    pub opening: opening::Opening,
     #[cfg(any(unix, windows))]
     pub media: media_catalog::MediaCatalog,
     /// Test-only: owns the process-wide palette lock while this app exists, so frames painted

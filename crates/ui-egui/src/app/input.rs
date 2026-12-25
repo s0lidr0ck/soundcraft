@@ -5,6 +5,9 @@ impl SoundApp {
     /// frame (so drags span frames like real ones), keys as press+release pairs, text at once.
     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.editor_poll_due = true;
+        // Here rather than in the player: the one that let go of them may be gone itself. Not with the editor polls, which
+        // a command can ask for in the middle of a frame: this counts the frames.
+        soundcraft_engine::release_dropped_plugins();
         self.note_host_geometry(ctx, raw);
         // Expire before injecting: a gesture that can no longer reach a UI pass must not put one
         // last copy of its events into this pass after its request was already canceled.
@@ -14,6 +17,9 @@ impl SoundApp {
         // copy appended last time before appending the still-pending batch again: otherwise a
         // single queued key press would arrive once per hidden tick and run N times on restore.
         self.remove_injected(raw);
+        if !self.synthetic_pointer_active {
+            crate::framework::hold_scripted_button(ctx, None);
+        }
         self.release_scripted_modifiers(ctx, &mut raw.events);
         self.host_keys_down = None;
         // An expired key/scroll batch was already stripped from the retained input above. A UI
@@ -77,8 +83,9 @@ impl SoundApp {
         }
         let mut injected = Vec::with_capacity(batch.len() * 2);
         for e in &batch {
-            if let egui::Event::PointerButton { pressed: true, modifiers, .. } = e {
+            if let egui::Event::PointerButton { pressed: true, modifiers, button, .. } = e {
                 self.synthetic_pointer_active = true;
+                crate::framework::hold_scripted_button(ctx, Some(*button));
                 self.synthetic_modifiers = Some(*modifiers).filter(egui::Modifiers::any);
             }
             if let egui::Event::PointerButton { pos, .. } | egui::Event::PointerMoved(pos) = e {
@@ -165,7 +172,8 @@ impl SoundApp {
         for (file, pos) in std::mem::take(&mut self.pending_drops) {
             // As before, one dropped audio file goes to the window or track under the pointer;
             // the rest are left to the shell.
-            let claim = !claimed && sampler_window::is_audio_name(file.path());
+            // While a session is being opened, all of them are: they wait for it.
+            let claim = !claimed && !self.opening.pending() && sampler_window::is_audio_name(file.path());
             let sampler = self.drop_track_in_front(pos).filter(|_| claim);
             // A response is read from its path, so a browser's drop (bytes, no path) is the shell's.
             // Where an IR Reverb window and a sampler target are both under the pointer, the one

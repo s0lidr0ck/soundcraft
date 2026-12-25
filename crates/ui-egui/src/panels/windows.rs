@@ -87,7 +87,8 @@ pub(super) fn win(ctx: &egui::Context, open: &mut bool, title: &str, size: egui:
     }
     // The title is translated for display, but the id keeps the English source so a language
     // switch does not move or resize the window.
-    egui::Window::new(crate::localization::text(title)).id(egui::Id::unique(title)).open(open).default_size(size).show(ctx, body);
+    let shown = egui::Window::new(crate::localization::text(title)).id(egui::Id::unique(title)).open(open).default_size(size).show(ctx, body);
+    super::escape::window(ctx, &shown, open);
 }
 
 fn automation(app: &mut SoundApp, ctx: &egui::Context) {
@@ -164,7 +165,8 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
             ui.label(crate::localized_format!("Audio load: {} of {:.1} ms", load_pct(load.average), load.buffer_ms));
             let overload = load.peak > 1.0 || load.late > 0;
             let peak = if load.peak.is_finite() { load.peak.clamp(0.0, 1.0) } else { 0.0 };
-            let mut bar = egui::ProgressBar::new(peak).text(crate::localized_format!("peak {}", load_pct(load.peak)));
+            let peak_text = crate::localized_format!("peak {}", load_pct(load.peak));
+            let mut bar = egui::ProgressBar::new(peak).text(egui::RichText::new(peak_text).color(t.text));
             if overload {
                 bar = bar.fill(t.meter_red);
             }
@@ -220,19 +222,29 @@ fn active_plugin_instances(session: &soundcraft_model::Session) -> usize {
 fn task_manager(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_task_manager;
     win(ctx, &mut open, "Task Manager", vec2(320.0, 120.0), |ui| {
-        match &app.bounce {
-            Some(b) => {
+        match (&app.bounce, &app.freeze, app.work.progress()) {
+            (_, Some((job, _)), _) => {
+                ui.label(crate::localized_format!("Freezing {name}", name = job.track_name()));
+                ui.add(egui::ProgressBar::new(job.progress()));
+            }
+            (Some(b), None, _) => {
                 ui.label(crate::localized_format!("Bouncing {} ({:.0}%)", b.path().display(), b.progress() * 100.0));
                 ui.add(egui::ProgressBar::new(b.progress()));
             }
-            None => {
+            (None, None, Some((name, progress))) => {
+                ui.label(format!("{name} ({:.0}%)", progress * 100.0));
+                ui.add(egui::ProgressBar::new(progress));
+            }
+            (None, None, None) => {
                 ui.label(crate::localization::text("No background tasks are running."));
             }
         }
         ui.label(
-            egui::RichText::new(crate::localization::text("Renders and AudioSuite processes run to completion before returning."))
-                .small()
-                .color(Tokens::current().text_dim),
+            egui::RichText::new(crate::localization::text(
+                "Bounce Mix, Consolidate and AudioSuite show their progress. Other renders finish before the window answers again.",
+            ))
+            .small()
+            .color(Tokens::current().text_dim),
         );
     });
     app.ui.show_task_manager = open;
@@ -355,15 +367,7 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
         if let Some(p) = clicked
             && let Some(cid) = crate::midi_editor::target_clip(app)
         {
-            // Step input: add the note at the insertion point (relative to the clip) and advance.
-            let s = app.engine.session();
-            let (clip_start, at) = (s.find_clip(cid).map_or(0, |(_, c)| c.start), s.edit.selection.start);
-            let rel = s.tempo.samples_to_ticks(at, s.sample_rate) - s.tempo.samples_to_ticks(clip_start, s.sample_rate);
-            let len = soundcraft_time::TICKS_PER_QUARTER / 2;
-            let _ = app.run("midi.note_add", json!({"clip": cid.0, "pitch": p, "start_ticks": rel.max(0), "length_ticks": len}));
-            let s = app.engine.session();
-            let next = s.tempo.tick_to_samples(s.tempo.samples_to_ticks(at, s.sample_rate) + len, s.sample_rate);
-            let _ = app.run("transport.locate", json!({"at": next}));
+            step_input(app, cid, p);
         }
         ui.label(
             egui::RichText::new(crate::localization::text("Click keys to step-enter notes into the selected MIDI clip at the insertion point."))
@@ -373,12 +377,25 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.show_midi_keyboard = open;
 }
 
+/// Step input from the MIDI keyboard: add note `pitch` to clip `cid` at the insertion point and move
+/// the insertion past it, as an edit of the insertion (during a record pass recording goes on).
+pub(crate) fn step_input(app: &mut SoundApp, cid: soundcraft_model::ClipId, pitch: u8) {
+    let s = app.engine.session();
+    let (clip_start, at) = (s.find_clip(cid).map_or(0, |(_, c)| c.start), s.edit.selection.start);
+    let rel = s.tempo.samples_to_ticks(at, s.sample_rate) - s.tempo.samples_to_ticks(clip_start, s.sample_rate);
+    let len = soundcraft_time::TICKS_PER_QUARTER / 2;
+    let _ = app.run("midi.note_add", json!({"clip": cid.0, "pitch": pitch, "start_ticks": rel.max(0), "length_ticks": len}));
+    let s = app.engine.session();
+    let next = s.tempo.tick_to_samples(s.tempo.samples_to_ticks(at, s.sample_rate) + len, s.sample_rate);
+    let _ = app.run("transport.locate", json!({"at": next, "cue": true}));
+}
+
 fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_workspace;
     if !open {
         return;
     }
-    egui::Window::new(crate::localization::text("Workspace"))
+    let shown = egui::Window::new(crate::localization::text("Workspace"))
         .id(egui::Id::unique("Workspace"))
         .open(&mut open)
         .default_size(vec2(460.0, 420.0))
@@ -433,6 +450,7 @@ fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
                 egui::RichText::new(crate::localization::text("Double-click to import audio/MIDI at the insertion point or open a session.")).small(),
             );
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_workspace = open;
 }
 
@@ -666,6 +684,39 @@ fn number_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<u32>
         }
     });
     combo.response.accessible_name(crate::localization::text(name));
+}
+
+/// The memory all files played from disk share (`setup.disk_cache`), and what they use now.
+/// Unlike the device choices above it applies at once.
+fn disk_cache_row(app: &mut SoundApp, ui: &mut egui::Ui) {
+    const MB: u64 = 1 << 20;
+    let size = |mb: u64| {
+        if mb.is_multiple_of(1024) { crate::localized_format!("{n} GB", n = mb / 1024) } else { crate::localized_format!("{n} MB", n = mb) }
+    };
+    let now = soundcraft_mix::stream_cache_limit() / MB;
+    let mut limit = now;
+    let name = crate::localization::text("Memory for files played from disk");
+    ui.horizontal(|ui| {
+        ui.label(name);
+        let combo = egui::ComboBox::from_id_salt("disk_cache").width(90.0).selected_text(size(now)).show_ui(ui, |ui| {
+            for mb in [256, 512, 1024, 2048, 4096, 8192, 16384, 32768] {
+                ui.selectable_value(&mut limit, mb, size(mb));
+            }
+        });
+        combo.response.accessible_name(name);
+        let used = soundcraft_mix::stream_cache_used().div_ceil(MB);
+        ui.label(crate::localized_format!("{n} MB in use", n = used));
+    });
+    if limit != now {
+        match app.run("setup.disk_cache", json!({"limit_mb": limit})) {
+            Ok(r) => {
+                if r["saved"] != true {
+                    app.ui.status = crate::localization::text("The memory limit applies until SoundCraft closes. It could not be saved.").to_string();
+                }
+            }
+            Err(e) => app.ui.status = e,
+        }
+    }
 }
 
 /// What a MIDI message is, for the "last received" readout.
@@ -924,6 +975,9 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         let mut dc = app.engine.session().edit.delay_compensation;
         if crate::widgets::checkbox(ui, &mut dc, crate::localization::text("Delay compensation")).changed() {
             let _ = app.run("options.delay_compensation", json!({"value": dc}));
+        }
+        if cfg!(not(target_arch = "wasm32")) {
+            disk_cache_row(app, ui);
         }
         if ui.button(crate::localization::text("Reconnect audio device")).clicked() {
             app.reconnect_audio();

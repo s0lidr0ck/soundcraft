@@ -42,8 +42,8 @@
 //! [`Plugin::open_editor`] opens it directly; [`Plugin::editor`] returns a handle usable on the
 //! registered UI thread while the instance processes on the audio thread (VST3's own threading
 //! model: the controller and its views live on the UI thread). Parameter edits made in the editor
-//! (`IComponentHandler::performEdit`) are reported by the handle's `idle` so the host can write
-//! them into the session. The host creates `IMessage`/`IAttributeList` objects for the plugin
+//! (`IComponentHandler::performEdit`) are passed on to the processor with the next block, and
+//! reported by the handle's `idle` so the host can write them into the session. The host creates `IMessage`/`IAttributeList` objects for the plugin
 //! and proxies the component and controller connection points: their `notify` calls queue on the
 //! sender's side and are delivered on the registered UI thread, so a processor posting every
 //! block never runs controller work on the audio thread.
@@ -76,6 +76,9 @@ use std::path::{Path, PathBuf};
 
 /// Prefix of every hosted-VST3 plugin id.
 pub const ID_PREFIX: &str = "vst3:";
+
+/// The format's name in plugin activity notes.
+pub const FORMAT: &str = "VST3";
 
 /// The factory class category of audio processors (the only classes SoundCraft lists).
 pub const AUDIO_MODULE_CLASS: &str = "Audio Module Class";
@@ -202,15 +205,18 @@ mod api {
     pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         registry::plugin_info(id)
     }
+    pub fn held_name(id: &str) -> Option<String> {
+        registry::held_name(id)
+    }
     pub fn mono_to_stereo(id: &str) -> bool {
         registry::mono_to_stereo(id)
     }
     pub fn release_dropped() {
-        ffi::release_dropped();
+        ffi::release_dropped(ffi::Release::Frame);
     }
     pub fn shutdown() {
         crate::isolated::stop_helpers();
-        ffi::release_dropped();
+        ffi::release_dropped(ffi::Release::All);
         ffi::exit_modules();
     }
     pub fn register_ui_thread() {
@@ -281,6 +287,9 @@ mod api {
         Err(Vst3Error::Unsupported)
     }
     pub fn plugin_info(_id: &str) -> Option<&'static PluginInfo> {
+        None
+    }
+    pub fn held_name(_id: &str) -> Option<String> {
         None
     }
     pub fn mono_to_stereo(_id: &str) -> bool {
@@ -454,9 +463,10 @@ pub fn shutdown() {
     api::shutdown()
 }
 
-/// Lets go of the plugins that were dropped on another thread than the UI thread that made them:
-/// VST3 wants that done there, so they wait for this. Call it on the UI thread now and then (a
-/// no-op elsewhere); making a plugin there and [`shutdown`] do it too.
+/// Lets go of the plugins that were dropped: on another thread than the UI thread that made them (VST3 wants that done
+/// there), or on the UI thread since the call before last (their own windows may still have had messages on the way).
+/// Call it on the UI thread once per frame (a no-op elsewhere). Making a plugin there and [`shutdown`] do it too. A
+/// program that never calls it has no window, and there a plugin dropped on the UI thread goes at once.
 pub fn release_dropped() {
     api::release_dropped();
 }
@@ -495,6 +505,12 @@ pub fn create(id: &str) -> Option<Box<dyn Plugin>> {
 /// to read its parameters; the result is cached (and leaked, see the crate docs).
 pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     api::plugin_info(id)
+}
+
+/// The name of this plugin while it is kept switched off because an earlier run ended inside it
+/// (`soundcraft_dsp::plugin_activity::hold`).
+pub fn held_name(id: &str) -> Option<String> {
+    api::held_name(id)
 }
 
 /// Whether a `vst3:<class id>` plugin turns a mono input into a stereo output. Learned with its

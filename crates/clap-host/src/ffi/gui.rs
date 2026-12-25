@@ -7,6 +7,7 @@ use super::{
 };
 #[cfg(all(unix, not(target_os = "macos")))]
 use super::{clap_plugin_posix_fd_support, clap_plugin_timer_support};
+use soundcraft_dsp::plugin_activity::{Action, note};
 
 // ---- editor (clap.gui) ---------------------------------------------------------------------
 
@@ -61,6 +62,8 @@ pub(super) struct GuiInner {
     /// The editor was closed while the plugin was inside a call negotiating a user resize: its
     /// GUI is destroyed once that call returns (by the next `idle`).
     pub(super) closing: bool,
+    /// The plugin's name, for the note that its editor is being freed.
+    pub(super) title: String,
     /// The plugin's `clap.timer-support` and `clap.posix-fd-support` (null without them).
     #[cfg(all(unix, not(target_os = "macos")))]
     pub(super) timer: *const clap_plugin_timer_support,
@@ -95,6 +98,7 @@ impl Default for GuiLink {
                 window: None,
                 sizer: None,
                 closing: false,
+                title: String::new(),
                 #[cfg(all(unix, not(target_os = "macos")))]
                 timer: std::ptr::null(),
                 #[cfg(all(unix, not(target_os = "macos")))]
@@ -134,6 +138,7 @@ impl GuiLink {
             return Err("plugin editors must be opened on the main thread".into());
         }
         let mut g = self.lock();
+        g.title = title.to_owned();
         if g.closing {
             GuiLink::close_gui(&mut g);
             if g.closing {
@@ -291,6 +296,7 @@ impl GuiLink {
     }
 
     fn destroy(g: &mut GuiInner) {
+        let _activity = g.created.then(|| note(crate::FORMAT, &g.title, Action::CloseWindow));
         g.closing = false;
         // No more user resizes reach the plugin once its GUI is going.
         if let Some(s) = g.sizer.take() {
@@ -356,7 +362,8 @@ impl GuiLink {
     /// Main-thread housekeeping: runs a requested `on_main_thread`, restarts a plugin that asked
     /// for it (its new latency counts from there), follows the plugin's
     /// show/hide/closed requests, and returns the parameter edits reported since the last call.
-    pub fn idle(&self) -> Vec<(u32, f64)> {
+    /// `plugin` is the name a crash in it is noted under.
+    pub fn idle(&self, plugin: &str) -> Vec<(u32, f64)> {
         if !on_main_thread() {
             return Vec::new();
         }
@@ -367,6 +374,7 @@ impl GuiLink {
         if self.host.callback.swap(false, Ordering::Relaxed) {
             // SAFETY: `plugin` is valid while `alive`; we copy its vtable struct.
             if let Some(f) = unsafe { (*g.plugin).on_main_thread } {
+                let _activity = note(crate::FORMAT, plugin, Action::Callback);
                 // SAFETY: live plugin, main thread, requested via `request_callback`.
                 unsafe { f(g.plugin) };
             }
@@ -375,7 +383,7 @@ impl GuiLink {
         // the main thread.
         unsafe { super::activation::service_restart(g.plugin, g.ports, g.latency, &self.host) };
         #[cfg(all(unix, not(target_os = "macos")))]
-        self.dispatch(&g);
+        self.dispatch(&g, plugin);
         if g.closing {
             GuiLink::close_gui(&mut g);
         } else if g.created {
@@ -546,15 +554,19 @@ impl GuiLink {
     /// Calls the plugin back for its ready descriptors and due timers (main thread, under the
     /// lock, plugin alive). One unregistered earlier in the same pass is skipped.
     #[cfg(all(unix, not(target_os = "macos")))]
-    fn dispatch(&self, g: &GuiInner) {
+    fn dispatch(&self, g: &GuiInner, plugin: &str) {
         if !g.alive {
             return;
         }
         let rl = &self.host.run_loop;
+        // With its window open these mostly drive the window, which opens only when somebody opens it.
+        let activity = |due: bool| (due && !g.created).then(|| note(crate::FORMAT, plugin, Action::Callback));
         // SAFETY: null or the plugin's static extension vtables, valid while `alive`.
         let (timer, fd) = unsafe { (g.timer.as_ref().and_then(|t| t.on_timer), g.fd.as_ref().and_then(|f| f.on_fd)) };
         if let Some(on_fd) = fd {
-            for (d, flags) in rl.ready() {
+            let ready = rl.ready();
+            let _activity = activity(!ready.is_empty());
+            for (d, flags) in ready {
                 if rl.has_fd(d) {
                     // SAFETY: live plugin, main thread, a descriptor it registered.
                     unsafe { on_fd(g.plugin, d, flags) };
@@ -562,7 +574,9 @@ impl GuiLink {
             }
         }
         if let Some(on_timer) = timer {
-            for id in rl.due(std::time::Instant::now()) {
+            let due = rl.due(std::time::Instant::now());
+            let _activity = activity(!due.is_empty());
+            for id in due {
                 if rl.has_timer(id) {
                     // SAFETY: live plugin, main thread, a timer it registered.
                     unsafe { on_timer(g.plugin, id) };
@@ -636,7 +650,7 @@ mod tests {
             // The drop let go of the link's lock and waits for the sizer's, which this thread holds.
             let _ = reached.recv();
             link.close();
-            let _ = link.idle();
+            let _ = link.idle("Fake");
         }
         true
     }
@@ -724,9 +738,9 @@ mod tests {
                 sizer.user_resized(500.0, 350.0, |_, _| {});
                 assert_eq!(DESTROYS_IN_ADJUST.load(Ordering::Relaxed), 0, "the GUI was destroyed under adjust_size");
                 assert!(!link.is_open(), "a closed editor still reads as open");
-                link.idle();
+                link.idle("Fake");
                 assert_eq!(DESTROYS.load(Ordering::Relaxed), 1, "the deferred close never destroyed the GUI");
-                link.idle();
+                link.idle("Fake");
                 assert_eq!(DESTROYS.load(Ordering::Relaxed), 1, "the GUI was destroyed twice");
             })
             .expect("spawn")

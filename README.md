@@ -187,7 +187,8 @@ field you click. A new row starts with its count focused and selected; Enter cre
    SoundCraft creates instrument tracks with built-in synths. Play the session to check the sound.
 2. To capture a synth's release or an effect tail, use the **Selector** tool in the Edit window to
    drag a time selection from the start to a point past the last note, leaving enough time for the
-   sound to decay. Without a time selection, the bounce ends with the session content.
+   sound to decay. Without a time selection, the bounce ends with the last clip or, if it is later,
+   the last note.
 3. Choose **File › Bounce Mix…**, choose the output file with **Browse…**, then check that the format
    is **WAV** and click **Bounce**.
 
@@ -262,10 +263,11 @@ variables, man pages and completions), [`docs/control-protocol.md`](docs/control
 one's parameters and details, as JSON).
 
 Open **SoundCraft › Session Audio Health** to check loaded audio availability, sample-rate
-mismatches and clip source bounds across all playlists, including alternate takes. The report
-offers a refresh button and suggests how to resolve each issue. Scripts can obtain the same JSON
-report with `soundcraft-cli run --demo --cmd 'session.audio_health={}'`. This checks loaded media,
-not files on disk, signal levels, plugins or routing.
+mismatches, clip source bounds and clips whose track plays only some of their channels, across all
+playlists, including alternate takes. The report offers a refresh button and suggests how to
+resolve each issue. Scripts can obtain the same JSON report with
+`soundcraft-cli run --demo --cmd 'session.audio_health={}'`. This checks loaded media, not files on
+disk, signal levels, plugins or routing.
 
 ## How it's built
 
@@ -313,7 +315,8 @@ and our effort estimates are in [`ROADMAP.md`](ROADMAP.md); the full assessment 
 [`docs/target-app-parity.md`](docs/target-app-parity.md), the ranked list of what's missing in
 [`docs/gaps.md`](docs/gaps.md), and the menu-by-menu comparison in
 [`docs/parity-checklist.md`](docs/parity-checklist.md). Bug reports and wish lists are
-very welcome, in the issues or on Discord.
+very welcome, in the issues or on Discord. To help test recording, follow the steps in
+[`docs/recording-tests.md`](docs/recording-tests.md).
 
 ## Downloads
 

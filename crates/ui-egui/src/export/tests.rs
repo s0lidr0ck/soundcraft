@@ -99,7 +99,7 @@ fn captured_insert_and_instrument_bytes_reach_saved_copy_without_editing_origina
     let dir = Folder::new();
     let (app, track) = fixture();
     let before = Before::new(&app);
-    let mut copy = detached_engine(&app.engine, capture(track));
+    let mut copy = detached_engine(&app.engine, capture(track), |_, _, _| false);
     check_states(&copy, track);
     let path = dir.path("Copy.scraft");
     copy.execute("session.save_copy", &json!({"path":path})).unwrap();
@@ -115,7 +115,7 @@ fn skipped_captures_keep_saved_state_and_apply_valid_overlays() {
     let mut states = vec![(track, 0, vec![0; soundcraft_model::b64::MAX_DECODED_BYTES + 1])];
     states.push((TrackId(u64::MAX), 0, b"stale".to_vec()));
     states.push((track, soundcraft_mix::INSTRUMENT_SLOT, b"live instrument".to_vec()));
-    let copy = detached_engine(&app.engine, states);
+    let copy = detached_engine(&app.engine, states, |_, _, _| false);
     let tr = copy.session().track(track).unwrap();
     assert_eq!(tr.mixer.inserts[0].as_ref().unwrap().state_bytes().unwrap(), b"stored insert");
     assert_eq!(tr.instrument.as_ref().unwrap().state_bytes().unwrap(), b"live instrument");
@@ -183,7 +183,9 @@ fn detached_exports_keep_the_current_file_gateway_authority() {
 }
 #[test]
 fn document_freeze_edits_the_active_track_without_consulting_stale_export_capture() {
-    let (mut app, track) = fixture();
+    // Freeze renders the track, so it needs one with sound and only plugins that are there.
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let track = app.engine.session().tracks.iter().find(|t| t.name == "Kick").unwrap().id;
     app.captured_states_for_test = Some(vec![(TrackId(u64::MAX), 0, b"stale export state".to_vec())]);
     let original = app.engine.session_arc();
     let revision = app.engine.revision;
@@ -193,7 +195,7 @@ fn document_freeze_edits_the_active_track_without_consulting_stale_export_captur
     assert!(app.engine.revision > revision);
     assert!(app.engine.undo());
     assert!(!app.engine.session().track(track).unwrap().frozen);
-    assert_eq!(app.engine.session().track(track).unwrap().mixer.inserts[0].as_ref().unwrap().state_bytes().unwrap(), b"stored insert");
+    assert_eq!(app.engine.session().track(track), original.track(track));
 }
 
 #[test]
@@ -236,6 +238,27 @@ fn direct_save_copy_routes_injected_capture_only_into_the_saved_document() {
     soundcraft_engine::io::open_session(&mut reopened, path.to_str().unwrap()).unwrap();
     check_states(&reopened, track);
     before.check(&app);
+}
+/// A copy that couldn't take a linked file along says so, though it is written from a session of its own.
+#[test]
+fn save_copy_says_which_linked_file_it_left_out() {
+    let dir = Folder::new();
+    let file = dir.path("away.wav");
+    let tone = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 48_000]] };
+    std::fs::write(&file, craft_audio::encode(&tone, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+    let (mut app, _) = fixture();
+    app.run("file.import_audio", json!({"paths": [file.to_string_lossy()], "link": true})).unwrap();
+    // The link names another network share, which the saved copy can't open, and its file has lost its end.
+    let share = r"\\studio-nas\loops\away.wav";
+    let disk = soundcraft_mix::open_streamed(&file, 48_000, 0).unwrap().expect("a WAV plays from disk");
+    let s = app.engine.session_mut();
+    let src = s.sources.iter_mut().find(|src| src.reference.external).unwrap();
+    src.path = share.into();
+    let id = src.id;
+    s.pool.insert(id, disk);
+    std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(1 << 10).unwrap();
+    app.run("session.save_copy", json!({"path": dir.path("Copy/Song.scraft")})).unwrap();
+    assert!(app.ui.status.starts_with(share), "{}", app.ui.status);
 }
 #[test]
 fn stale_capture_does_not_prevent_direct_and_modal_bounces() {
@@ -548,4 +571,17 @@ fn a_later_command_supersedes_an_insert_edit_drained_by_a_refused_export() {
     assert_eq!(gain(&app.export_engine()), -12.0);
     app.apply_editor_edits();
     assert_eq!(gain(&app.engine), -12.0);
+}
+
+/// A knob turned in a plug-in's window just before a copy was saved still waits for the open session: leaving asks.
+#[test]
+fn leaving_asks_about_an_insert_edit_an_export_holds_back() {
+    let (mut app, track) = fixture();
+    app.engine.execute("mix.insert", &json!({"track": track.0, "slot": 0, "plugin": "gain"})).unwrap();
+    app.engine.mark_clean();
+    let mut reports = vec![(track, 0, "gain".into(), -6.0)];
+    app.editor_poll_fixture = Some(Box::new(move |_| (std::mem::take(&mut reports), vec![], vec![])));
+    assert!(app.run("session.save_copy", json!({})).is_err());
+    assert!(!app.engine.is_dirty(), "the open session doesn't have the edit yet");
+    assert!(crate::dialogs::ask_to_save(&mut app, "session.new", &json!({})));
 }

@@ -14,12 +14,14 @@
 //! Audio is planar `f32`: `io[channel][frame]`.
 
 pub mod biquad;
+pub mod follow;
 pub mod meter;
 pub mod offline;
 mod osc;
 pub mod pan;
 mod params;
 pub mod pitch_detect;
+pub mod plugin_activity;
 pub mod plugins;
 pub mod spectrum;
 mod util;
@@ -282,6 +284,12 @@ pub trait Plugin: Send {
     /// Called before `prepare`; plugins are realtime until told otherwise.
     fn set_offline(&mut self, _offline: bool) {}
     fn reset(&mut self);
+    /// Called instead of `reset` before the first block after some that went past the plugin (a
+    /// bypass): what it holds of the sound is old. A compressor or gate keeps the gain it holds, so
+    /// it does not come back wide open.
+    fn resume(&mut self) {
+        self.reset();
+    }
     /// Sets a parameter (clamped into range; NaN becomes the default).
     /// Returns `false` if the ID is unknown or the setter refuses the target.
     /// Acceptance does not mean later processing has consumed the target.
@@ -290,6 +298,16 @@ pub trait Plugin: Send {
     /// Synchronous setters (including Audio Units) have no host queue to drain.
     fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
         if self.set_param(id, value) { ParamAdmission::Accepted } else { ParamAdmission::Rejected }
+    }
+    /// Whether the plugin has every value given to `set_param`: a hosted one gets them with the
+    /// next block it processes. Called on the audio thread.
+    fn has_params_set(&self) -> bool {
+        true
+    }
+    /// Whether a MIDI controller moved the parameter at `index` of [`PluginInfo::params`] since
+    /// `set_param` or a state last gave it a value. Called on the audio thread.
+    fn moved_by_midi(&self, _index: usize) -> bool {
+        false
     }
     fn param(&self, id: &str) -> Option<f32>;
     /// The plugin's own text for a parameter value (SoundCraft units); `None` means format it
@@ -404,6 +422,10 @@ pub trait PluginEditor: Send {
     /// returns parameter edits made in the editor as `(param id, value)` in SoundCraft units (ids
     /// and ranges of [`PluginInfo::params`]).
     fn idle(&mut self) -> Vec<(String, f32)>;
+    /// Hands the plugin's processor the edits from [`Self::idle`] that count as made by the user, for a
+    /// format whose editor only tells the host about them (VST3). [`Self::idle`] also returns what
+    /// plugins report while they load, which must not replace the values the session holds.
+    fn play_edits(&mut self, _edits: &[(String, f32)]) {}
     /// True once after the plugin said its state changed in a way its parameters don't show
     /// (CLAP `state.mark_dirty`), so the session stores the new state.
     fn state_changed(&mut self) -> bool {
@@ -416,6 +438,21 @@ pub trait PluginEditor: Send {
     /// processing instance's values (CLAP) can't be told a value from here.
     fn shows_host_values(&self) -> bool {
         false
+    }
+    /// Whether edits reach [`Self::idle`] only with the next processed block (CLAP), which can be long
+    /// after they were made, and after the editor closed, while nothing plays.
+    fn edits_come_with_a_block(&self) -> bool {
+        false
+    }
+    /// Where [`Self::edits_come_with_a_block`]: whether a block has run since the plugin was loaded,
+    /// playing or for a monitored input.
+    fn has_run(&self) -> bool {
+        true
+    }
+    /// Where [`Self::edits_come_with_a_block`]: every parameter's current value on the live instance,
+    /// as `(param id, value)` in SoundCraft units. Main thread only; empty when it can't be read.
+    fn values(&self) -> Vec<(String, f32)> {
+        Vec::new()
     }
     /// The plugin's own text for a parameter value (SoundCraft units) when SoundCraft's
     /// [`ParamInfo::format`] would be wrong for it. Main thread only; `None` means "format it

@@ -3,12 +3,12 @@ use super::{CommandSpec, always};
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::ClipContent;
+use soundcraft_model::{ClipContent, TrackKind};
 use std::collections::BTreeMap;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "session.audio_health", "Session Audio Health", [], None, "{}; checks all audio clips, including inactive playlists; no filesystem or signal analysis", always, report),
+        cmd!(query "session.audio_health", "Session Audio Health", [], None, "{}; checks all audio clips, including inactive playlists, and reports how sources playing from disk keep up; no filesystem or signal analysis", always, report),
     ]
 }
 
@@ -43,6 +43,12 @@ fn check_audio_clip(
     if audio.buffer.sample_rate != ctx.session_sample_rate {
         add("sample_rate_mismatch", "Loaded audio differs from the session sample rate. Reimport it to convert to the session rate.");
     }
+    if soundcraft_mix::streamed(audio).is_some_and(|st| st.playback_error() || st.read_failures() > 0) {
+        add(
+            "unreadable_audio",
+            "Reading this audio from disk has failed; part of the clip may be silent. Check the drive and the file, then open the session again.",
+        );
+    }
     let frames = soundcraft_mix::source_frames(audio);
     if audio.buffer.channels.is_empty() || frames == 0 {
         add("empty_audio", "Loaded audio has no playable frames. Reimport a valid audio file.");
@@ -50,6 +56,12 @@ fn check_audio_clip(
     }
     if soundcraft_mix::streamed(audio).is_none() && audio.buffer.channels.iter().any(|channel| channel.len() != frames) {
         add("uneven_channels", "Loaded audio channels have different lengths. Reimport a valid audio file; bounds below use the shortest channel.");
+    }
+    let (channels, width) = (audio.buffer.channels.len(), ctx.track.channels());
+    if ctx.track.kind == TrackKind::Audio && width < channels {
+        let message =
+            format!("The file has {channels} channels, but the track plays {width}. Move the clip to a wider track or change the track's width.");
+        add("channels_not_played", &message);
     }
     if !clip.stretch.is_finite() || clip.stretch <= 0.0 || clip.length <= 0 {
         add("invalid_clip", "Clip length or stretch is invalid. Replace this clip.");
@@ -87,10 +99,27 @@ fn report(e: &mut Engine, _: &Value) -> Result<Value> {
             }
         }
     }
-    Ok(json!({"audio_clips": clips, "active_audio_end_samples": active_end,
+    let mut streams: Vec<_> = s.sources.iter().filter_map(|x| soundcraft_mix::streamed(s.pool.get(x.id)?)).collect();
+    let streamed_sources = streams.len();
+    // Sources of one file share a stream: count what it holds and missed once.
+    streams.sort_by_key(std::sync::Arc::as_ptr);
+    streams.dedup_by(|a, b| std::sync::Arc::ptr_eq(a, b));
+    let block_bytes = soundcraft_mix::STREAM_BLOCK * size_of::<f32>();
+    let streaming = json!({
+        "streamed_sources": streamed_sources,
+        "underrun_samples": streams.iter().map(|st| st.misses()).sum::<u64>(),
+        // Missed while files were being opened or closed, in any session since the app started.
+        "app_underrun_samples": soundcraft_mix::registry_misses(),
+        "read_failures": streams.iter().map(|st| st.read_failures()).sum::<u64>(),
+        "playback_errors": streams.iter().filter(|st| st.playback_error()).count(),
+        "cache_bytes": streams.iter().map(|st| st.cached_bytes()).sum::<usize>(),
+        "cache_limit_bytes": streams.iter().map(|st| soundcraft_mix::STREAM_CACHE_BLOCKS * block_bytes * st.channels()).sum::<usize>(),
+        "overview_bytes": streams.iter().map(|st| st.overview_bytes()).sum::<usize>(),
+    });
+    Ok(json!({"audio_clips": clips, "streaming": streaming, "active_audio_end_samples": active_end,
         "active_audio_end_seconds": (s.sample_rate.hz() != 0).then(|| active_end as f64 / f64::from(s.sample_rate.hz())),
         "issue_count": issues.len(), "healthy": issues.is_empty(), "issues": issues,
-        "scope": "All playlists; loaded audio availability and clip bounds only. Does not check files on disk, signal levels, plugins or routing."}))
+        "scope": "All playlists; loaded audio availability, clip bounds and track widths only. Does not check files on disk, signal levels, plugins or routing."}))
 }
 
 #[cfg(test)]
@@ -184,5 +213,30 @@ mod tests {
         let r = check(&mut e);
         assert!(r["active_audio_end_seconds"].is_null());
         assert_eq!(r["issues"][0]["code"], "invalid_sample_rate");
+    }
+
+    /// #3302: such clips stay as they are (a session from before the check opens and plays the same), so the report
+    /// has to name them, on every playlist.
+    #[test]
+    fn names_clips_whose_track_plays_fewer_channels() {
+        use soundcraft_model::{ChannelFormat, FileFormat, Session, TrackKind};
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("FX"));
+        for (name, channels) in [("Wide", 2), ("Narrow", 1)] {
+            let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 100]; channels] };
+            let src = crate::io::add_source(&mut s, name, buf, None, FileFormat::Wav);
+            let mut take = soundcraft_model::Playlist::new(name);
+            take.clips.push(Clip::audio(s.new_clip_id(), name, src, 0, 0, 100));
+            s.track_mut(t).unwrap().playlists.push(take);
+        }
+        let mut e = Engine::new(s);
+        assert_eq!(check(&mut e)["healthy"], true, "a mono clip on a stereo track loses nothing");
+        e.execute("track.change_width", &json!({"tracks": [t.0], "format": "mono"})).unwrap();
+        let r = check(&mut e);
+        assert_eq!(r["issue_count"], 1, "{r}");
+        let issue = &r["issues"][0];
+        assert_eq!((&issue["code"], &issue["clip"], &issue["active"]), (&json!("channels_not_played"), &json!("Wide"), &json!(false)));
+        let message = issue["message"].as_str().unwrap();
+        assert!(message.contains("2 channels") && message.contains("plays 1"), "both widths are named: {message}");
     }
 }

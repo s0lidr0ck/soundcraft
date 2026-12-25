@@ -10,7 +10,7 @@ use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, p
 use serde_json::json;
 use soundcraft_model::{AutoParam, ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
-mod drop_notice;
+pub(crate) mod drop_notice;
 mod insert_drag;
 mod instrument_drag;
 mod modifiers;
@@ -24,11 +24,14 @@ mod slots;
 
 pub(crate) use output::{output_window, toggle_output_window};
 pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, pick_instrument, scanning_text};
+pub(crate) use plugin_menu::{held_name, held_text};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
 pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{input_name, route_name, route_popup};
 #[cfg(test)]
 use sends::dragged_send_db;
+#[cfg(test)]
+pub(crate) use sends::move_send_fader;
 pub(crate) use sends::{Readout, editable_readout, parse_db, parse_pan};
 pub(crate) use sends::{announce_send_pre_fader_changes, send_slot, send_window, sync_rename_draft};
 pub(crate) use slots::{finish_bypass_gesture, full_name, gesture_holds_merge, insert_slot, instrument_slot, shown_name};
@@ -1344,7 +1347,19 @@ fn displayed_volume_db(track: &Track, position: i64, overrides_automation: bool)
 }
 
 fn fader_is_grabbed(app: &SoundApp, id: TrackId) -> bool {
-    matches!(app.gesture, Some(crate::Gesture::Fader { track, .. }) if track == id)
+    let Some(crate::Gesture::Fader { track, .. }) = app.gesture else { return false };
+    track == id || ridden_members(app, track, None).any(|t| t.id == id)
+}
+
+/// The tracks in `lead`'s mix group whose faders (or, with `send`, whose sends in that slot) are written along when its
+/// own is ridden.
+fn ridden_members(app: &SoundApp, lead: TrackId, send: Option<usize>) -> impl Iterator<Item = &Track> {
+    use soundcraft_model::AutomationMode as M;
+    let s = app.engine.session();
+    soundcraft_engine::cmd::group_members(s, lead, send)
+        .into_iter()
+        .filter_map(|id| s.track(id))
+        .filter(|t| matches!(t.mixer.automation_mode, M::Touch | M::Latch | M::TouchLatch))
 }
 
 /// Latch keeps writing after mouse-up, so it must keep the fader on its manual value for the
@@ -1363,9 +1378,16 @@ pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId
     )
 }
 
-/// Sample the displayed level before grabbing the fader switches it to its stored value.
+/// Sample the displayed level before grabbing the fader switches it to its stored value. The members of its group whose
+/// automation is written along move from the level they show too, also before Play: the fader may still be held then.
 pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, db: f32) {
-    commit_volume(app, id, db);
+    let (members, levels): (Vec<_>, Vec<_>) = ridden_members(app, id, None)
+        .map(|t| (t.id, json!({"track": t.id.0, "db": mixer_display_volume_db(app, t, t.id).clamp(-144.0, 12.0)})))
+        .unzip();
+    commit_volume_with(app, id, db, levels);
+    if !app.is_playing() {
+        app.stopped_volume_overrides.extend(members);
+    }
     app.gesture = Some(crate::Gesture::Fader { track: id, start_db });
 }
 
@@ -1375,9 +1397,13 @@ pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, d
 /// the target: a repeated reset on a playing Read track, whose fader goes back to the ride, then
 /// leaves the rest of the group where it is.
 pub(crate) fn commit_volume(app: &mut SoundApp, id: TrackId, db: f32) {
+    commit_volume_with(app, id, db, Vec::new());
+}
+
+fn commit_volume_with(app: &mut SoundApp, id: TrackId, db: f32, group_levels: Vec<serde_json::Value>) {
     let Some(track) = app.engine.session().track(id) else { return };
     let from = if track.mixer.volume_db == db { track.mixer.volume_db } else { mixer_display_volume_db(app, track, id) };
-    let params = json!({"track": id.0, "db": db, "group_from_db": from});
+    let params = json!({"track": id.0, "db": db, "group_from_db": from, "group_levels": group_levels});
     if app.engine.execute_merged("mix.volume", &params, &format!("fader:{}", id.0)).is_ok() && !app.is_playing() {
         app.stopped_volume_overrides.insert(id);
     }
@@ -1821,7 +1847,7 @@ mod tests {
         assert!(app.run("session.open", json!({"path": ""})).is_err());
         assert!(app.stopped_volume_overrides.contains(&id));
 
-        app.run("session.new", json!({})).unwrap();
+        app.run("session.new", json!({"replace": true})).unwrap();
         let new_id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("New"));
         assert_eq!(id, new_id, "exercise a track ID reused by the new session");
         let track = app.engine.session_mut().track_mut(new_id).unwrap();

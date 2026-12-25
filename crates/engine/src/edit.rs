@@ -5,7 +5,9 @@
 //! Placing a clip overwrites whatever is under it (like the incumbent's Slip mode); Shuffle
 //! mode also ripples later clips.
 
-use soundcraft_model::{AutoParam, AutomationLane, AutomationPoint, Clip, ClipContent, ClipId, Fade, FadeShape, Session, Track, TrackId};
+use soundcraft_model::{
+    AutoParam, AutomationLane, AutomationPoint, Clip, ClipContent, ClipId, Fade, FadeShape, Session, SourceId, Track, TrackId, TrackKind,
+};
 use soundcraft_time::{MAX_POSITION, Range, SampleRate, Samples, TempoMap};
 use std::collections::{HashMap, HashSet};
 
@@ -30,6 +32,137 @@ impl<'a> TimeCtx<'a> {
     fn ticks(&self, s: Samples) -> i64 {
         self.tempo.samples_to_ticks(s, self.sr)
     }
+    /// The sample at `ticks`, which may lie between two ticks.
+    fn sample_at(&self, ticks: f64) -> Samples {
+        let tick = ticks.floor();
+        let [from, to] = [tick, tick + 1.0].map(|t| self.tempo.tick_to_samples(t as i64, self.sr));
+        from.saturating_add(((ticks - tick) * to.saturating_sub(from) as f64).round() as Samples)
+    }
+}
+
+/// Where a clip lies in musical time: its start, counted from a point of the caller's, and its length, in ticks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TickSpan {
+    start: f64,
+    length: f64,
+}
+
+impl TickSpan {
+    /// The place of a clip that covers `range`, counted from `origin`.
+    pub fn of(s: &Session, range: Range, origin: Samples) -> TickSpan {
+        let ticks = |at| s.tempo.samples_to_ticks_f(at, s.sample_rate);
+        TickSpan { start: ticks(range.start) - ticks(origin), length: ticks(range.end) - ticks(range.start) }
+    }
+
+    /// The place of `range` at the tempos of `t`, counted from its start.
+    pub(crate) fn between(t: TimeCtx<'_>, range: Range) -> TickSpan {
+        let ticks = |at| t.tempo.samples_to_ticks_f(at, t.sr);
+        TickSpan { start: 0.0, length: ticks(range.end) - ticks(range.start) }
+    }
+
+    /// How long it is in samples from `at` on, or `length` where that is the same but for a sample of rounding.
+    pub fn length_at(self, s: &Session, at: Samples, length: Samples) -> Samples {
+        let t = TimeCtx::of(s);
+        let new = t.sample_at(t.tempo.samples_to_ticks_f(at, t.sr) + self.length).min(MAX_POSITION).saturating_sub(at);
+        if new.abs_diff(length) <= 1 { length } else { new }
+    }
+
+    /// Fits MIDI clip `c`, already moved in samples, to the tempo where it is now. Its notes are timed in ticks, so it
+    /// keeps its length in ticks: at a slower tempo its last notes would lie past its end otherwise, and not play. On a
+    /// track with a ticks timebase it also keeps its distance from `origin` in ticks, so clips that move together stay
+    /// on their bars. Clips of audio and video, and MIDI where the tempo is the same, stay as they are.
+    pub fn fit(self, s: &Session, track: TrackId, c: &mut Clip, origin: Samples) {
+        if !matches!(c.content, ClipContent::Midi { .. }) {
+            return;
+        }
+        let on_bars = s.track(track).is_some_and(|t| t.ticks_timebase);
+        let there = self.land(TimeCtx::of(s), on_bars, c.range(), origin);
+        c.start = there.start;
+        if there.len() != c.length {
+            c.length = there.len();
+            // Outside the shorter clip it marks nothing any more, as after a trim.
+            if c.sync_point >= c.length {
+                c.sync_point = 0;
+            }
+            c.clamp_fades();
+        }
+    }
+
+    /// Where [`Self::fit`] puts a MIDI clip that is at `moved` by now, on a track that counts in bars and beats
+    /// (`on_bars`) or in samples.
+    fn land(self, t: TimeCtx<'_>, on_bars: bool, moved: Range, origin: Samples) -> Range {
+        let ticks = |at| t.tempo.samples_to_ticks_f(at, t.sr);
+        // Not for a sample of rounding.
+        let unless_same = |new: Samples, old: Samples| if new.abs_diff(old) <= 1 { old } else { new };
+        // Both edges are placed the same way, so clips that touched each other still do.
+        let (from, start) = if on_bars {
+            let from = ticks(origin) + self.start;
+            (from, unless_same(t.sample_at(from), moved.start))
+        } else {
+            (ticks(moved.start), moved.start)
+        };
+        let end = unless_same(t.sample_at(from + self.length), moved.end).min(MAX_POSITION);
+        Range::new(start, start.saturating_add(end.saturating_sub(start).max(1)))
+    }
+}
+
+/// A clip of several that move together, as [`landing`] needs it: its range, whether it is MIDI and whether the track it
+/// goes to counts in bars and beats.
+#[derive(Clone, Copy, Debug)]
+pub struct Moving {
+    pub range: Range,
+    pub midi: bool,
+    pub on_bars: bool,
+}
+
+/// Where a clip lands when the clips it moves with go `delta` further. The one that starts at `origin` lands exactly
+/// there; MIDI clips fit the tempo and keep their distance from that one, as [`TickSpan::fit`] says.
+pub fn landing(t: TimeCtx<'_>, c: Moving, origin: Samples, delta: Samples) -> Range {
+    let moved = shifted(c.range, delta);
+    if !c.midi || delta == 0 {
+        return moved;
+    }
+    let ticks = |at| t.tempo.samples_to_ticks_f(at, t.sr);
+    TickSpan { start: ticks(c.range.start) - ticks(origin), ..TickSpan::between(t, c.range) }.land(t, c.on_bars, moved, origin.saturating_add(delta))
+}
+
+/// `delta` limited so that none of the `clips` lands before 0 (see [`landing`]). A `delta` of 0 changes no time.
+pub fn limited_together(t: TimeCtx<'_>, clips: &[Moving], origin: Samples, delta: Samples) -> Samples {
+    if delta == 0 {
+        return 0;
+    }
+    let ticks = |at| t.tempo.samples_to_ticks_f(at, t.sr);
+    let least = |c: &Moving| {
+        if !c.midi || !c.on_bars {
+            return c.range.start.saturating_neg();
+        }
+        let mut delta = t.sample_at(ticks(origin) - ticks(c.range.start)).saturating_sub(origin);
+        // Rounding can leave it a few samples before 0.
+        for _ in 0..16 {
+            let short = landing(t, *c, origin, delta).start.saturating_neg();
+            if short <= 0 {
+                break;
+            }
+            delta = delta.saturating_add(short);
+        }
+        delta
+    };
+    clips.iter().map(least).fold(delta, Samples::max)
+}
+
+/// The start of clip `anchor`, or of the first of the clips `ids` that can move, and `delta` as [`limited_together`]
+/// limits it for them.
+pub fn limited_move(s: &Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)], anchor: Option<ClipId>) -> (Samples, Samples) {
+    let ids: HashSet<ClipId> = ids.iter().copied().collect();
+    let mut clips = Vec::new();
+    for t in &s.tracks {
+        let on_bars = s.track(lands(dest, t.id)).is_some_and(|t| t.ticks_timebase);
+        let moving = t.clips().iter().filter(|c| ids.contains(&c.id) && !locked(c));
+        clips.extend(moving.map(|c| Moving { range: c.range(), midi: matches!(c.content, ClipContent::Midi { .. }), on_bars }));
+    }
+    let first = clips.iter().map(|c| c.range.start).min().unwrap_or(0);
+    let origin = anchor.and_then(|id| s.find_clip(id)).map_or(first, |(_, c)| c.start);
+    (origin, limited_together(TimeCtx::of(s), &clips, origin, delta))
 }
 
 /// The time `at` in samples at `from` Hz, in samples at `to` Hz, rounded as the length of converted audio is.
@@ -41,13 +174,17 @@ fn at_rate(at: Samples, from: u32, to: u32) -> Samples {
 /// [`at_rate`] for the points of a curve, `at` being the time of one. Two that fall on one sample at a lower rate, as the
 /// two of a step can, stay a sample apart. A denser curve loses points, so that none is further than that from its place.
 pub(crate) fn curve_at_rate<T>(points: &mut Vec<T>, at: impl Fn(&mut T) -> &mut Samples, from: u32, to: u32) {
-    if from == to {
-        return;
+    if from != to {
+        place_points(points, at, |t| at_rate(t, from, to));
     }
+}
+
+/// Moves each point of a curve to `place` of its time, as [`curve_at_rate`] describes.
+fn place_points<T>(points: &mut Vec<T>, at: impl Fn(&mut T) -> &mut Samples, place: impl Fn(Samples) -> Samples) {
     // Whether the last point so far is a sample after its place.
     let mut late = false;
     for mut point in std::mem::take(points) {
-        let place = at_rate(*at(&mut point), from, to);
+        let place = place(*at(&mut point));
         let taken = |points: &mut Vec<T>| points.last_mut().is_some_and(|last| *at(last) >= place);
         if late && taken(points) {
             points.pop();
@@ -56,6 +193,35 @@ pub(crate) fn curve_at_rate<T>(points: &mut Vec<T>, at: impl Fn(&mut T) -> &mut 
         *at(&mut point) = place.saturating_add(Samples::from(late)).min(MAX_POSITION);
         points.push(point);
     }
+}
+
+/// Moves the points of a curve with the notes under them, `at` being the time of one from the start of the notes: those
+/// started at `old` at the tempos of `from`, and start at `new` at the tempos of `to`. Each point keeps its distance from
+/// there in ticks, as [`TickSpan::fit`] does for a clip. Where the tempo is the same they stay as they are.
+pub(crate) fn curve_with_notes<T>(
+    points: &mut Vec<T>,
+    at: impl Fn(&mut T) -> &mut Samples,
+    (from, old): (TimeCtx<'_>, Samples),
+    (to, new): (TimeCtx<'_>, Samples),
+) {
+    let ticks = |t: TimeCtx<'_>, at| t.tempo.samples_to_ticks_f(at, t.sr);
+    let shift = ticks(to, new) - ticks(from, old);
+    place_points(points, at, |p| {
+        let there = to.sample_at(ticks(from, old.saturating_add(p)) + shift).saturating_sub(new);
+        // Not for a sample of rounding, as in `TickSpan::fit`.
+        if there.abs_diff(p) <= 1 { p } else { there }
+    });
+}
+
+/// [`curve_with_notes`] for a whole curve over a MIDI clip ([`curve_over`]), which is as long as `new` afterwards.
+pub(crate) fn curve_for_clip(s: &Session, curve: &[AutomationPoint], from: (TimeCtx<'_>, Samples), new: Range) -> Vec<AutomationPoint> {
+    let mut out = curve.to_vec();
+    curve_with_notes(&mut out, |p| &mut p.at, from, (TimeCtx::of(s), new.start));
+    let last = new.len().saturating_sub(1).max(0);
+    let end = out.last().map(|p| p.value);
+    out.retain(|p| p.at < last);
+    out.extend(end.map(|value| AutomationPoint { at: last, value }));
+    out
 }
 
 /// Drops the clips of one playlist or lane, at `from` Hz, that [`clip_at_rate`] could not give a place at `to` Hz: one
@@ -135,6 +301,16 @@ pub(crate) fn clip_at_rate(c: &mut Clip, from: u32, s: &Session) -> Samples {
     end
 }
 
+/// Move the start edge of `c` to `at`, as [`Clip::trim_start_to`] does, but keep the clip gain points that this leaves
+/// before the clip, as an end trim keeps those past its end: pulling the edge back out brings them back.
+pub(crate) fn trim_start(c: &mut Clip, at: Samples) {
+    let was = c.start;
+    let points = std::mem::take(&mut c.gain_env);
+    c.trim_start_to(at);
+    let by = c.start.saturating_sub(was);
+    c.gain_env = points.into_iter().map(|(at, db)| (at.saturating_sub(by), db)).collect();
+}
+
 /// Split `clip` at absolute position `at` (strictly inside). Returns (left, right) where right gets `new_id`.
 pub fn split_clip(clip: &Clip, at: Samples, new_id: ClipId, t: TimeCtx<'_>) -> Option<(Clip, Clip)> {
     if at <= clip.start || at >= clip.end() {
@@ -144,7 +320,7 @@ pub fn split_clip(clip: &Clip, at: Samples, new_id: ClipId, t: TimeCtx<'_>) -> O
     let mut right = clip.clone();
     right.id = new_id;
     left.trim_end_to(at);
-    right.trim_start_to(at);
+    trim_start(&mut right, at);
     left.fade_out = Fade::default();
     right.fade_in = Fade::default();
     if let (ClipContent::Midi { sequence: ls }, ClipContent::Midi { sequence: rs }) = (&mut left.content, &mut right.content) {
@@ -360,6 +536,10 @@ fn remove_range(s: &mut Session, track: TrackId, range: Range, shuffle: bool, ke
     if range.is_empty() {
         return Vec::new();
     }
+    // What comes after the range moves up to its start.
+    if shuffle && !holds_locked(s, track, range) {
+        end_held_notes(s, track, range.start, keep_locked);
+    }
     let separate = if keep_locked { separate_at } else { separate_all_at };
     separate(s, track, range.start);
     separate(s, track, range.end);
@@ -460,6 +640,11 @@ fn take_out_clips(s: &mut Session, ids: &[ClipId], shuffle: bool) -> usize {
     let mut n = 0;
     for track in s.tracks.iter().map(|t| t.id).collect::<Vec<_>>() {
         if shuffle {
+            // What comes after a clip that lifts moves up to its start.
+            let lifted = s.track(track).map(|t| t.clips().iter().filter(|c| ids.contains(&c.id) && !locked(c)).map(|c| c.start).collect::<Vec<_>>());
+            for at in lifted.unwrap_or_default() {
+                end_held_notes(s, track, at, true);
+            }
             n += lift_all(s, track, &ids, &HashSet::new()).len();
         }
         if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
@@ -481,7 +666,7 @@ pub fn copy_range(s: &Session, track: TrackId, range: Range) -> Vec<Clip> {
         let mut part = c.clone();
         if isect.start > part.start {
             let old = part.start;
-            part.trim_start_to(isect.start);
+            trim_start(&mut part, isect.start);
             rebase_midi_start(&mut part, old, t);
             part.fade_in = Fade::default();
         }
@@ -502,11 +687,44 @@ pub fn take_range(s: &Session, track: TrackId, range: Range) -> Vec<Clip> {
     copy_range(s, track, range).into_iter().filter(|c| !locked(c)).collect()
 }
 
+/// A note on its way into one sequence with the notes of other clips.
+pub(crate) struct ClipNote {
+    pub note: soundcraft_midi::Note,
+    pub clip: ClipId,
+    /// The tick its clip ends at, on the same time line as the note.
+    pub clip_end: i64,
+    /// Its clip is muted: the note is kept, but it doesn't end another one.
+    pub muted: bool,
+}
+
+/// End the notes that are longer than their clip where they stop sounding once clips are put together
+/// in one sequence: at the next note of the same pitch from another clip. One that starts together with
+/// that note ends with it, so its end doesn't cut the note that sounds. The next note of its own clip takes
+/// it over: the two end together. Notes that end inside their clip overlap as they always did.
+pub(crate) fn end_overlong_notes(notes: &mut [ClipNote]) {
+    notes.sort_by_key(|n| n.note.start);
+    // Going backwards, for each pitch: the start, clip and length of the nearest later note.
+    let mut later: std::collections::HashMap<u8, (i64, ClipId, i64)> = std::collections::HashMap::new();
+    for ClipNote { note: n, clip, clip_end, muted } in notes.iter_mut().rev() {
+        let end = n.start.saturating_add(n.length);
+        if end > *clip_end
+            && let Some((next, next_clip, length)) = later.get(&n.pitch).filter(|(next, c, _)| *next < if c == clip { *clip_end } else { end })
+        {
+            let apart = next.saturating_sub(n.start);
+            n.length = if apart == 0 || next_clip == clip { apart.saturating_add(*length) } else { apart };
+        }
+        if !*muted {
+            later.insert(n.pitch, (n.start, *clip, n.length));
+        }
+    }
+}
+
 /// Merge the MIDI inside `range` into one clip covering the whole range, gaps included, as it
-/// sounds (muted clips stay silent). Returns false for tracks that aren't MIDI or instrument tracks.
+/// sounds (muted clips stay silent, and a note longer than its clip rings on). Returns false for tracks that aren't MIDI or instrument tracks.
 pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
     let Some(name) = s.track(track).filter(|t| t.kind.is_midi()).map(|t| t.name.clone()) else { return false };
     let mut merged = soundcraft_midi::Sequence::default();
+    let mut notes = Vec::new();
     {
         let t = TimeCtx::of(s);
         let base = t.ticks(range.start);
@@ -515,9 +733,8 @@ pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
             let len = t.ticks(range.start.saturating_add(part.end())).saturating_sub(base).saturating_sub(at);
             let ClipContent::Midi { sequence } = part.content else { continue };
             for mut n in sequence.notes.into_iter().filter(|n| (0..len).contains(&n.start)) {
-                n.length = n.length.min(len - n.start);
                 n.start += at;
-                merged.notes.push(n);
+                notes.push(ClipNote { note: n, clip: part.id, clip_end: at + len, muted: false });
             }
             for mut c in sequence.ctrls.into_iter().filter(|c| (0..len).contains(&c.tick)) {
                 c.tick += at;
@@ -529,20 +746,28 @@ pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
             }
         }
     }
-    merged.sort();
+    end_overlong_notes(&mut notes);
+    merged.notes = notes.into_iter().map(|n| n.note).collect();
+    // Not `Sequence::sort`: notes that start together on one pitch keep their order, as in `cmd::midi::sort_tracked`.
+    merged.notes.sort_by_key(|n| (n.start, n.pitch));
+    merged.ctrls.sort_by_key(|c| c.tick);
+    merged.sysex.sort_by_key(|e| e.tick);
     let id = s.new_clip_id();
     place_clip(s, track, Clip::midi(id, name, range.start, range.len(), merged));
     true
 }
 
-/// Insert `clips` (positions relative to 0) at `at`. Overwrites what's underneath unless
-/// `shuffle`, which first makes room for `length` (see [`make_room`], whose refusal it returns).
+/// Insert `clips` (positions relative to 0) at `at`. Overwrites what's underneath, from the first
+/// clip to the last with the gaps between them, unless `shuffle`, which first makes room for
+/// `length` (see [`make_room`], whose refusal it returns).
 /// Returns the ids of the new clips, in the order of `clips`: what `clips` have by their ids, such
 /// as Clip Effects, is for the caller to give them.
 pub fn paste(s: &mut Session, track: TrackId, at: Samples, clips: &[Clip], length: Samples, shuffle: bool) -> Result<Vec<ClipId>, &'static str> {
     let length = length.max(clips.iter().map(Clip::end).max().unwrap_or(0));
     if shuffle {
         make_room(s, track, at, length)?;
+    } else if let (Some(first), Some(last)) = (clips.iter().map(|c| c.start).min(), clips.iter().map(Clip::end).max()) {
+        clear_range(s, track, Range::new(at + first, at + last), false);
     }
     let mut ids = Vec::new();
     let mut placed = Vec::new();
@@ -559,13 +784,256 @@ pub fn paste(s: &mut Session, track: TrackId, at: Samples, clips: &[Clip], lengt
 }
 
 /// Place one clip, overwriting whatever it covers except time- and edit-locked clips, which it
-/// overlaps (see [`clear_range`]).
+/// overlaps (see [`clear_range`]). A recorded take is placed with [`place_take`] instead.
 pub fn place_clip(s: &mut Session, track: TrackId, clip: Clip) {
     clear_range(s, track, clip.range(), false);
     if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
         pl.clips.push(clip);
         pl.sort();
     }
+}
+
+/// Place a recorded take, overwriting whatever it covers, time- and edit-locked clips included: a
+/// locked clip is cut at the take's edges ([`clear_all_range`]) and the covered part goes, so the
+/// two never play together. The pieces left keep their lock and their positions. Returns whether
+/// the take cut into a locked clip. Whether an audio take may change an edit-locked clip is the
+/// caller's decision: see [`crate::io::OverEditLocked`]; a MIDI take is recorded into an edit-locked
+/// MIDI clip instead ([`record_midi_take`]).
+pub fn place_take(s: &mut Session, track: TrackId, clip: Clip) -> bool {
+    let cut = holds_locked(s, track, clip.range());
+    clear_all_range(s, track, clip.range(), false);
+    if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
+        pl.clips.push(clip);
+        pl.sort();
+    }
+    cut
+}
+
+/// Record a MIDI take into the edit-locked MIDI clips it covers. An edit lock keeps a clip from being
+/// cut, moved or trimmed, but recording into it is allowed: inside such a clip the take replaces the
+/// clip's notes, controller and SysEx events over the recorded range, and the clip keeps its id, place,
+/// name and lock. A note of the clip that starts before the take and still sounds when it begins is
+/// ended there, and so is one of an unlocked clip that would ring into the take. Any other clip over the
+/// recorded range (one laid over the locked clip) is cut around
+/// the take, as [`place_take`] cuts it. The take is cut where an edit-locked clip starts or ends inside
+/// it; a note of the take that sounds across such an edge goes on from there in the next piece. The
+/// parts of the take outside every edit-locked clip are placed as [`place_take`] places a take.
+/// The take's performance as played (`midi_originals`, when Input Quantize moved its notes) goes with
+/// its parts, and into the one of a clip recorded into, so Restore Performance keeps the take.
+/// Returns the ids of the clips that received the take (the edit-locked clips recorded into, then the
+/// new clips), and how many pieces of the take cut a time-locked clip.
+pub fn record_midi_take(s: &mut Session, track: TrackId, take: Clip) -> (Vec<ClipId>, usize) {
+    let range = take.range();
+    end_held_notes(s, track, range.start, true);
+    let hosts: Vec<(ClipId, Samples, Samples)> = s.track(track).map_or_else(Vec::new, |t| {
+        t.clips()
+            .iter()
+            .filter(|c| c.edit_locked && matches!(c.content, ClipContent::Midi { .. }) && c.start < range.end && c.end() > range.start)
+            .map(|c| (c.id, c.start, c.end()))
+            .collect()
+    });
+    if hosts.is_empty() || !matches!(take.content, ClipContent::Midi { .. }) {
+        let id = take.id;
+        let cut = usize::from(place_take(s, track, take));
+        return (vec![id], cut);
+    }
+    // Cut the take where an edit-locked clip starts or ends inside it.
+    let mut cuts: Vec<Samples> = hosts.iter().flat_map(|h| [h.1, h.2]).filter(|at| *at > range.start && *at < range.end).collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let ids: Vec<ClipId> = cuts.iter().map(|_| s.new_clip_id()).collect();
+    let tempo = s.tempo.clone();
+    let t = TimeCtx { tempo: &tempo, sr: s.sample_rate };
+    // The take as played, cut at the same places.
+    let played = s.midi_originals.remove(&take.id.0).map(|sequence| Clip { content: ClipContent::Midi { sequence }, ..take.clone() });
+    let cut_up = |mut rest: Clip| {
+        let mut pieces = Vec::with_capacity(cuts.len() + 1);
+        for (at, id) in cuts.iter().zip(&ids) {
+            let Some((left, right)) = split_take(&rest, *at, *id, t) else { continue };
+            pieces.push(left);
+            rest = right;
+        }
+        pieces.push(rest);
+        pieces
+    };
+    let mut as_played: std::collections::HashMap<ClipId, soundcraft_midi::Sequence> = played
+        .map(cut_up)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| match c.content {
+            ClipContent::Midi { sequence } => Some((c.id, sequence)),
+            _ => None,
+        })
+        .collect();
+    let pieces = cut_up(take);
+    let (mut into, mut placed, mut cut) = (Vec::new(), Vec::new(), 0);
+    for piece in pieces {
+        let (from, to) = (piece.start, piece.end());
+        let inside: Vec<ClipId> = hosts.iter().filter(|h| h.1 <= from && h.2 >= to).map(|h| h.0).collect();
+        let Some(first) = inside.first().copied() else {
+            placed.push(piece.id);
+            if let Some(sequence) = as_played.remove(&piece.id) {
+                s.midi_originals.insert(piece.id.0, sequence);
+            }
+            cut += usize::from(place_take(s, track, piece));
+            continue;
+        };
+        // Every other clip over the piece (pieces end at each edit-locked clip's edges, so these
+        // hold none) is cut around it, as `place_take` would: set the hosts aside meanwhile.
+        let mut set_aside = Vec::with_capacity(inside.len());
+        if let Some(pl) = s.track_mut(track).and_then(|tr| tr.playlist_mut()) {
+            pl.clips.retain(|c| {
+                let host = inside.contains(&c.id);
+                if host {
+                    set_aside.push(c.clone());
+                }
+                !host
+            });
+        }
+        cut += usize::from(holds_locked(s, track, piece.range()));
+        clear_all_range(s, track, piece.range(), false);
+        if let Some(pl) = s.track_mut(track).and_then(|tr| tr.playlist_mut()) {
+            pl.clips.extend(set_aside);
+            pl.sort();
+        }
+        let ClipContent::Midi { sequence: new } = &piece.content else { continue };
+        let played = as_played.remove(&piece.id);
+        // Clips overlapping one another can both hold the range: each gives way, the first takes the notes.
+        for id in &inside {
+            let mut performance = s.midi_originals.remove(&id.0);
+            if let Some(host) = s.track_mut(track).and_then(|tr| tr.playlist_mut()).and_then(|pl| pl.clip_mut(*id)) {
+                let origin = t.ticks(host.start);
+                let (a, b) = (t.ticks(from) - origin, t.ticks(to) - origin);
+                if let ClipContent::Midi { sequence } = &mut host.content {
+                    if performance.is_none() && played.is_some() && *id == first {
+                        performance = Some(sequence.clone());
+                    }
+                    record_over(sequence, a, b, (*id == first).then_some(new));
+                    if let Some(kept) = &mut performance {
+                        record_over(kept, a, b, (*id == first).then_some(played.as_ref().unwrap_or(new)));
+                    }
+                }
+            }
+            if let Some(kept) = performance {
+                s.midi_originals.insert(id.0, kept);
+            }
+        }
+        if !into.contains(&first) {
+            into.push(first);
+        }
+    }
+    into.extend(placed);
+    (into, cut)
+}
+
+/// Replace what `sequence` holds over the ticks `a..b` with `take`, whose ticks count from `a`. A note
+/// that starts before `a` and still sounds there is ended there.
+fn record_over(sequence: &mut soundcraft_midi::Sequence, a: i64, b: i64, take: Option<&soundcraft_midi::Sequence>) {
+    sequence.notes.retain(|n| n.start < a || n.start >= b);
+    for n in sequence.notes.iter_mut().filter(|n| n.start < a && n.end() > a) {
+        n.length = a - n.start;
+    }
+    sequence.ctrls.retain(|c| c.tick < a || c.tick >= b);
+    sequence.sysex.retain(|e| e.tick < a || e.tick >= b);
+    let Some(take) = take else { return };
+    sequence.notes.extend(take.notes.iter().map(|n| {
+        let mut n = *n;
+        n.start += a;
+        n.length = n.length.min(b - n.start).max(1);
+        n
+    }));
+    sequence.ctrls.extend(take.ctrls.iter().map(|c| {
+        let mut c = *c;
+        c.tick += a;
+        c
+    }));
+    sequence.sysex.extend(take.sysex.iter().map(|e| {
+        let mut e = e.clone();
+        e.tick += a;
+        e
+    }));
+    sequence.sort();
+}
+
+/// [`split_clip`] for a MIDI take: a note sounding across `at` ends there in the left piece and goes
+/// on from `at` to its end in the right one, so what was played is kept on both sides of the cut.
+fn split_take(take: &Clip, at: Samples, new_id: ClipId, t: TimeCtx<'_>) -> Option<(Clip, Clip)> {
+    let (mut left, mut right) = split_clip(take, at, new_id, t)?;
+    if let (ClipContent::Midi { sequence: whole }, ClipContent::Midi { sequence: ls }, ClipContent::Midi { sequence: rs }) =
+        (&take.content, &mut left.content, &mut right.content)
+    {
+        let cut = t.ticks(at) - t.ticks(take.start);
+        for n in ls.notes.iter_mut().filter(|n| n.end() > cut) {
+            n.length = cut - n.start;
+        }
+        rs.notes.extend(whole.notes.iter().filter(|n| n.start < cut && n.end() > cut).map(|n| {
+            let mut tail = *n;
+            tail.length = n.end() - cut;
+            tail.start = 0;
+            tail
+        }));
+        rs.sort();
+    }
+    Some((left, right))
+}
+
+/// End the notes that are still held at `at` there, for an edit that puts other material after it:
+/// they would ring over it. Both a note whose clip goes on past `at` and one that rings on after
+/// its clip. With `keep_locked`, time- and edit-locked clips stay as they are. The notes kept for
+/// Restore Performance end there too, or restoring would bring a held one back.
+pub(crate) fn end_held_notes(s: &mut Session, track: TrackId, at: Samples, keep_locked: bool) {
+    let Some(tr) = s.track(track) else { return };
+    let ended = held_notes_ended(s, tr, at, keep_locked);
+    let mut performed = tr.clone();
+    let mut any = false;
+    for c in performed.playlist_mut().into_iter().flat_map(|pl| &mut pl.clips) {
+        if let (Some(played), ClipContent::Midi { sequence }) = (s.midi_originals.get(&c.id.0), &mut c.content) {
+            sequence.clone_from(played);
+            any = true;
+        }
+    }
+    let performed = if any { held_notes_ended(s, &performed, at, keep_locked) } else { Vec::new() };
+    for (id, i, note) in ended {
+        if let Some(ClipContent::Midi { sequence }) = s.find_clip_mut(id).map(|c| &mut c.content)
+            && let Some(n) = sequence.notes.get_mut(i)
+        {
+            *n = note;
+        }
+    }
+    for (id, i, note) in performed {
+        if let Some(n) = s.midi_originals.get_mut(&id.0).and_then(|played| played.notes.get_mut(i)) {
+            *n = note;
+        }
+    }
+}
+
+/// The notes of `tr` that are still held at `at`, as they are when they end there: each one's clip and
+/// its place in the clip's sequence. See [`end_held_notes`].
+fn held_notes_ended(s: &Session, tr: &Track, at: Samples, keep_locked: bool) -> Vec<(ClipId, usize, soundcraft_midi::Note)> {
+    let mut ended = Vec::new();
+    let t = TimeCtx::of(s);
+    let ringing = soundcraft_mix::notes_ringing_at(s, tr, at);
+    for c in tr.clips().iter().filter(|c| !(keep_locked && locked(c)) && c.start < at) {
+        let ClipContent::Midi { sequence } = &c.content else { continue };
+        let end = t.ticks(at).saturating_sub(t.ticks(c.start));
+        let cut = at < c.end();
+        for (i, n) in sequence.notes.iter().enumerate().filter(|(i, n)| n.start < end && (cut || ringing.contains(&(c.id, *i)))) {
+            let mut short = *n;
+            soundcraft_mix::end_note_at(s, tr, &mut short, end);
+            if short.length != n.length {
+                ended.push((c.id, i, short));
+            }
+        }
+    }
+    ended
+}
+
+/// Place a recorded MIDI take. A note that is still held where the take begins ends there, rather
+/// than ringing over what was just played, whether the take cuts into its clip or comes after it.
+/// Locked clips stay as they are.
+pub fn place_midi_take(s: &mut Session, track: TrackId, take: Clip) {
+    end_held_notes(s, track, take.start, true);
+    place_clip(s, track, take);
 }
 
 /// Insert silence: shift material at/after `range.start` right by the range length (Insert Time;
@@ -584,6 +1052,42 @@ pub fn shift_from(s: &mut Session, track: TrackId, from: Samples, by: Samples) {
         for c in pl.clips.iter_mut().filter(|c| c.start >= from) {
             c.start = c.start.saturating_add(by);
         }
+    }
+}
+
+/// Takes the time `range` out of a lane, as Cut Time does with the clips: what comes after it moves up to its start,
+/// and what is heard on either side keeps its values. The points inside go.
+pub fn cut_time_from_lane(l: &mut AutomationLane, range: Range) {
+    let edges = (!steady_over(l, range)).then(|| (l.value_at(range.start.saturating_sub(1), 0.0), l.value_at(range.end, 0.0)));
+    l.clear_range(range.start, range.end);
+    l.shift_from(range.end, -range.len());
+    if let Some((before, after)) = edges {
+        if range.start > 0 {
+            l.set_point(range.start - 1, before);
+        }
+        l.set_point(range.start, after);
+    }
+}
+
+/// Puts the time `range` into a lane, as Insert Time does with the clips: what was at its start or later moves to its
+/// end, and what is heard on either side keeps its values. The new time has the value there was at its start.
+pub fn insert_time_in_lane(l: &mut AutomationLane, range: Range) {
+    let held = (!steady_over(l, Range::new(range.start, range.start))).then(|| l.value_at(range.start, 0.0));
+    l.shift_from(range.start, range.len());
+    if let Some(held) = held {
+        l.set_point(range.start, held);
+        l.set_point(range.end, held);
+    }
+}
+
+/// Whether a lane has no points in `range` and keeps one value from the point before it to the one after it.
+fn steady_over(l: &AutomationLane, range: Range) -> bool {
+    let before = l.points.iter().rev().find(|p| p.at < range.start);
+    let after = l.points.iter().find(|p| p.at >= range.start);
+    match (before, after) {
+        (_, Some(after)) if after.at < range.end => false,
+        (Some(before), Some(after)) => before.value == after.value,
+        _ => true,
     }
 }
 
@@ -633,9 +1137,10 @@ fn ripple(s: &mut Session, track: TrackId, from: Samples, by: Samples) -> (Sampl
 }
 
 /// Automation Follows Edit for a Shuffle ripple (`moved` from [`ripple`]): the points from `from`
-/// up to the lock move with the clips, and when material closes up the points in the span that
-/// goes away go too.
-fn follow_automation(s: &mut Session, track: TrackId, from: Samples, (by, lock): (Samples, Samples)) {
+/// up to the lock move with the clips, and the points in the span that goes away go: before
+/// `from` when material closes up, or just before the lock when it moves towards one, so no point
+/// crosses into the locked clip.
+pub fn follow_automation(s: &mut Session, track: TrackId, from: Samples, (by, lock): (Samples, Samples)) {
     if !s.edit.automation_follows_edit || by == 0 {
         return;
     }
@@ -643,6 +1148,8 @@ fn follow_automation(s: &mut Session, track: TrackId, from: Samples, (by, lock):
     for l in &mut t.automation {
         if by < 0 {
             l.clear_range(from.saturating_add(by), from);
+        } else if lock != Samples::MAX && lock > from {
+            l.clear_range(lock.saturating_sub(by).max(from), lock);
         }
         for p in l.points.iter_mut().filter(|p| p.at >= from && p.at < lock) {
             p.at = p.at.saturating_add(by);
@@ -683,7 +1190,29 @@ fn take_automation(
 /// of that lane. Returns how many clips moved, and how many automation lanes didn't come along.
 pub fn move_clips_across(s: &mut Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]) -> (usize, usize) {
     let follow = s.edit.automation_follows_edit;
-    move_clips_with(s, ids, 0, dest, follow)
+    move_clips_with(s, ids, 0, (dest, None), follow)
+}
+
+/// Breakpoints copied with clip `c` from `was`, counted from its start, stay with its notes when it is a MIDI clip.
+fn automation_with_notes(s: &Session, c: &Clip, was: Samples, points: &mut Vec<(AutoParam, AutomationPoint)>) {
+    if !matches!(c.content, ClipContent::Midi { .. }) {
+        return;
+    }
+    let mut lanes: Vec<Vec<_>> = points.chunk_by(|a, b| a.0 == b.0).map(<[_]>::to_vec).collect();
+    for lane in &mut lanes {
+        curve_with_notes(lane, |(_, p)| &mut p.at, (TimeCtx::of(s), was), (TimeCtx::of(s), c.start));
+        // A point on the last samples of the clip can be rounded past its end. It still sets the value there.
+        for (_, p) in lane.iter_mut() {
+            p.at = p.at.min(c.length.saturating_sub(1));
+        }
+        lane.dedup_by(|later, p| {
+            later.1.at == p.1.at && {
+                p.1.value = later.1.value;
+                true
+            }
+        });
+    }
+    *points = lanes.concat();
 }
 
 fn put_automation(s: &mut Session, track: TrackId, origin: Samples, points: &[(AutoParam, AutomationPoint)]) {
@@ -700,15 +1229,16 @@ type LeftOut = HashSet<(TrackId, AutoParam)>;
 fn refused_lanes(s: &Session, (from, to): (TrackId, TrackId)) -> HashSet<AutoParam> {
     let (Some(f), Some(t)) = (s.track(from), s.track(to)) else { return HashSet::new() };
     let used = f.automation.iter().filter(|l| !l.points.is_empty());
-    used.map(|l| &l.param).filter(|param| crate::cmd::not_automatable(t, param).is_some()).cloned().collect()
+    used.map(|l| &l.param).filter(|param| crate::cmd::takes_no_automation(t, param)).cloned().collect()
 }
 
 /// Takes out of the `points` of a clip that goes from one track to another those that can't come along. The plug-in there
-/// can have another parameter under the same id: none go on one that it marks as not automatable.
+/// can have another parameter under the same id: none go on one that it marks as not automatable, or on an empty lane while
+/// it is switched off after a crash.
 fn leave_out(s: &Session, (from, to): (TrackId, TrackId), points: &mut Vec<(AutoParam, AutomationPoint)>, left_out: &mut LeftOut) {
     let Some(t) = s.track(to) else { return };
     let params: HashSet<&AutoParam> = points.iter().map(|(param, _)| param).collect();
-    let refused: HashSet<AutoParam> = params.into_iter().filter(|param| crate::cmd::not_automatable(t, param).is_some()).cloned().collect();
+    let refused: HashSet<AutoParam> = params.into_iter().filter(|param| crate::cmd::takes_no_automation(t, param)).cloned().collect();
     points.retain(|(param, _)| !refused.contains(param));
     left_out.extend(refused.into_iter().map(|param| (from, param)));
 }
@@ -862,7 +1392,7 @@ pub fn write_curve(t: &mut Track, param: &AutoParam, at: Samples, len: Samples, 
 
 /// Automation Follows Edit for clips that move outside Shuffle: for each clip, its track, the span
 /// it leaves and the curves of that track's lanes over it.
-type MovedCurves = Vec<(TrackId, Samples, Samples, Vec<(AutoParam, Vec<AutomationPoint>)>)>;
+type MovedCurves = Vec<(TrackId, ClipId, Range, Vec<(AutoParam, Vec<AutomationPoint>)>)>;
 
 /// How far Shuffle mode can push the material from `at` on before it runs into a locked clip
 /// (`Samples::MAX` when none follows).
@@ -913,7 +1443,7 @@ pub fn trim_to(s: &mut Session, track: TrackId, range: Range) -> usize {
             && i != c.range()
         {
             let old = c.start;
-            c.trim_start_to(i.start);
+            trim_start(c, i.start);
             rebase_midi_start(c, old, tc);
             c.trim_end_to(i.end);
             n += 1;
@@ -935,7 +1465,7 @@ pub fn trim_start_to(s: &mut Session, track: TrackId, at: Samples) -> usize {
         }
         if c.range().contains(at) && at > c.start {
             let old = c.start;
-            c.trim_start_to(at);
+            trim_start(c, at);
             rebase_midi_start(c, old, tc);
             n += 1;
         }
@@ -1179,6 +1709,7 @@ fn heal_pair(
         return Err("looped");
     }
     // Pieces of one clip have the same Clip Effects, and so does the clip they are joined to.
+    // The same goes for the tempo that Conform to Tempo recorded, which `ClipEffects` holds too.
     if crate::ClipEffects::of(s, a.id) != crate::ClipEffects::of(s, b.id) || has_heal_metadata(s, a.id) || has_heal_metadata(s, b.id) {
         return Err("clip_metadata");
     }
@@ -1188,7 +1719,7 @@ fn heal_pair(
 fn has_heal_metadata(s: &Session, id: ClipId) -> bool {
     let has_prefix = |prefix: String| s.edit.values.range(prefix.clone()..).next().is_some_and(|(key, _)| key.starts_with(&prefix));
     has_prefix(format!("elastic.{}.", id.0))
-        || ["pitch", "bpm", "len0"].iter().any(|key| s.edit.values.contains_key(&format!("clip.{key}.{}", id.0)))
+        || ["pitch", "len0"].iter().any(|key| s.edit.values.contains_key(&format!("clip.{key}.{}", id.0)))
         || s.midi_originals.contains_key(&id.0)
 }
 
@@ -1233,24 +1764,48 @@ fn join_gain_env(l: &mut Clip, r: &Clip) {
     }
 }
 
-/// `delta` limited so that a clip starting at `first`, the earliest that moves, lands no further left than 0. A `delta`
-/// of 0 stays 0, also for a clip that starts before 0.
-pub fn limited_shift(delta: Samples, first: Samples) -> Samples {
-    if delta == 0 { 0 } else { delta.max(first.saturating_neg()) }
+/// How far to move clip `c` of `track` for it to end at `end` and not past it, with the length [`move_clips`] gives it there.
+pub fn delta_to_end_at(s: &Session, track: TrackId, c: &Clip, end: Samples) -> Samples {
+    let mut delta = end.saturating_sub(c.end());
+    if !matches!(c.content, ClipContent::Midi { .. }) {
+        return delta;
+    }
+    let (t, place) = (TimeCtx::of(s), TickSpan::of(s, c.range(), c.start));
+    delta = t.sample_at(t.tempo.samples_to_ticks_f(end, t.sr) - place.length).saturating_sub(c.start);
+    // Rounding may leave it a sample past `end`.
+    for _ in 0..4 {
+        let mut there = c.clone();
+        there.start = c.start.saturating_add(delta);
+        place.fit(s, track, &mut there, c.start.saturating_add(delta));
+        let past = there.end().saturating_sub(end);
+        if past <= 0 {
+            break;
+        }
+        delta = delta.saturating_sub(past);
+    }
+    delta
+}
+
+/// From the first start to the last end of those of clips `ids` that [`move_clips`] moves.
+pub fn movable_span(s: &Session, ids: &[ClipId]) -> Option<Range> {
+    let ids: HashSet<ClipId> = ids.iter().copied().collect();
+    let clips = s.tracks.iter().flat_map(|t| t.clips()).filter(|c| ids.contains(&c.id) && !locked(c));
+    clips.map(Clip::range).reduce(|a, b| Range::new(a.start.min(b.start), a.end.max(b.end)))
 }
 
 /// Move clips by `delta`, overwriting what they land on; `dest` sends whole tracks of them
-/// elsewhere (see [`destinations`]). Same-track moves clamped to zero leave all material intact. A `delta` of 0
+/// elsewhere (see [`destinations`]). MIDI clips fit the tempo where they land (see [`TickSpan::fit`]). Same-track moves clamped to zero leave all material intact. A `delta` of 0
 /// changes no time, not even of a clip that starts before 0.
 pub fn move_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)]) -> usize {
-    move_clips_counted(s, ids, delta, dest).0
+    move_clips_counted(s, ids, delta, dest, None).0
 }
 
 /// [`move_clips`], also returning how many automation lanes stayed behind because the plug-in on the
-/// other track doesn't let their parameter be automated.
-pub fn move_clips_counted(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)]) -> (usize, usize) {
+/// other track doesn't let their parameter be automated. The clip `anchor` goes exactly `delta` further, by default the
+/// first one, and the others keep their distance from it: in ticks where they count in bars and beats.
+pub fn move_clips_counted(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)], anchor: Option<ClipId>) -> (usize, usize) {
     let follow = follows_moves(s);
-    move_clips_with(s, ids, delta, dest, follow)
+    move_clips_with(s, ids, delta, (dest, anchor), follow)
 }
 
 /// Whether a move outside Shuffle carries automation: Shuffle leaves it where it is when Nudge or
@@ -1264,6 +1819,66 @@ fn curves_under(t: &Track, c: &Clip) -> Vec<(AutoParam, Vec<AutomationPoint>)> {
     t.automation.iter().filter(|l| !l.points.is_empty()).map(|l| (l.param.clone(), curve_over(l, c.start, c.end()))).collect()
 }
 
+/// Writes a copied curve where its clips were pasted at `at`: `clips` as they were copied and as they lie now, both from the
+/// start of the range. Under MIDI clips it stays with the notes. On a track that counts in bars and beats the whole range
+/// does; on one that counts in samples the rests between the clips keep their time, and so does the curve there.
+pub(crate) fn paste_curve(
+    s: &mut Session,
+    track: TrackId,
+    lane: &AutomationLane,
+    at: Samples,
+    cb: &crate::Clipboard,
+    (copied, pasted): (&[Clip], &[Clip]),
+    placed: &HashSet<ClipId>,
+) {
+    let param = &lane.param;
+    let midi = |c: &Clip| matches!(c.content, ClipContent::Midi { .. });
+    let Some((tempo, sr, origin)) = cb.copied_at.as_ref().filter(|_| copied.iter().any(midi)) else {
+        return write_curve_unlocked(s, track, param, at, cb.length, &lane.points, placed);
+    };
+    let from = TimeCtx { tempo, sr: *sr };
+    if s.track(track).is_some_and(|t| t.ticks_timebase) {
+        let now = Range::new(at, at.saturating_add(cb.range_at(s, at)));
+        let curve = curve_for_clip(s, &lane.points, (from, *origin), now);
+        return write_curve_unlocked(s, track, param, at, now.len(), &curve, placed);
+    }
+    // The clips as they lie now, and right after the last one the rest behind it with its own curve. Past that the lane
+    // keeps its curve.
+    let end = |clips: &[Clip]| clips.iter().map(Clip::end).max().unwrap_or(0);
+    let (was_end, now_end) = (end(copied), end(pasted));
+    write_curve_unlocked(s, track, param, at, now_end, &curve_over(lane, 0, now_end), placed);
+    let rest = curve_over(lane, was_end, cb.length);
+    write_curve_unlocked(s, track, param, at.saturating_add(now_end), cb.length.saturating_sub(was_end), &rest, placed);
+    for (was, now) in copied.iter().zip(pasted).filter(|(c, _)| midi(c)) {
+        let there = shifted(now.range(), at);
+        let old = curve_over(lane, was.start, was.end());
+        let mut curve = curve_for_clip(s, &old, (from, origin.saturating_add(was.start)), there);
+        if curve == old {
+            continue;
+        }
+        // A clip that got shorter leaves none of its old curve behind it.
+        let len = there.len().max(was.length.min(now_end - now.start));
+        if let Some(value) = curve.last().map(|p| p.value).filter(|_| len > there.len()) {
+            curve.push(AutomationPoint { at: len - 1, value });
+        }
+        write_curve_unlocked(s, track, param, there.start, len, &curve, placed);
+    }
+}
+
+/// `r` moved by `delta`.
+fn shifted(r: Range, delta: Samples) -> Range {
+    Range::new(r.start.saturating_add(delta), r.end.saturating_add(delta))
+}
+
+/// The curve that clip `id` had at `was`, for its place at `now`: under a MIDI clip it stays with the notes.
+fn moved_curve<'a>(s: &Session, id: ClipId, curve: &'a [AutomationPoint], was: Range, now: Range) -> std::borrow::Cow<'a, [AutomationPoint]> {
+    if s.find_clip(id).is_some_and(|(_, c)| matches!(c.content, ClipContent::Midi { .. })) {
+        curve_for_clip(s, curve, (TimeCtx::of(s), was.start), now).into()
+    } else {
+        curve.into()
+    }
+}
+
 /// Moves the clips `order` one at a time, each by what `delta` gives once the ones before it have
 /// moved (`None` or 0 leaves it where it is), as Snap to Next and Previous do. Automation follows as
 /// in [`move_clips`], but for all of them at once: every curve is read before any clip moves, every
@@ -1273,28 +1888,28 @@ fn curves_under(t: &Track, c: &Clip) -> Vec<(AutoParam, Vec<AutomationPoint>)> {
 /// which is a clip of its own from then on. Returns how many clips moved.
 pub fn move_clips_in_turn(s: &mut Session, order: &[ClipId], mut delta: impl FnMut(&Session, ClipId) -> Option<Samples>) -> usize {
     let follow = follows_moves(s);
-    let mut before: Vec<(TrackId, Samples, Samples, Vec<(AutoParam, Vec<AutomationPoint>)>)> = Vec::new();
-    // Every clip that is all or part of one of those, with its place in `before` and how far it has moved.
-    let mut pieces: Vec<(ClipId, usize, Samples)> = Vec::new();
+    let mut before: MovedCurves = Vec::new();
+    // Every clip that is all or part of one of those, with its place in `before` and, once it has moved, from where to where.
+    let mut pieces: Vec<(ClipId, usize, Option<(Range, Range)>)> = Vec::new();
     if follow {
         for t in &s.tracks {
             for c in t.clips().iter().filter(|c| order.contains(&c.id) && !locked(c)) {
-                pieces.push((c.id, before.len(), 0));
-                before.push((t.id, c.start, c.end(), curves_under(t, c)));
+                pieces.push((c.id, before.len(), None));
+                before.push((t.id, c.id, c.range(), curves_under(t, c)));
             }
         }
     }
     let mut moved = 0;
     for id in order {
         let Some(d) = delta(s, *id).filter(|d| *d != 0) else { continue };
-        let Some((track, was)) = s.find_clip(*id).map(|(t, c)| (t, c.start)) else { continue };
+        let Some((track, was)) = s.find_clip(*id).map(|(t, c)| (t, c.range())) else { continue };
         let ends = |s: &Session| -> Vec<(ClipId, Samples)> {
             if follow { s.track(track).map(|t| t.clips().iter().map(|c| (c.id, c.end())).collect()).unwrap_or_default() } else { Vec::new() }
         };
         let old = ends(s);
-        moved += move_clips_with(s, &[*id], d, &[], false).0;
-        if let (Some(piece), Some(now)) = (pieces.iter_mut().find(|p| p.0 == *id), s.find_clip(*id).map(|(_, c)| c.start)) {
-            piece.2 = piece.2.saturating_add(now.saturating_sub(was));
+        moved += move_clips_with(s, &[*id], d, (&[], None), false).0;
+        if let (Some(piece), Some(now)) = (pieces.iter_mut().find(|p| p.0 == *id), s.find_clip(*id).map(|(_, c)| c.range())) {
+            piece.2 = (now.start != was.start).then_some((was, now));
         }
         // Landing inside a clip splits it: the part after goes on to the same end under a new id.
         let known: HashSet<ClipId> = old.iter().map(|(c, _)| *c).collect();
@@ -1303,46 +1918,56 @@ pub fn move_clips_in_turn(s: &mut Session, order: &[ClipId], mut delta: impl FnM
             pieces.extend(whole.map(|(_, of, by)| (new, of, by)));
         }
     }
-    let went: HashSet<usize> = pieces.iter().filter(|p| p.2 != 0).map(|p| p.1).collect();
+    let went: HashSet<usize> = pieces.iter().filter(|p| p.2.is_some()).map(|p| p.1).collect();
     let mut left: Vec<TrackId> = went.iter().filter_map(|i| before.get(*i)).map(|b| b.0).collect();
     left.sort_unstable_by_key(|t| t.0);
     left.dedup();
     for t in left {
-        let mut spans: Vec<(Samples, Samples)> = went.iter().filter_map(|i| before.get(*i)).filter(|b| b.0 == t).map(|b| (b.1, b.2)).collect();
+        let mut spans: Vec<(Samples, Samples)> =
+            went.iter().filter_map(|i| before.get(*i)).filter(|b| b.0 == t).map(|b| (b.2.start, b.2.end)).collect();
         // A piece that was cut off before the rest of its clip moved is still there, so its automation is too.
-        for (id, ..) in pieces.iter().filter(|p| p.2 == 0 && went.contains(&p.1)) {
+        for (id, ..) in pieces.iter().filter(|p| p.2.is_none() && went.contains(&p.1)) {
             if let Some((from, until)) = s.find_clip(*id).filter(|(on, _)| *on == t).map(|(_, c)| (c.start, c.end())) {
                 spans = spans.into_iter().flat_map(|(a, b)| [(a, b.min(from)), (a.max(until), b)]).filter(|(a, b)| a < b).collect();
             }
         }
         flatten_spans(s, t, spans, &HashSet::new(), &HashSet::new());
     }
-    for (id, of, by) in pieces.into_iter().filter(|p| p.2 != 0) {
-        let Some((t, start, end, lanes)) = before.get(of) else { continue };
-        let (at, to) = (start.saturating_add(by), end.saturating_add(by));
-        let Some((from, until)) = s.find_clip(id).map(|(_, c)| (c.start.max(at), c.end().min(to))).filter(|(from, until)| from < until) else {
+    for (id, of, went) in pieces {
+        let (Some((was, now)), Some((t, _, all, lanes))) = (went, before.get(of)) else { continue };
+        let Some((from, until)) = s.find_clip(id).map(|(_, c)| (c.start.max(now.start), c.end().min(now.end))).filter(|(from, until)| from < until)
+        else {
             continue;
         };
-        for (param, curve) in lanes {
-            if (from, until) == (at, to) {
-                write_curve_unlocked(s, *t, param, from, until - from, curve, &HashSet::new());
-            } else {
-                let mut whole = AutomationLane::new(param.clone());
-                whole.points.clone_from(curve);
-                let part = curve_over(&whole, from - at, until - at);
-                write_curve_unlocked(s, *t, param, from, until - from, &part, &HashSet::new());
+        // Part of a curve over `r`, from `a` to `b`.
+        let part = |curve: &[AutomationPoint], param: &AutoParam, r: Range, (a, b): (Samples, Samples)| {
+            if (a, b) == (r.start, r.end) {
+                return curve.to_vec();
             }
+            let mut whole = AutomationLane::new(param.clone());
+            whole.points = curve.to_vec();
+            curve_over(&whole, a.saturating_sub(r.start), b.saturating_sub(r.start))
+        };
+        for (param, curve) in lanes {
+            let curve = part(curve, param, *all, (was.start, was.end));
+            let curve = part(&moved_curve(s, id, &curve, was, now), param, now, (from, until));
+            write_curve_unlocked(s, *t, param, from, until - from, &curve, &HashSet::new());
         }
     }
     moved
 }
 
 /// [`move_clips_counted`], carrying automation only when `follow`.
-fn move_clips_with(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)], follow: bool) -> (usize, usize) {
-    let ids: HashSet<ClipId> = ids.iter().copied().collect();
+fn move_clips_with(
+    s: &mut Session,
+    ids: &[ClipId],
+    delta: Samples,
+    (dest, anchor): (&[(TrackId, TrackId)], Option<ClipId>),
+    follow: bool,
+) -> (usize, usize) {
     // Limit the shift before removing any clips, so a stationary edit cannot overwrite overlaps.
-    let first = s.tracks.iter().flat_map(|t| t.clips()).filter(|c| ids.contains(&c.id) && !locked(c)).map(|c| c.start).min();
-    let delta = limited_shift(delta, first.unwrap_or(0));
+    let (origin, delta) = limited_move(s, ids, delta, dest, anchor);
+    let ids: HashSet<ClipId> = ids.iter().copied().collect();
     if delta == 0 && dest.iter().all(|(from, to)| from == to) {
         return (0, 0);
     }
@@ -1351,7 +1976,7 @@ fn move_clips_with(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Tra
     for t in &mut s.tracks {
         if follow {
             for c in t.clips().iter().filter(|c| ids.contains(&c.id) && !locked(c)) {
-                curves.push((t.id, c.start, c.end(), curves_under(t, c)));
+                curves.push((t.id, c.id, c.range(), curves_under(t, c)));
             }
         }
         let tid = t.id;
@@ -1368,8 +1993,10 @@ fn move_clips_with(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Tra
     }
     let n = moving.len();
     let placed = moving.into_iter().map(|(tid, mut c)| {
+        let (place, to) = (TickSpan::of(s, c.range(), origin), lands(dest, tid));
         c.start = c.start.saturating_add(delta);
-        (lands(dest, tid), c)
+        place.fit(s, to, &mut c, origin.saturating_add(delta));
+        (to, c)
     });
     put_clips(s, placed.collect());
     // Every span is left before any is written, so a move that overlaps its old place keeps its curve.
@@ -1382,7 +2009,7 @@ fn move_clips_with(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Tra
     for t in left {
         let to = lands(dest, t);
         let stay = if to != t { refused_lanes(s, (t, to)) } else { HashSet::new() };
-        let spans: Vec<(Samples, Samples)> = curves.iter().filter(|(c, ..)| *c == t).map(|(_, start, end, _)| (*start, *end)).collect();
+        let spans: Vec<(Samples, Samples)> = curves.iter().filter(|(c, ..)| *c == t).map(|(_, _, was, _)| (was.start, was.end)).collect();
         if let Some(track) = s.track(t) {
             let carried = track.automation.iter().filter(|l| stay.contains(&l.param));
             let carried = carried.filter(|l| l.points.iter().any(|p| spans.iter().any(|(a, b)| p.at >= *a && p.at < *b)));
@@ -1391,9 +2018,11 @@ fn move_clips_with(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Tra
         flatten_spans(s, t, spans, &HashSet::new(), &stay);
         stays.extend(stay.into_iter().map(|param| (t, param)));
     }
-    for (t, start, end, lanes) in &curves {
+    for (t, id, was, lanes) in &curves {
+        let now = s.find_clip(*id).map_or(shifted(*was, delta), |(_, c)| c.range());
         for (param, curve) in lanes.iter().filter(|(param, _)| !stays.contains(&(*t, param.clone()))) {
-            write_curve_unlocked(s, lands(dest, *t), param, start.saturating_add(delta), end.saturating_sub(*start), curve, &HashSet::new());
+            let curve = moved_curve(s, *id, curve, *was, now);
+            write_curve_unlocked(s, lands(dest, *t), param, now.start, now.len(), &curve, &HashSet::new());
         }
     }
     (n, left_out.len())
@@ -1414,24 +2043,36 @@ fn copy_sources(s: &Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]) -> Vec
 /// Edit the automation under each clip is copied too, replacing what was under the copy, as a
 /// paste does. Returns the copies' ids, none when they would land on the originals, and how many
 /// automation lanes didn't come along (see `leave_out`).
-pub fn copy_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)]) -> (Vec<ClipId>, usize) {
+pub fn copy_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)], anchor: Option<ClipId>) -> (Vec<ClipId>, usize) {
     let mut placed = copy_sources(s, ids, dest);
-    let first = placed.iter().map(|(_, _, c)| c.start).min();
-    let delta = limited_shift(delta, first.unwrap_or(0));
+    let (origin, delta) = limited_move(s, ids, delta, dest, anchor);
     if delta == 0 && dest.iter().all(|(from, to)| from == to) {
         return (Vec::new(), 0);
     }
     // Read every point before any lands, so one copy's automation never picks up another's.
     let mut points: Vec<Vec<(AutoParam, AutomationPoint)>> = placed.iter().map(|(t, _, c)| copy_automation(s, *t, c.range())).collect();
     let mut out = Vec::with_capacity(placed.len());
-    for (_, _, c) in &mut placed {
-        c.id = crate::clip_effects::id_for_copy(s, c.id);
+    for ((_, d, c), points) in placed.iter_mut().zip(&mut points) {
+        c.id = crate::clip_effects::id_for_copy(s, c);
+        let place = TickSpan::of(s, c.range(), origin);
+        let was = c.start;
         c.start = c.start.saturating_add(delta);
+        place.fit(s, *d, c, origin.saturating_add(delta));
+        automation_with_notes(s, c, was, points);
         out.push(c.id);
     }
     let mut left_out = LeftOut::new();
     for ((t, d, c), pts) in placed.iter().zip(&mut points) {
         leave_out(s, (*t, *d), pts, &mut left_out);
+        // Beside a locked clip each part of the copy gets its curve with the edges, as after a move: what the locked clip
+        // plays at stays.
+        if unlocked_spans(s, *d, c.start, c.end()) != [(c.start, c.end())] {
+            for lane in pts.chunk_by(|a, b| a.0 == b.0) {
+                let curve: Vec<_> = lane.iter().map(|(_, p)| *p).collect();
+                write_curve_unlocked(s, *d, &lane[0].0, c.start, c.length, &curve, &HashSet::new());
+            }
+            continue;
+        }
         if let Some(t) = s.track_mut(*d).filter(|_| !pts.is_empty()) {
             let params: HashSet<&AutoParam> = pts.iter().map(|(param, _)| param).collect();
             for param in params {
@@ -1488,7 +2129,7 @@ pub fn shuffle_copy(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Tr
         let mut placed = Vec::with_capacity(block.len());
         for (t, _, c, points) in block {
             let mut c = c.clone();
-            c.id = crate::clip_effects::id_for_copy(s, c.id);
+            c.id = crate::clip_effects::id_for_copy(s, &c);
             c.start = at.saturating_add(c.start.saturating_sub(first));
             leave_out(s, (*t, d), points, &mut left_out);
             put_automation(s, d, c.start, points);
@@ -1542,15 +2183,61 @@ pub fn destinations(s: &Session, ids: &[ClipId], from: TrackId, to: TrackId) -> 
         .collect()
 }
 
+/// How many channels an audio file has: as loaded, which is what plays, or as the session notes it
+/// while the file is missing.
+fn source_channels(s: &Session, id: SourceId) -> usize {
+    let loaded = s.pool.get(id).map_or(0, |a| a.buffer.channels.len());
+    if loaded > 0 { loaded } else { s.source(id).map_or(0, |x| usize::from(x.channels)) }
+}
+
+/// Why audio `name` with this many channels would not all play on track `t`, which plays one of them
+/// per channel of its own. None when it would.
+fn too_narrow(name: &str, channels: usize, t: &Track) -> Option<String> {
+    let width = t.channels();
+    (width < channels).then(|| format!("{name}: {channels} channels on the {width}-channel track {} — not all of them would play", t.name))
+}
+
+/// Why audio file `source` can't be placed on track `to`; None when it can.
+pub fn source_refusal(s: &Session, source: SourceId, to: TrackId) -> Option<String> {
+    let Some(t) = s.track(to).filter(|t| t.kind == TrackKind::Audio) else { return Some("audio files go on audio tracks".into()) };
+    too_narrow(&s.source(source)?.name, source_channels(s, source), t)
+}
+
+/// Why clips `ids` can't go where `dest` sends their tracks (see [`destinations`]): one of them would
+/// play fewer of its channels there than it does now. None when they all can. A clip that already is
+/// on a track too narrow for it can go to one as wide, and a locked clip stays, so it doesn't count.
+pub fn move_refusal(s: &Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]) -> Option<String> {
+    let ids: HashSet<ClipId> = ids.iter().copied().collect();
+    dest.iter().find_map(|(from, to)| {
+        let (from, to) = (s.track(*from)?, s.track(*to)?);
+        if to.channels() >= from.channels() {
+            return None;
+        }
+        let mut moving = from.clips().iter().filter(|c| ids.contains(&c.id) && !locked(c));
+        moving.find_map(|c| too_narrow(&c.name, source_channels(s, c.source()?), to))
+    })
+}
+
 /// Where clips `ids` go when moved to the nearest shown track above, or `down`, that can hold them
-/// all (see [`destinations`]); None when there is none.
-pub fn next_destinations(s: &Session, ids: &[ClipId], down: bool) -> Option<Vec<(TrackId, TrackId)>> {
-    let (from, _) = s.find_clip(*ids.first()?)?;
-    let at = s.track_index(from)?;
+/// all (see [`destinations`] and [`move_refusal`]), or why there is none.
+pub fn next_destinations(s: &Session, ids: &[ClipId], down: bool) -> Result<Vec<(TrackId, TrackId)>, String> {
+    let none = "no track that way can hold the clips";
+    let (from, _) = ids.first().and_then(|id| s.find_clip(*id)).ok_or(none)?;
+    let at = s.track_index(from).ok_or(none)?;
     // With a hidden source track, `destinations` counts hidden rows too, so check every target.
     let all_shown = |dest: &Vec<(TrackId, TrackId)>| dest.iter().all(|(_, d)| s.track(*d).is_some_and(|d| shown(s, d)));
-    let to = |t: &Track| destinations(s, ids, from, t.id).filter(all_shown);
-    if down { s.tracks.iter().skip(at + 1).find_map(to) } else { s.tracks.iter().take(at).rev().find_map(to) }
+    let mut nearest_refusal = None;
+    let to = |t: &Track| {
+        let dest = destinations(s, ids, from, t.id).filter(all_shown)?;
+        let refusal = move_refusal(s, ids, &dest);
+        if refusal.is_none() {
+            return Some(dest);
+        }
+        nearest_refusal = nearest_refusal.take().or(refusal);
+        None
+    };
+    let dest = if down { s.tracks.iter().skip(at + 1).find_map(to) } else { s.tracks.iter().take(at).rev().find_map(to) };
+    dest.ok_or_else(|| nearest_refusal.unwrap_or_else(|| none.into()))
 }
 
 /// The track that clips on `t` land on under a [`destinations`] map.
@@ -1797,7 +2484,8 @@ pub fn trimmed_clip(s: &Session, id: ClipId, start: Option<Samples>, end: Option
     let t = TimeCtx::of(s);
     let mut c = old.clone();
     if let Some(at) = start {
-        c.trim_start_to(at.max(file(&c).map_or(lo, |(f, _)| lo.max(f))));
+        let at = at.max(file(&c).map_or(lo, |(f, _)| lo.max(f)));
+        trim_start(&mut c, at);
         rebase_midi_start(&mut c, old.start, t);
         if shuffle {
             c.start = old.start;
@@ -1892,7 +2580,7 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
                 .rev()
                 .find(|&e| {
                     let mut t = b.clone();
-                    t.trim_start_to(b.start - e);
+                    trim_start(&mut t, b.start - e);
                     inside(&t, &b)
                 })
                 .unwrap_or(0);
@@ -1913,7 +2601,7 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
             }
             if let Some(cb) = pl.clips.get_mut(i + 1) {
                 let old = cb.start;
-                cb.trim_start_to(old - ext_b);
+                trim_start(cb, old - ext_b);
                 cb.fade_in = Fade { len: len.min(cb.length), shape, curvature: 0.0 };
             }
             out.made += 1;
@@ -1957,7 +2645,7 @@ pub fn delete_fades(s: &mut Session, track: TrackId, range: Range) -> usize {
                 a.trim_end_to(mid);
             }
             if let Some(b) = pl.clips.get_mut(i + 1) {
-                b.trim_start_to(mid);
+                trim_start(b, mid);
             }
         }
     }

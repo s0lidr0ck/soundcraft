@@ -467,6 +467,40 @@ pub(crate) fn expire_gestures(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
+/// Cancel input and capture work bound to the window being replaced by a graphics restart.
+///
+/// A fresh egui input pass must never receive events queued for the dead window. Waiting for the
+/// ordinary gesture timeout would also leave automation clients silent for seconds after recovery,
+/// so every held reply is failed now; a client can retry against the replacement window.
+pub(crate) fn abort_window_bound_requests(app: &mut SoundApp) {
+    const REASON: &str = "the window was restarted after a graphics device loss";
+    for mut ack in std::mem::take(&mut app.injected_acks) {
+        if let Some(tx) = ack.reply.take() {
+            let _ = tx.send(err(REASON));
+        }
+    }
+    for mut ack in std::mem::take(&mut app.gesture_acks) {
+        if let Some(tx) = ack.reply.take() {
+            let _ = tx.send(err(REASON));
+        }
+    }
+    app.synthetic.clear();
+    app.synthetic_batch = None;
+    app.synthetic_pointer_active = false;
+    app.cancel_synthetic_pointer = false;
+    app.cancel_synthetic_keys = false;
+    app.cancel_synthetic_scroll = false;
+    app.input_before_scroll = None;
+    app.injected_events.clear();
+    app.injected_at = 0;
+    app.host_keys_down = None;
+    app.pointer_down = false;
+    app.gesture = None;
+    for mut shot in std::mem::take(&mut app.pending_shots) {
+        shot.fail(REASON);
+    }
+}
+
 fn ok(v: Value) -> Value {
     json!({"ok": true, "result": v})
 }
@@ -622,7 +656,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "engine.execute" | "command" => {
             let id = p.get("command").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("");
             let params = p.get("params").cloned().unwrap_or(json!({}));
-            match app.run(id, params) {
+            match app.run(id, params.clone()) {
+                Ok(v) if id == "app.quit" => ok(quit_unasked(app, &params, v)),
                 Ok(v) => ok(v),
                 Err(e) => err(e),
             }
@@ -678,6 +713,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
                 // Refused while a take records: the caller is told, not given the receipt of a dispatch.
                 Some(id) if let Some(why) = crate::menus::refuse_while_recording(app, &id) => err(why),
+                Some(id) if crate::work::refuses(app, &id) => err(app.ui.status.clone()),
                 Some(id) => {
                     if let Some(result) = crate::bounce::publication_command(app, &id) {
                         return Some(match result {
@@ -690,7 +726,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                             return Some(err(message));
                         }
                     } else {
-                        crate::menus::invoke_menu(app, &id, path);
+                        // The answer comes once the command, or a save, is done, as every other control call's does.
+                        crate::save::at_once(app, |app| crate::work::at_once(app, |app| crate::menus::invoke_menu(app, &id, path)));
                     }
                     ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
                 }
@@ -786,12 +823,32 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             if crate::bounce::refuse_during_publication(app) {
                 err(app.ui.status.clone())
             } else {
-                app.quit_requested = true;
-                ok(json!({}))
+                crate::work::cancel(app);
+                let reply = if crate::save::quit_waits(app) {
+                    json!({"waiting": "save"})
+                } else {
+                    app.quit_requested = true;
+                    json!({})
+                };
+                ok(quit_unasked(app, p, reply))
             }
         }
         other => err(format!("unknown method `{other}`")),
     })
+}
+
+/// What a quit sent by a request leaves behind. Nobody was asked to save, so unsaved work stays in its
+/// autosave for the next launch, unless the request says to `discard` it. Adds to `reply` whether there
+/// is any to keep. The quit itself is asked for by the caller, or by the command that ran.
+fn quit_unasked(app: &mut SoundApp, params: &Value, mut reply: Value) -> Value {
+    let discard = params.get("discard").and_then(Value::as_bool) == Some(true);
+    app.quit_keeps_work = !discard;
+    // A take stays whatever the request says (`close_autosave`).
+    let take = app.engine.transport.recording || app.finishing.is_some() || app.take_plan.is_some();
+    let keep = take || (!discard && app.has_unsaved_changes());
+    // Written now, so `true` is only said of work that is on disk.
+    reply["unsaved_work_kept"] = json!(keep && app.write_autosave());
+    reply
 }
 
 /// Admit a `ui.screenshot` request with a checked byte reservation.

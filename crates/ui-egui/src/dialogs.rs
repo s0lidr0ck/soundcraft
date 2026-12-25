@@ -21,6 +21,7 @@ mod strip_silence;
 #[cfg(test)]
 use audiosuite::SPEED_RAMP_CHOICES;
 use audiosuite::audiosuite_window;
+pub(crate) use audiosuite::title as audiosuite_title;
 pub(crate) use files::opened;
 pub use files::{NotUnicode, ask_to_save, open_path, open_session_bytes, run_or_ask, takes_path, unicode};
 use files::{OPEN_PENDING, default_dir, open_pending_session, path_dialog, templates_folder};
@@ -29,6 +30,8 @@ pub use strip_silence::{StripRects, strip_silence_rectangles};
 
 pub mod new_tracks;
 pub mod ops_windows;
+pub mod plugin_crash;
+pub mod position_forms;
 pub(super) mod recent;
 pub mod recovery;
 mod rename_forms;
@@ -40,6 +43,14 @@ use value_forms::HiddenWhen as _;
 #[derive(Debug, Clone)]
 pub enum Dialog {
     NewTracks(new_tracks::NewTracks),
+    DuplicateTracks {
+        tracks: Vec<TrackId>,
+        playlists: bool,
+        automation: bool,
+        inserts: bool,
+        sends: bool,
+        groups: bool,
+    },
     // `template`: the path of a saved template to start from; empty for a blank (or demo) session.
     NewSession {
         name: String,
@@ -101,6 +112,22 @@ pub enum Dialog {
         tracks: Vec<TrackId>,
         names: Vec<String>,
         message: String,
+    },
+    // Track › Commit or Bounce (`cmd`) of `tracks` that hold a plugin kept switched off after a crash, and the
+    // question that names it.
+    CommitWithout {
+        cmd: String,
+        tracks: Vec<TrackId>,
+        names: Vec<String>,
+        message: String,
+    },
+    // The end of a record pass started from the window held takes that would change an edit-locked clip: place them?
+    // `held` is what was held when it opened, and `under` the edit-locked clips Place would cut then (id, start,
+    // end): the question closes when either changes (another pass, Undo, a clip locked under a take).
+    PlaceTakes {
+        message: String,
+        held: Vec<soundcraft_engine::io::HeldTake>,
+        under: Vec<(ClipId, Samples, Samples)>,
     },
     // A track's playlist menu › Delete Unused…: the unused playlists of all tracks.
     DeletePlaylists {
@@ -166,6 +193,8 @@ pub enum Dialog {
         opened: (&'static str, [bool; 8]),
         document_epoch: u64,
     },
+    // Setup › Current Timecode Position…, Current Feet+Frames Position… and Video Sync Offset….
+    Position(position_forms::PositionForm),
     // Clip › Loop…: `length` is typed in `format`, measured from `start` (the first selected clip's).
     // `filled` is the text the field opened with and the exact length it stands for.
     Loop {
@@ -276,7 +305,7 @@ fn midi_filter_selection(s: &Session) -> (&'static str, [bool; 8]) {
 pub struct Dialogs {
     pub open: Option<Dialog>,
     /// Runs once the session has been saved from `SaveChanges`.
-    after_save: Option<(String, Value)>,
+    pub(crate) after_save: Option<(String, Value)>,
     /// Import Audio's choice to link its file instead of copying it.
     link_audio: bool,
     /// The bit depth Export Clips as Files writes.
@@ -284,7 +313,7 @@ pub struct Dialogs {
     /// The Media Folder Import Audio copies its file to, instead of into the session.
     import_folder: Option<std::path::PathBuf>,
     /// A session the browser read while the open one had changes, waiting for `SaveChanges`.
-    pending_session: Option<(String, Vec<u8>)>,
+    pub(crate) pending_session: Option<(String, Vec<u8>)>,
     /// The naming scheme Strip Silence gives the clips it leaves, kept from one use to the next.
     pub strip_names: StripNames,
     /// The values Strip Silence last had, which it opens with next time.
@@ -336,10 +365,16 @@ pub struct Dialogs {
 }
 
 impl Dialogs {
+    /// The action waiting for the save a dialog asks about, which no longer waits here.
+    pub(crate) fn take_after_save(&mut self) -> Option<(String, Value)> {
+        self.after_save.take()
+    }
+
     /// Returns the stable UI identifier of the currently open dialog.
     pub fn open_name(&self) -> Option<&'static str> {
         self.open.as_ref().map(|d| match d {
             Dialog::NewTracks(_) => "new_tracks",
+            Dialog::DuplicateTracks { .. } => "duplicate_tracks",
             Dialog::NewSession { .. } => "new_session",
             Dialog::Bounce { .. } => "bounce",
             Dialog::ClipGain { .. } => "clip_gain",
@@ -351,7 +386,9 @@ impl Dialogs {
             Dialog::ClearClips { .. } => "clear_clips",
             Dialog::Unloop { .. } => "unloop",
             Dialog::DeleteTracks { .. } => "delete_tracks",
+            Dialog::CommitWithout { .. } => "commit_without",
             Dialog::DeletePlaylists { .. } => "delete_unused_playlists",
+            Dialog::PlaceTakes { .. } => "place_takes",
             Dialog::PathPrompt { .. } => "path",
             Dialog::Number { .. } => "number",
             Dialog::TempoChange { .. } => "tempo_change",
@@ -364,6 +401,7 @@ impl Dialogs {
             Dialog::Group { id: Some(_), .. } => "modify_group",
             Dialog::Session { .. } => "session",
             Dialog::MidiInputFilter { .. } => "midi_input_filter",
+            Dialog::Position(p) => p.name(),
             Dialog::Loop { .. } => "clip_looping",
             Dialog::ScoreSetup { .. } => "score_setup",
             Dialog::SaveChanges { .. } => "save_changes",
@@ -383,7 +421,7 @@ impl Dialogs {
     }
 
     /// The open session was replaced: closes a dialog that holds track, clip, source, marker or group ids, since the new
-    /// session can reuse those ids for other objects.
+    /// session can reuse those ids for other objects, or a reading of the old session.
     pub(crate) fn session_replaced(&mut self, document_epoch: u64) {
         self.document_epoch = document_epoch;
         self.ids_epoch = self.ids_epoch.wrapping_add(1);
@@ -391,6 +429,7 @@ impl Dialogs {
             self.open,
             Some(
                 Dialog::ClipGain { .. }
+                    | Dialog::DuplicateTracks { .. }
                     | Dialog::RenameTrack { .. }
                     | Dialog::RenameClip { .. }
                     | Dialog::MemoryLocation(_)
@@ -398,11 +437,14 @@ impl Dialogs {
                     | Dialog::ClearClips { .. }
                     | Dialog::Unloop { .. }
                     | Dialog::DeleteTracks { .. }
+                    | Dialog::CommitWithout { .. }
                     | Dialog::DeletePlaylists { .. }
+                    | Dialog::PlaceTakes { .. }
                     | Dialog::AutoRename { .. }
                     | Dialog::Spot(_)
                     | Dialog::Group { .. }
                     | Dialog::MidiInputFilter { .. }
+                    | Dialog::Position(_)
             )
         ) {
             self.open = None;
@@ -417,6 +459,15 @@ impl Dialogs {
 
     pub fn open_rename_track(&mut self, id: TrackId, name: &str) {
         self.set(Dialog::RenameTrack { id, name: name.to_string() });
+    }
+
+    /// Snapshot the targets so a selection change while the dialog is open cannot redirect it.
+    pub(crate) fn open_duplicate_tracks(&mut self, e: &Engine, tracks: Vec<TrackId>) -> bool {
+        if tracks.is_empty() || tracks.iter().any(|id| e.session().track(*id).is_none()) {
+            return false;
+        }
+        self.set(Dialog::DuplicateTracks { tracks, playlists: true, automation: true, inserts: true, sends: true, groups: false });
+        true
     }
 
     pub fn open_rename_clip(&mut self, id: ClipId, name: &str) {
@@ -506,6 +557,25 @@ impl Dialogs {
         true
     }
 
+    /// Track › Commit or Bounce (`cmd`): asks first when `tracks` hold a plugin kept switched off after a crash,
+    /// whose sound the new track would miss. False when there is nothing to ask.
+    pub fn open_commit(&mut self, e: &Engine, cmd: &str, tracks: Vec<TrackId>) -> bool {
+        let Some(message) = commit_without_message(e, &tracks) else { return false };
+        let names = tracks.iter().map(|id| e.session().track(*id).map_or_else(String::new, |t| t.name.clone())).collect();
+        self.set(Dialog::CommitWithout { cmd: cmd.into(), tracks, names, message });
+        true
+    }
+
+    /// A record pass held takes that would change an edit-locked clip: ask whether to place them, naming the
+    /// edit-locked clips. False when no take is held.
+    pub fn open_place_takes(&mut self, e: &Engine) -> bool {
+        let Some(message) = place_takes_message(&e.locked_takes) else { return false };
+        let held = e.locked_takes.held.clone();
+        let under = soundcraft_engine::io::edit_locked_under_held(e.session(), &held);
+        self.set(Dialog::PlaceTakes { message, held, under });
+        true
+    }
+
     /// Undo or Redo ran. They roll the session's id counter back, so a track, clip or group made afterwards can take the
     /// id of one an open Delete Track or Clear question, rename form or group dialog (Create, Modify or Duplicate)
     /// names: close it rather than let it delete, remove, rename or change the wrong one, and drop an OK a host client
@@ -516,6 +586,8 @@ impl Dialogs {
             self.open,
             Some(
                 Dialog::DeleteTracks { .. }
+                    | Dialog::CommitWithout { .. }
+                    | Dialog::DuplicateTracks { .. }
                     | Dialog::ClearClips { .. }
                     | Dialog::DeletePlaylists { .. }
                     | Dialog::Group { .. }
@@ -532,8 +604,13 @@ impl Dialogs {
 
     /// Opens `d` in place of any open dialog. Its first frame clears the keyboard focus and ignores Enter, as for a
     /// dialog opened when none was open.
-    pub(crate) fn set(&mut self, d: Dialog) {
+    pub(crate) fn set(&mut self, mut d: Dialog) {
         self.in_place = setup_forms::stays_open(self.hosted, &self.hosted_closed, &d, self.ids_epoch);
+        if self.in_place
+            && let (Some(Dialog::Position(open)), Dialog::Position(again)) = (&self.open, &mut d)
+        {
+            again.keep_refusal(open);
+        }
         self.open = Some(d);
         self.shown = false;
         self.duplicate_of = None;
@@ -603,6 +680,19 @@ impl Dialogs {
         true
     }
 
+    /// Whether the save that is asked for is the one before quitting.
+    pub(crate) fn saves_to_quit(&self) -> bool {
+        self.after_save.as_ref().is_some_and(|(id, _)| id == "app.quit")
+    }
+
+    /// Closes the question about saving that `id` waits for, and lets go of `id`.
+    pub(crate) fn drop_question(&mut self, id: &str) {
+        if matches!(&self.open, Some(Dialog::SaveChanges { then }) if then.0 == id) {
+            self.open = None;
+        }
+        self.after_save.take_if(|(then, _)| then == id);
+    }
+
     /// Open the dialog for a command; false when it opens none: the command has no dialog, or nothing to show in it, or
     /// must wait for the take being recorded (running it then says why). A pending Save-then-continue action is then left
     /// in place.
@@ -638,7 +728,9 @@ impl Dialogs {
                 return self.open_clear(e, ed.selected_clips.clone(), ed.selected_sources.clone());
             }
             "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
+            "track.duplicate" => return self.open_duplicate_tracks(e, e.target_tracks()),
             "track.delete" => return self.open_delete_tracks(e, e.target_tracks()),
+            "track.commit" | "track.bounce" => return self.open_commit(e, id, e.target_tracks()),
             "track.playlist_delete_unused" => return self.open_delete_playlists(e, &e.target_tracks()),
             "markers.add" => Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, soundcraft_model::MarkerKind::Marker, None, 1))),
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
@@ -730,7 +822,7 @@ impl Dialogs {
                 let length = soundcraft_time::format_length(clip.start, exact, format, s.sample_rate, &s.tempo, s.frame_rate);
                 Dialog::Loop { by: LoopBy::Count, count: 4, length: length.clone(), format, start: clip.start, filled: (length, exact) }
             }
-            _ => match path_dialog(id, &home, &name) {
+            _ => match position_forms::open(e.session(), id, self.document_epoch).or_else(|| path_dialog(id, &home, &name)) {
                 Some(d) => {
                     self.clip_bit_depth = "24".into();
                     d
@@ -757,8 +849,30 @@ fn group_dialog_command(id: Option<GroupId>, duplicate_of: Option<GroupId>, para
     }
 }
 
-/// Whether every track the Delete Track question named is still in the session under the name it showed.
-fn delete_tracks_unchanged(s: &Session, tracks: &[TrackId], names: &[String]) -> bool {
+/// Draws a question about `tracks` with the button `ok`. None until it is answered; then the command's parameters, or
+/// None with `changed` said when something replaced the named tracks while the question was open.
+fn named_tracks_question(
+    app: &mut SoundApp,
+    ui: &mut egui::Ui,
+    (tracks, names, message): (&[TrackId], &[String], &str),
+    (ok, changed): (&str, &str),
+    enter: bool,
+    first_frame: bool,
+) -> Option<Option<Value>> {
+    ui.set_max_width(340.0);
+    ui.label(message);
+    if !buttons_focused(ui, ok, enter, first_frame) {
+        return None;
+    }
+    if named_tracks_unchanged(app.engine.session(), tracks, names) {
+        return Some(Some(json!({"tracks": tracks.iter().map(|t| t.0).collect::<Vec<_>>()})));
+    }
+    app.ui.say(changed.to_owned());
+    Some(None)
+}
+
+/// Whether every track the Delete Track or Commit question named is still in the session under the name it showed.
+fn named_tracks_unchanged(s: &Session, tracks: &[TrackId], names: &[String]) -> bool {
     tracks.len() == names.len() && tracks.iter().zip(names).all(|(id, name)| s.track(*id).is_some_and(|t| &t.name == name))
 }
 
@@ -788,6 +902,40 @@ fn delete_tracks_message(s: &Session, tracks: &[TrackId]) -> Option<String> {
     Some(text)
 }
 
+/// The Commit question for tracks with a plugin that is kept switched off, or None when none of `tracks` has one.
+fn commit_without_message(e: &Engine, tracks: &[TrackId]) -> Option<String> {
+    let mut names = std::collections::BTreeSet::new();
+    let mut silent = Vec::new();
+    for t in tracks.iter().filter_map(|id| e.session().track(*id)) {
+        for (name, instrument) in e.switched_off_on(t.id) {
+            names.insert(name);
+            if instrument {
+                silent.push(t.name.as_str());
+            }
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let quoted = |names: Vec<&str>| names.iter().map(|n| format!("“{n}”")).collect::<Vec<_>>().join(", ");
+    let plugins = quoted(names.iter().map(String::as_str).collect());
+    let mut text = if soundcraft_dsp::plugin_activity::all_held() {
+        crate::localized_format!("Installed plugins are off because SoundCraft closed unexpectedly during playback: {plugins}.", plugins = plugins)
+    } else if names.len() == 1 {
+        crate::localized_format!("{plugin} is switched off because SoundCraft closed unexpectedly while using it.", plugin = plugins)
+    } else {
+        crate::localized_format!("{plugins} are switched off because SoundCraft closed unexpectedly while using them.", plugins = plugins)
+    };
+    text.push(' ');
+    text += &match silent.as_slice() {
+        [] if names.len() == 1 => crate::localization::text("What you commit will be without it.").to_owned(),
+        [] => crate::localization::text("What you commit will be without them.").to_owned(),
+        [track] => crate::localized_format!("Committing “{track}” gives you a silent track, because its instrument is off.", track = track),
+        _ => crate::localized_format!("Committing {tracks} gives you silent tracks, because their instruments are off.", tracks = quoted(silent)),
+    };
+    Some(text)
+}
+
 /// The clips and files of a Clear question that are still in the session: `clip.clear` refuses an id that is gone.
 fn clear_targets(s: &Session, clips: &[ClipId], sources: &[SourceId]) -> (Vec<ClipId>, Vec<SourceId>) {
     (clips.iter().copied().filter(|c| s.find_clip(*c).is_some()).collect(), sources.iter().copied().filter(|f| s.source(*f).is_some()).collect())
@@ -797,6 +945,32 @@ fn clear_targets(s: &Session, clips: &[ClipId], sources: &[SourceId]) -> (Vec<Cl
 /// names only the first few).
 fn clear_plugins(s: &Session, sources: &[SourceId]) -> Vec<(TrackId, String)> {
     soundcraft_engine::plugins_playing(s, &sources.iter().copied().collect()).map(|(track, plugin)| (track.id, plugin.plugin.clone())).collect()
+}
+
+/// The Place Take question: the edit-locked clips the held takes would change (the first few by name), what
+/// placing does, and where a take not placed stays. None when no take is held.
+fn place_takes_message(locked: &soundcraft_engine::io::LockedTakes) -> Option<String> {
+    const NAMED: usize = 5;
+    if locked.held.is_empty() {
+        return None;
+    }
+    let mut names: Vec<&str> = Vec::new();
+    for n in locked.held.iter().flat_map(|h| &h.locked) {
+        if !names.contains(&n.as_str()) {
+            names.push(n);
+        }
+    }
+    let mut listed = names.iter().take(NAMED).map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
+    if names.len() > NAMED {
+        listed = crate::localized_format!("{names} and {n} more", names = listed, n = names.len() - NAMED);
+    }
+    let mut text = crate::localized_format!("The take would change the edit-locked clip(s) {names}.", names = listed);
+    text += crate::localization::text(
+        " Place cuts the locked clip around the take, and the pieces stay edit-locked. Cancel leaves the take off the timeline",
+    );
+    text += crate::localization::text(" (they stay in the Clip List)");
+    text.push('.');
+    Some(text)
 }
 
 fn clear_message(s: &Session, clips: &[ClipId], sources: &[SourceId]) -> Option<String> {
@@ -862,6 +1036,20 @@ pub fn bounce_path(path: &str, format: EncodeFormat) -> std::path::PathBuf {
     let p = std::path::Path::new(path);
     let named = p.extension().and_then(std::ffi::OsStr::to_str).and_then(craft_audio::encode_format_for);
     if named == Some(format) { p.to_path_buf() } else { p.with_extension(format.extension()) }
+}
+
+/// What Duplicate Tracks copies along: playlists, automation, inserts, sends and group membership, in this order.
+fn duplicate_options(ui: &mut egui::Ui, options: [&mut bool; 5]) {
+    let labels = [
+        crate::localization::text("Playlists"),
+        crate::localization::text("Automation"),
+        crate::localization::text("Inserts"),
+        crate::localization::text("Sends"),
+        crate::localization::text("Group Membership"),
+    ];
+    for (value, label) in options.into_iter().zip(labels) {
+        crate::widgets::checkbox(ui, value, label);
+    }
 }
 
 /// The Bounce form's file row: a path field and a Browse button that also picks the format.
@@ -1075,7 +1263,9 @@ fn strip_silence_form(
 
 /// Puts what a dialog's command did on the status line, where its result says more than "done".
 fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
-    if cmd == "file.export_clips" {
+    if cmd == "transport.place_held_takes" {
+        app.ui.say(placed_takes_status(v));
+    } else if cmd == "file.export_clips" {
         let dir = v["dir"].as_str().unwrap_or_default();
         app.ui.say(if v["clipped"].as_u64().unwrap_or(0) == 0 {
             crate::localized_format!("Exported {} clip(s) to {}", v["written"], dir)
@@ -1214,6 +1404,7 @@ fn filter_floating_dialog_keys(app: &SoundApp, ctx: &egui::Context, floating: bo
 fn dialog_title(d: &Dialog) -> &str {
     match d {
         Dialog::NewTracks(_) => "New Tracks",
+        Dialog::DuplicateTracks { .. } => "Duplicate Tracks",
         Dialog::NewSession { .. } => "New Session",
         Dialog::Bounce { .. } => "Bounce Mix",
         Dialog::ClipGain { .. } => "Clip Gain",
@@ -1227,7 +1418,9 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::Unloop { .. } => "Unloop",
         Dialog::DeleteTracks { tracks, .. } if tracks.len() == 1 => "Delete Track",
         Dialog::DeleteTracks { .. } => "Delete Tracks",
+        Dialog::CommitWithout { .. } => "Commit Without a Plugin",
         Dialog::DeletePlaylists { .. } => "Delete Unused Playlists",
+        Dialog::PlaceTakes { .. } => "Place Take",
         Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
         Dialog::TempoChange { .. } => "Tempo Change (BPM)",
         Dialog::Spot(spot) if spot.copies() => "Spot Copy",
@@ -1239,10 +1432,37 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::Group { id: Some(_), .. } => "Modify Group",
         Dialog::Session { .. } => "Session Setup",
         Dialog::MidiInputFilter { .. } => "MIDI Input Filter",
+        Dialog::Position(p) => p.title(),
         Dialog::Loop { .. } => "Clip Looping",
         Dialog::ScoreSetup { .. } => "Score Setup",
         Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
         Dialog::SaveChanges { .. } => "Unsaved Changes",
+    }
+}
+
+/// Whether `d` is a Place Take question that no longer describes what Place would do. It is about the takes and the
+/// edit-locked clips it named: another pass (from the control port, say) changed what is held, or Undo or a lock
+/// changed the edit-locked clips under a take. Such a question closes, so Place never places takes it did not
+/// describe or cuts a clip it did not name.
+fn place_takes_question_is_stale(app: &SoundApp, d: &Dialog) -> bool {
+    let Dialog::PlaceTakes { held, under, .. } = d else { return false };
+    *held != app.engine.locked_takes.held
+        || *under != soundcraft_engine::io::edit_locked_under_held(app.engine.session(), &app.engine.locked_takes.held)
+}
+
+/// Duplicate Tracks' options and buttons; the command once Duplicate is pressed.
+fn duplicate_tracks_form(ui: &mut egui::Ui, tracks: &[TrackId], options: [&mut bool; 5], enter: bool) -> Option<(String, Value)> {
+    let [playlists, automation, inserts, sends, groups] = options;
+    duplicate_options(ui, [&mut *playlists, &mut *automation, &mut *inserts, &mut *sends, &mut *groups]);
+    let params = json!({"tracks": tracks, "playlists": playlists, "automation": automation, "inserts": inserts, "sends": sends, "groups": groups});
+    buttons(ui, "Duplicate", enter).then(|| ("track.duplicate".into(), params))
+}
+
+/// In the save question: that a recording made since the last save would be lost.
+fn unsaved_recording_note(app: &SoundApp, ui: &mut egui::Ui) {
+    if app.engine.has_unsaved_recording() {
+        let lost = crate::localization::text("The new recording isn't saved yet. If you don't save, it will be lost.");
+        ui.label(egui::RichText::new(lost).font(bold(13.0)));
     }
 }
 
@@ -1251,7 +1471,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let ctx = &ui.ctx().clone();
     audiosuite_window(app, ctx);
     crate::bounce::show(app, ctx);
+    crate::freeze::show(app, ctx);
     crate::import::show(app, ctx);
+    crate::save::show(app, ctx);
+    crate::work::show(app, ctx);
     // Whichever window shows, closing Strip Silence drops its rectangles and stops their scan.
     if !matches!(app.dialogs.open, Some(Dialog::StripSilence { .. } | Dialog::StripSilenceRename { .. })) {
         app.dialogs.strip_rectangles = StripRectangles::default();
@@ -1262,6 +1485,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         no_dialog_open(app, ctx);
         return;
     };
+    if place_takes_question_is_stale(app, &d) {
+        app.dialogs.shown = false;
+        return;
+    }
     // On the first frame a dialog is drawn, clear the keyboard focus a widget outside it may still hold, and ignore Enter:
     // an Enter in that frame is the one that opened the dialog from a menu item or the command palette.
     let first_frame = !std::mem::replace(&mut app.dialogs.shown, true);
@@ -1337,6 +1564,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     if let Some(params) = tracks.show(ui, enter) {
                         action = Some(("track.new".into(), params));
                     }
+                }
+                Dialog::DuplicateTracks { tracks, playlists, automation, inserts, sends, groups } => {
+                    let form = duplicate_tracks_form(ui, tracks, [playlists, automation, inserts, sends, groups], enter);
+                    action = form.or(action.take());
                 }
                 Dialog::Bounce { path, format, bit_depth, sample_rate, normalize, dither } => {
                     bounce_file_row(app, ui, path, format);
@@ -1445,17 +1676,18 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     *shown = drawn;
                 }
                 Dialog::DeleteTracks { tracks, names, message } => {
-                    ui.set_max_width(340.0);
-                    ui.label(message.as_str());
                     // The keyboard focus starts on Delete, so Enter deletes, Tab reaches Cancel and Escape cancels.
-                    if buttons_focused(ui, "Delete", enter, first_frame) {
-                        if delete_tracks_unchanged(app.engine.session(), tracks, names) {
-                            action = Some(("track.delete".into(), json!({"tracks": tracks.iter().map(|t| t.0).collect::<Vec<_>>()})));
-                        } else {
-                            // Something replaced the named tracks while the question was open: delete nothing.
-                            keep = false;
-                            app.ui.say(crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned());
-                        }
+                    let changed = crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.");
+                    if let Some(answer) = named_tracks_question(app, ui, (tracks, names, message), ("Delete", changed), enter, first_frame) {
+                        keep = answer.is_some();
+                        action = answer.map(|params| ("track.delete".into(), params));
+                    }
+                }
+                Dialog::CommitWithout { cmd, tracks, names, message } => {
+                    let changed = crate::localization::text("The tracks changed since Commit was chosen; nothing was committed.");
+                    if let Some(answer) = named_tracks_question(app, ui, (tracks, names, message), ("Commit Anyway", changed), enter, first_frame) {
+                        keep = answer.is_some();
+                        action = answer.map(|params| (cmd.clone(), params));
                     }
                 }
                 Dialog::DeletePlaylists { rows } => {
@@ -1468,6 +1700,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         }
                     }
                 }
+                Dialog::PlaceTakes { message, .. } => action = place_takes_form(ui, message, enter, first_frame).or(action.take()),
                 Dialog::Unloop { clips } => {
                     ui.set_max_width(340.0);
                     ui.label(crate::localization::text(
@@ -1494,6 +1727,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 | Dialog::Fades { .. }
                 | Dialog::Session { .. }
                 | Dialog::MidiInputFilter { .. }
+                | Dialog::Position(_)
                 | Dialog::ScoreSetup { .. }
                 | Dialog::NewSession { .. }
                 | Dialog::MemoryLocation(_)
@@ -1583,10 +1817,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 Dialog::SaveChanges { then } => {
                     let name = &app.engine.session().name;
                     let revert = then.0 == "session.revert";
-                    // Discarding here is the whole point: carry `replace: true` so `session.open` doesn't refuse it (#2027).
+                    // Discarding here is the whole point: carry `replace: true` so the command doesn't refuse it (#2027, #3446).
                     let discard = || {
                         let mut params = then.1.clone();
-                        if let (true, Value::Object(map)) = (then.0 == "session.open", &mut params) {
+                        if let (true, Value::Object(map)) = (matches!(then.0.as_str(), "session.new" | "session.open" | "session.close"), &mut params) {
                             map.insert("replace".into(), json!(true));
                         }
                         (then.0.clone(), params)
@@ -1603,6 +1837,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         }
                     } else {
                         ui.label(crate::localized_format!("Save changes to “{name}” before closing?", name = name));
+                        unsaved_recording_note(app, ui);
                         ui.separator();
                         ui.horizontal(|ui| {
                             if ui.button(crate::localization::text("Don't Save")).clicked() {
@@ -1634,6 +1869,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.dialogs.pending_session = None;
         ctx.memory_mut(|m| m.data.remove::<bool>(egui::Id::unique("dlg_cancel")));
     }
+    cancel_opening_for_quit(app, &d, action.is_some());
     if let Some(strip) = rename_from
         && keep
     {
@@ -1671,53 +1907,117 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         keep = false;
         action = None;
     }
+    let mut done = false;
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
     if let Some((cmd, params)) = action {
-        keep = run_dialog_action(app, &d, &cmd, params);
+        (keep, done) = run_dialog_action(app, &d, &cmd, params);
     }
     // A publication began before the save: it is refused, so what waited on it is dropped. Say so.
     if saving && crate::bounce::publishing(app) && app.dialogs.after_save.take().is_some() {
         app.ui.say(crate::localization::text("Wait for the bounce to finish publishing: nothing was saved and the session stays open").to_owned());
     }
-    if saving
-        && let Some((then, params)) = app.dialogs.after_save.take()
-        && !app.engine.is_dirty()
-        && let Err(e) = run_then(app, &then, params)
-    {
-        app.ui.status = crate::localization::error_text(&e);
+    if saving {
+        run_after_save(app, done);
     }
     if keep {
         app.dialogs.open = Some(d);
     } else {
         // A preset save's outcome belongs to the dialog that made it, not the next one.
         ctx.memory_mut(|m| m.data.remove::<String>(attribute_preset_outcome_key()));
+        // An Escape while nothing in the form has the focus closes it here.
+        if let Dialog::Position(p) = &d {
+            p.clear_refusal(&mut app.ui.status);
+        }
     }
     setup_forms::close_stale(app);
 }
 
-/// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open.
-fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -> bool {
+/// Quitting without saving: the session still being read isn't opened. (Save can still be backed out of.)
+fn cancel_opening_for_quit(app: &mut SoundApp, d: &Dialog, answered: bool) {
+    if answered && matches!(d, Dialog::SaveChanges { then } if then.0 == "app.quit") {
+        crate::opening::cancel(app);
+    }
+}
+
+/// Goes on with what waited for a save, once it is `done`: a failed one goes no further, also when the session had no
+/// change of its own to save.
+fn run_after_save(app: &mut SoundApp, done: bool) {
+    let Some((then, params)) = app.dialogs.after_save.take().filter(|_| done && !app.engine.is_dirty()) else { return };
+    if !app.unstored_plugins.is_empty() {
+        // Saved, but without a change made in a plugin's window: ask again, now that the user can know.
+        let why = "The session was saved, but a plugin's newest settings couldn't be read. Save tries again, Don't Save goes on without them.";
+        app.ui.say(crate::localization::text(why).to_owned());
+        app.dialogs.open = Some(Dialog::SaveChanges { then: (then, params) });
+        return;
+    }
+    if then == "app.quit" {
+        crate::opening::cancel(app);
+    }
+    if let Err(e) = run_then(app, &then, params, true) {
+        app.ui.status = crate::localization::error_text(&e);
+    }
+}
+
+/// What the status line says after `transport.place_held_takes`: the clips placed, whether a locked clip was cut,
+/// and the takes left out because their track, playlist or file is gone.
+fn placed_takes_status(v: &Value) -> String {
+    let n = |key: &str| v[key].as_u64().unwrap_or(0);
+    let left_out = crate::localized_format!("{} take(s) not placed: their track, playlist or file is no longer in the session", n("left_out"));
+    if n("placed") == 0 {
+        return left_out;
+    }
+    let mut text = crate::localized_format!("Placed {} clip(s)", n("placed"));
+    if n("cut") > 0 {
+        text += crate::localization::text("; the edit-locked clip was cut around the take");
+    }
+    if n("left_out") > 0 {
+        text = format!("{text}; {left_out}");
+    }
+    text
+}
+
+/// The Place Take question; the command to run once Place is pressed. The keyboard focus starts on Place (`focus`,
+/// the first frame), so Enter places, Tab reaches Cancel and Escape keeps the take off the timeline.
+fn place_takes_form(ui: &mut egui::Ui, message: &str, enter: bool, focus: bool) -> Option<(String, Value)> {
+    ui.set_max_width(340.0);
+    ui.label(message);
+    buttons_focused(ui, "Place", enter, focus).then(|| ("transport.place_held_takes".into(), json!({})))
+}
+
+/// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open and whether the command went through.
+fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -> (bool, bool) {
     if cmd == "file.import_audio" {
         // Decoded in the background so a long file doesn't freeze the app (#597).
         crate::import::start(app, params);
-        return d.floats();
+        return (d.floats(), true);
     }
     if cmd == "file.import_video" {
         // Read, and its soundtrack decoded, in the background too (#2252).
         crate::import::start_video(app, params);
-        return d.floats();
+        return (d.floats(), true);
     }
-    match run_then(app, cmd, params) {
-        Ok(v) => report(app, cmd, &v),
+    if crate::save::start(app, cmd, &params) {
+        return (d.floats(), true);
+    }
+    match run_then(app, cmd, params, matches!(d, Dialog::SaveChanges { .. })) {
+        Ok(v) => {
+            // A save that couldn't copy a file asks for it back and for another save: closing or replacing the
+            // session now would hide that, and lose the audio the next save needs.
+            if cmd.starts_with("session.save") && v["warning"].is_string() {
+                app.dialogs.after_save = None;
+                app.dialogs.pending_session = None;
+            }
+            report(app, cmd, &v);
+        }
         Err(e) => {
             app.ui.status = crate::localization::error_text(&e);
             // A floating window (Strip Silence) stays open as it does on success, so the selection or settings can be
             // corrected. A group the command refuses (a name already in use) keeps its form, so what was typed and
             // ticked can be corrected instead of entered again.
-            return d.floats() || matches!(d, Dialog::Group { .. });
+            return (d.floats() || matches!(d, Dialog::Group { .. }), false);
         }
     }
-    d.floats()
+    (d.floats(), true)
 }
 
 /// The whole-number range a number dialog's command takes, if it takes only whole numbers.
@@ -1735,8 +2035,8 @@ fn number_params(cmd: &str, key: &str, value: f64) -> Value {
     if key == "by_seconds" { json!({"by": {"seconds": value}}) } else { json!({key: value}) }
 }
 
-/// Runs a dialog's command, or what `SaveChanges` carries on with.
-fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, String> {
+/// Runs a dialog's command, or what `SaveChanges` carries on with (`answering`).
+pub(crate) fn run_then(app: &mut SoundApp, cmd: &str, params: Value, answering: bool) -> Result<Value, String> {
     if cmd == OPEN_PENDING {
         open_pending_session(app);
         return Ok(Value::Null);
@@ -1747,7 +2047,7 @@ fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, Strin
         app.bounce_close_decided = true;
         return Ok(Value::Null);
     }
-    app.run(cmd, params)
+    if answering { crate::opening::answer(app, cmd, params) } else { crate::opening::run(app, cmd, params) }
 }
 
 /// Cancel/OK row; returns true when OK was pressed (or Enter).
@@ -2380,6 +2680,103 @@ mod tests {
         assert_eq!(app.engine.session().tracks.len(), tracks);
     }
 
+    /// A save that couldn't copy a linked file keeps the session open with its warning. Once the file is back, the
+    /// same answer saves and closes.
+    #[test]
+    fn a_save_with_a_warning_does_not_go_on_to_close_the_session() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-warned-close-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("away.wav");
+        let tone = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 48_000]] };
+        let bytes = craft_audio::encode(&tone, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap();
+        std::fs::write(&file, &bytes).unwrap();
+
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        app.run("file.import_audio", json!({"paths": [file.to_string_lossy()], "link": true})).unwrap();
+        app.run("session.save_as", json!({"path": dir.join("Song/Song.scraft").to_string_lossy()})).unwrap();
+        // The link names another network share, which the saved session can't open.
+        let share = r"\\studio-nas\loops\away.wav";
+        let disk = soundcraft_mix::open_streamed(&file, 48_000, 0).unwrap().expect("a WAV plays from disk");
+        let s = app.engine.session_mut();
+        s.sources[0].path = share.into();
+        let id = s.sources[0].id;
+        s.pool.insert(id, disk);
+
+        let save_and_close = |app: &mut SoundApp| {
+            app.dialogs.open = Some(Dialog::SaveChanges { then: ("session.close".into(), json!({})) });
+            let enter = key(egui::Key::Enter, egui::Modifiers::NONE);
+            let mut release = enter.clone();
+            if let egui::Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+            }
+            for events in [vec![], vec![], vec![enter], vec![release]] {
+                dialog_frame(&ctx, app, events);
+            }
+        };
+        std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(1 << 10).unwrap();
+        save_and_close(&mut app);
+        assert_eq!(app.engine.session().sources.len(), 1, "the session stays open");
+        assert!(app.ui.status.starts_with(share), "{}", app.ui.status);
+        assert!(app.dialogs.open.is_none() && app.dialogs.after_save.is_none());
+
+        std::fs::write(&file, &bytes).unwrap();
+        save_and_close(&mut app);
+        assert!(app.engine.session().sources.is_empty(), "nothing was left out, so it closes: {}", app.ui.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Save in the question about a plugin's change goes on only when that change is in the file: it asks again when the
+    /// plugin still can't be read, and a save that fails leaves the session open.
+    #[test]
+    fn save_goes_on_only_when_the_plugin_change_is_saved() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-save-unread-plugin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let (mut app, readable) = crate::tests::app_with_an_unread_change();
+        app.run("session.save_as", json!({"path": dir.join("Song.scraft")})).unwrap();
+        let tracks = app.engine.session().tracks.len();
+        let press_save = |app: &mut SoundApp| {
+            for _ in 0..3 {
+                dialog_frame(&ctx, app, vec![]);
+            }
+            let press = key(egui::Key::Enter, egui::Modifiers::NONE);
+            let mut release = press.clone();
+            if let egui::Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+            }
+            dialog_frame(&ctx, app, vec![press]);
+            dialog_frame(&ctx, app, vec![release]);
+            // Long audio is saved in the background.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while app.saves.busy() {
+                assert!(std::time::Instant::now() < deadline, "{}", app.ui.status);
+                crate::save::step(app, &ctx);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        assert!(ask_to_save(&mut app, "session.close", &json!({})));
+        press_save(&mut app);
+        assert_eq!(app.engine.session().tracks.len(), tracks, "not read: the session stays");
+        assert_eq!(app.dialogs.open_name(), Some("save_changes"), "and the question comes again");
+
+        // A file where the folder to save into should be.
+        let song = app.engine.path.clone().unwrap();
+        app.engine.path = Some(format!("{song}/in the way.scraft"));
+        press_save(&mut app);
+        assert_eq!(app.engine.session().tracks.len(), tracks, "a failed save goes no further: {}", app.ui.status);
+        assert_eq!(app.dialogs.open_name(), None, "{}", app.ui.status);
+
+        app.engine.path = Some(song);
+        readable.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(ask_to_save(&mut app, "session.close", &json!({})));
+        press_save(&mut app);
+        assert!(app.engine.session().tracks.is_empty(), "saved, so the session closes: {}", app.ui.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Don't Save, answered while the mix is being written, quits once it is written: the question is not asked again.
     #[test]
     fn dont_save_answered_during_publication_quits_without_asking_again() {
@@ -2393,7 +2790,7 @@ mod tests {
             assert!(app.bounce.is_some() && std::time::Instant::now() < deadline, "{}", app.ui.status);
             crate::bounce::step(&mut app, &ctx);
         }
-        assert!(run_then(&mut app, "app.quit", json!({})).is_ok());
+        assert!(run_then(&mut app, "app.quit", json!({}), false).is_ok());
         assert!(!app.quit_requested, "the quit waits for the write");
         let mut closed = false;
         while app.bounce.is_some() {
@@ -2523,6 +2920,27 @@ mod tests {
         e.execute("edit.select", &json!({"clips": [clip.0]})).unwrap();
         assert!(!d.open_for_command(&e, "clip.unloop"));
         assert!(d.after_save.is_some(), "an Unloop that opens nothing must not drop the action waiting on Save");
+    }
+
+    /// Save in the question Quit asks: with audio to write, the app quits once it is all saved.
+    #[test]
+    fn quit_waits_for_the_save_its_question_started() {
+        let dir = std::env::temp_dir().join(format!("sc-ui-save-then-quit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let song = dir.join("Song.scraft");
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.saves.at_least = 0;
+        app.dialogs.after_save = Some(("app.quit".into(), json!({})));
+        let prompt = Dialog::PathPrompt { cmd: "session.save_as".into(), key: "path".into(), title: String::new(), path: String::new() };
+        run_dialog_action(&mut app, &prompt, "session.save_as", json!({"path": song}));
+        assert!(app.saves.busy() && !app.quit_requested && !song.exists());
+        let ctx = egui::Context::default();
+        while app.saves.busy() {
+            crate::save::step(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.quit_requested && song.exists(), "{}", app.ui.status);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3400,5 +3818,162 @@ mod tests {
         app.handle_transport(0.0);
         dialog_frame(&ctx, &mut app, vec![key(egui::Key::N, cmd)]);
         assert!(matches!(app.dialogs.open, Some(Dialog::NewSession { .. })), "after Stop Cmd+N opens New Session");
+    }
+
+    /// An audio track whose clips (start, length) come from recorded files, the first `locked` of them
+    /// edit-locked, and a take of `take.1` frames recorded at `take.0` that is held over them. Each file is a
+    /// new one in `dir`.
+    fn held_audio_take(dir: &std::path::Path, clips: &[(i64, usize)], locked: usize, take: (i64, usize)) -> (Engine, Vec<ClipId>) {
+        std::fs::create_dir_all(dir).unwrap();
+        let wav = |name: &str, frames: usize| {
+            let path = dir.join(name);
+            let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; frames]] };
+            std::fs::write(&path, craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+            path
+        };
+        let mut e = Engine::default();
+        let id = e.execute("track.new", &json!({"name": "Vox", "kind": "audio", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let t = soundcraft_model::TrackId(id);
+        for (k, (at, frames)) in clips.iter().enumerate() {
+            soundcraft_engine::io::add_recording(&mut e, *at, vec![(t, wav(&format!("Base_{k}.wav"), *frames))], None);
+        }
+        let ids: Vec<ClipId> = e.session().tracks[0].clips().iter().map(|c| c.id).collect();
+        e.execute("clip.edit_lock", &json!({"clips": ids[..locked].iter().map(|c| c.0).collect::<Vec<_>>()})).unwrap();
+        assert!(soundcraft_engine::io::add_recording(&mut e, take.0, vec![(t, wav("Take_01.wav", take.1))], None).is_empty());
+        (e, ids)
+    }
+
+    /// The Place Take question names the edit-locked clip the held take would change. Escape keeps the take off
+    /// the timeline; Place cuts the locked clip around it, the pieces staying edit-locked, as one undo step.
+    #[test]
+    fn place_take_question_names_the_locked_clip_and_places_only_on_place() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let dir = std::env::temp_dir().join(format!("soundcraft-place-question-{}", std::process::id()));
+        let (e, ids) = held_audio_take(&dir, &[(0, 96_000)], 1, (48_000, 24_000));
+        let locked = e.session().find_clip(ids[0]).unwrap().1.clone();
+        let mut app = SoundApp::new(e, None, crate::Services::default());
+        let clips = |app: &SoundApp| app.engine.session().tracks[0].clips().iter().map(|c| (c.start, c.end(), c.edit_locked)).collect::<Vec<_>>();
+        let before = clips(&app);
+        assert!(app.dialogs.open_place_takes(&app.engine));
+        match &app.dialogs.open {
+            Some(Dialog::PlaceTakes { message, .. }) => assert!(message.contains(&format!("\"{}\"", locked.name)), "{message}"),
+            other => panic!("{other:?}"),
+        }
+        dialog_frame(&ctx, &mut app, vec![]);
+        assert!(crate::framework::widget_has_keyboard(&ctx), "the question takes the keyboard focus");
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
+        assert!(app.dialogs.open.is_none());
+        assert_eq!(clips(&app), before, "Escape places nothing");
+        assert!(!app.engine.locked_takes.held.is_empty(), "the take is still held");
+
+        assert!(app.dialogs.open_place_takes(&app.engine));
+        dialog_frame(&ctx, &mut app, vec![]);
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        let after = clips(&app);
+        assert!(after.windows(2).all(|w| w[0].1 <= w[1].0), "no overlap: {after:?}");
+        assert_eq!(after.iter().filter(|c| c.2).map(|c| (c.0, c.1)).collect::<Vec<_>>(), [(0, 48_000), (72_000, before[0].1)], "{after:?}");
+        assert!(app.engine.locked_takes.held.is_empty());
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(clips(&app), before, "one undo step");
+    }
+
+    /// The Place Take question places only the takes it described: when another pass (one the control port ran,
+    /// which holds its take without asking) replaces what is held while the question is open, the question closes
+    /// and nothing is placed. The later take stays held for an intentional Place Held Takes.
+    #[test]
+    fn place_take_question_never_places_a_later_pass() {
+        use soundcraft_engine::io::LockedTakes;
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let dir = std::env::temp_dir().join(format!("soundcraft-place-later-{}", std::process::id()));
+        let (e, _) = held_audio_take(&dir, &[(0, 96_000)], 1, (48_000, 24_000));
+        let t = e.session().tracks[0].id;
+        let later_take = dir.join("Take_02.wav");
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 12_000]] };
+        std::fs::write(&later_take, craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        let mut app = SoundApp::new(e, None, crate::Services::default());
+        let clips = |app: &SoundApp| app.engine.session().tracks[0].clips().iter().map(|c| (c.start, c.end(), c.edit_locked)).collect::<Vec<_>>();
+        let before = clips(&app);
+        assert!(app.dialogs.open_place_takes(&app.engine));
+        dialog_frame(&ctx, &mut app, vec![]);
+        // Another pass ends while the question is open: its take replaces the held one.
+        app.engine.locked_takes = LockedTakes::default();
+        assert!(soundcraft_engine::io::add_recording(&mut app.engine, 12_000, vec![(t, later_take)], None).is_empty());
+        let later = app.engine.locked_takes.held.clone();
+        assert!(
+            later.len() == 1 && later[0].file.as_deref().is_some_and(|f| f.ends_with("Take_02.wav")),
+            "the later pass holds its own take: {later:?}"
+        );
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(app.dialogs.open.is_none(), "the question closes");
+        assert_eq!(clips(&app), before, "Place never placed the later take");
+        assert_eq!(app.engine.locked_takes.held, later, "the later take is still held");
+    }
+
+    /// The Place Take question names every edit-locked clip Place would cut. When a clip under the held take
+    /// becomes edit-locked while the question is open (`clip.edit_lock` from the control port, or an Undo that
+    /// brings one back), the held takes are unchanged but Place would cut a clip the question did not name: the
+    /// question closes and nothing is placed. The take stays held for an intentional Place Held Takes.
+    #[test]
+    fn place_take_question_closes_when_another_clip_under_the_take_is_edit_locked() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let dir = std::env::temp_dir().join(format!("soundcraft-place-relocked-{}", std::process::id()));
+        let (e, ids) = held_audio_take(&dir, &[(0, 60_000), (60_000, 36_000)], 1, (48_000, 24_000));
+        let b = ids[1];
+        let mut app = SoundApp::new(e, None, crate::Services::default());
+        let clips = |app: &SoundApp| app.engine.session().tracks[0].clips().iter().map(|c| (c.start, c.end(), c.edit_locked)).collect::<Vec<_>>();
+        assert!(app.dialogs.open_place_takes(&app.engine));
+        dialog_frame(&ctx, &mut app, vec![]);
+        let held = app.engine.locked_takes.held.clone();
+        app.run("clip.edit_lock", json!({"clips": [b.0]})).unwrap();
+        let before = clips(&app);
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(app.dialogs.open.is_none(), "the question closes");
+        assert_eq!(clips(&app), before, "Place never cut the clip the question did not name");
+        assert_eq!(app.engine.locked_takes.held, held, "the take is still held");
+    }
+
+    /// After Place, the status line says how many clips were placed and how many takes were left out (their track,
+    /// playlist or file is gone), and claims a cut only when a placed take cut an edit-locked clip.
+    #[test]
+    fn place_take_status_reports_takes_left_out() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-place-status-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = |name: &str, frames: usize| {
+            let path = dir.join(name);
+            let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; frames]] };
+            std::fs::write(&path, craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+            path
+        };
+        for both_gone in [true, false] {
+            let ctx = egui::Context::default();
+            crate::fonts::install(&ctx, true);
+            let mut e = Engine::default();
+            let mut tracks = Vec::new();
+            for name in ["A", "B"] {
+                let id = e.execute("track.new", &json!({"name": name, "kind": "audio", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap();
+                let t = soundcraft_model::TrackId(id);
+                soundcraft_engine::io::add_recording(&mut e, 0, vec![(t, wav(&format!("Base_{name}.wav"), 96_000))], None);
+                let base = e.session().track(t).unwrap().clips()[0].id;
+                e.execute("clip.edit_lock", &json!({"clips": [base.0]})).unwrap();
+                tracks.push(t);
+            }
+            let takes = tracks.iter().zip(["A", "B"]).map(|(t, n)| (*t, wav(&format!("Take_{n}.wav"), 24_000))).collect();
+            assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, takes, None).is_empty());
+            e.session_mut().sources.retain(|s| s.name != "Take_B" && !(both_gone && s.name == "Take_A"));
+            let mut app = SoundApp::new(e, None, crate::Services::default());
+            assert!(app.dialogs.open_place_takes(&app.engine));
+            dialog_frame(&ctx, &mut app, vec![]);
+            dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+            let status = app.ui.status.clone();
+            if both_gone {
+                assert!(status.contains("2 take(s) not placed") && !status.contains("cut"), "{status}");
+            } else {
+                assert!(status.contains("Placed 1 clip(s)") && status.contains("cut") && status.contains("1 take(s) not placed"), "{status}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -48,7 +48,8 @@ mod sizer;
 pub(crate) use editor::EditorLink;
 pub(crate) use host::HostContext;
 pub(crate) use instance::{
-    Hosted, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, RawParam, release_dropped,
+    Hosted, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, RawParam, Release, any_waiting, release_dropped,
+    release_waiting,
 };
 #[cfg(test)]
 use instance::{apply_transport, split_state};
@@ -70,7 +71,7 @@ const MAX_BUS_CHANNELS: u32 = 64;
 /// Capacity of the per-block event lists (preallocated: `process` never allocates).
 pub(crate) const EVENT_CAP: usize = 1024;
 /// Most parameter queues per block (preallocated; the host's side is sized to the plugin, see
-/// `Instance::size_param_queues`). Matches [`MAX_PARAMS`] so `requeue_all_values`
+/// `Instance::size_param_queues`). Matches [`MAX_PARAMS`] so `requeue_host_values`
 /// (used by `prepare` and `reactivate`) can never drop an exposed parameter.
 pub(crate) const PARAM_QUEUE_CAP: usize = MAX_PARAMS as usize;
 const _: () = assert!(PARAM_QUEUE_CAP >= MAX_PARAMS as usize);

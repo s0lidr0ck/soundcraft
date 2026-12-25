@@ -33,7 +33,9 @@
 //! - "Fixture Any Layout" (`Fx`): "Fixture Echo", but accepts every bus arrangement it is asked for.
 //!
 //! The module checks the host's module lifecycle the way real plugins depend on it (see "module
-//! lifecycle" below) and aborts the process when it is broken.
+//! lifecycle" below) and aborts the process when it is broken. With `VST3_FIXTURE_CRASH_IN` set,
+//! "Fixture Gain" ends the process itself: `state` when its state is restored, `second_activate`
+//! the second time it is activated.
 //!
 //! Test code: panics are fine here, the host must survive anything anyway.
 
@@ -105,6 +107,8 @@ thread_local! {
     static FAIL_NEXT_ACTIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FORGET_GAIN_ON_ACTIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ECHO_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HIDE_GAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SHOW_DOUBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Test hook: `fail_next_activate` makes the next `setActive(true)` on this thread fail;
@@ -120,6 +124,26 @@ extern "C" fn fixture_set_activation_mode(fail_next_activate: bool, forget_gain:
 #[unsafe(no_mangle)]
 extern "C" fn fixture_set_echo_memory(enabled: bool) {
     ECHO_MEMORY.with(|c| c.set(enabled));
+}
+
+/// Test hook: whether the gain is a plugin that allows only one copy of itself at a time.
+#[unsafe(no_mangle)]
+extern "C" fn fixture_set_one_copy(only: bool) {
+    ONE_COPY.store(only, Ordering::SeqCst);
+}
+
+/// Test hook: while `doubled` on this thread, the gain controller shows a restored gain as twice
+/// what the component's state holds and plays (as a synth that shows its octave another way than
+/// it saves it).
+#[unsafe(no_mangle)]
+extern "C" fn fixture_set_gain_shown_doubled(doubled: bool) {
+    SHOW_DOUBLE.with(|c| c.set(doubled));
+}
+
+/// Test hook: while `hidden` on this thread, the gain controller reports no usable gain value.
+#[unsafe(no_mangle)]
+extern "C" fn fixture_set_gain_hidden(hidden: bool) {
+    HIDE_GAIN.with(|c| c.set(hidden));
 }
 
 fn log_call(call: &'static str) {
@@ -198,6 +222,7 @@ struct GainProcessor {
     host_message: Mutex<Option<ComPtr<IMessage>>>,
     /// Offline blocks already posted (drives the repeated-send fixture sequence).
     message_block: AtomicU32,
+    _one: Live,
     /// Optional 1-sample-from-previous-block memory (`f32` bits), cleared on `setActive(true)`.
     prev_sample: AtomicU32,
     _live: Live,
@@ -276,6 +301,10 @@ impl IComponentTrait for GainProcessor {
     unsafe fn setActive(&self, state: TBool) -> tresult {
         log_call(if state != 0 { "setActive(true)" } else { "setActive(false)" });
         if state != 0 {
+            static ACTIVATIONS: AtomicU32 = AtomicU32::new(0);
+            if ACTIVATIONS.fetch_add(1, Ordering::SeqCst) == 1 {
+                crash_if_asked("second_activate");
+            }
             if FAIL_NEXT_ACTIVATE.with(|c| c.replace(false)) {
                 return kInternalError;
             }
@@ -293,6 +322,7 @@ impl IComponentTrait for GainProcessor {
         if unsafe { s.read(bytes.as_mut_ptr().cast(), 8, &mut n) } != kResultOk || n != 8 {
             return kResultFalse;
         }
+        crash_if_asked("state");
         let g = f64::from_le_bytes(bytes);
         if !(0.0..=1.0).contains(&g) {
             return kResultFalse;
@@ -310,6 +340,7 @@ impl IComponentTrait for GainProcessor {
 
 impl IAudioProcessorTrait for GainProcessor {
     unsafe fn setBusArrangements(&self, inputs: *mut SpeakerArrangement, n_in: i32, outputs: *mut SpeakerArrangement, n_out: i32) -> tresult {
+        crash_if_asked("arrangement");
         if n_in != 1 || n_out != 1 {
             return kResultFalse;
         }
@@ -583,7 +614,8 @@ impl IEditControllerTrait for GainController {
         let mut bytes = [0u8; 8];
         let mut n = 0;
         if unsafe { s.read(bytes.as_mut_ptr().cast(), 8, &mut n) } == kResultOk && n == 8 {
-            self.gain.store(f64::from_le_bytes(bytes).to_bits(), Ordering::Relaxed);
+            let shown = if SHOW_DOUBLE.with(|c| c.get()) { 2.0 } else { 1.0 };
+            self.gain.store((shown * f64::from_le_bytes(bytes)).to_bits(), Ordering::Relaxed);
         }
         kResultOk
     }
@@ -664,6 +696,7 @@ impl IEditControllerTrait for GainController {
     }
     unsafe fn getParamNormalized(&self, id: u32) -> f64 {
         match id {
+            7 if HIDE_GAIN.with(|c| c.get()) => f64::NAN,
             7 => f64::from_bits(self.gain.load(Ordering::Relaxed)),
             12 => f64::from_bits(self.freq.load(Ordering::Relaxed)),
             _ => 0.0,
@@ -1188,7 +1221,9 @@ impl IPluginFactoryTrait for Factory {
     unsafe fn createInstance(&self, cid: FIDString, iid: FIDString, obj: *mut *mut c_void) -> tresult {
         set_up_late_state();
         let cid = unsafe { *(cid as *const TUID) };
-        let unknown = if cid == GAIN_CID {
+        let unknown = if cid == GAIN_CID && ONE_COPY.load(Ordering::SeqCst) && GAINS.load(Ordering::SeqCst) > 0 {
+            None
+        } else if cid == GAIN_CID {
             ComWrapper::new(GainProcessor {
                 gain: AtomicU64::new(0.25f64.to_bits()),
                 mode: AtomicU64::new(0f64.to_bits()),
@@ -1196,6 +1231,7 @@ impl IPluginFactoryTrait for Factory {
                 conn: Mutex::new(None),
                 host_message: Mutex::new(None),
                 message_block: AtomicU32::new(0),
+                _one: Live::new(&GAINS),
                 prev_sample: AtomicU32::new(0.0f32.to_bits()),
                 _live: Live::new(&OBJECTS),
             })
@@ -1216,7 +1252,13 @@ impl IPluginFactoryTrait for Factory {
             ComWrapper::new(Synth { level: AtomicU32::new(0), _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
         } else if cid == ECHO_CID || cid == MONO_IN_CID || cid == ANY_LAYOUT_CID {
             let mono_in = (cid == MONO_IN_CID).then(|| AtomicU64::new(SpeakerArr::kMono));
-            ComWrapper::new(Echo { held: [AtomicU32::new(0), AtomicU32::new(0)], mono_in, any_layout: cid == ANY_LAYOUT_CID, _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
+            ComWrapper::new(Echo {
+                held: [AtomicU32::new(0), AtomicU32::new(0)],
+                mono_in,
+                any_layout: cid == ANY_LAYOUT_CID,
+                _live: Live::new(&OBJECTS),
+            })
+            .to_com_ptr::<FUnknown>()
         } else if let Some((buses, channels)) = [(WIDE16_CID, (16, 64)), (WIDE32_CID, (32, 2)), (WIDE65B_CID, (65, 2)), (WIDE65_CID, (1, 65))]
             .into_iter()
             .find_map(|(c, layout)| (c == cid).then_some(layout))
@@ -1269,6 +1311,10 @@ static ENTRY_THREAD: AtomicUsize = AtomicUsize::new(0);
 static FACTORIES: AtomicI64 = AtomicI64::new(0);
 /// Plugin objects alive: components, controllers, views.
 static OBJECTS: AtomicI64 = AtomicI64::new(0);
+/// Gain components alive.
+static GAINS: AtomicI64 = AtomicI64::new(0);
+/// The factory refuses a second gain component while there is one.
+static ONE_COPY: AtomicBool = AtomicBool::new(false);
 static TEARDOWN_REGISTERED: AtomicBool = AtomicBool::new(false);
 /// With `VST3_FIXTURE_LATE_STATE` set, the first plugin made sets up state that the process exit
 /// tears down, like a static a real plugin initialises lazily; the module exit needs it.
@@ -1300,6 +1346,13 @@ impl Drop for Live {
 fn violation(what: &str) -> ! {
     eprintln!("vst3-fixture: host contract violation: {what}");
     unsafe { _exit(3) }
+}
+
+/// Stands in for a plugin that crashes: the process is gone, and nothing of the host runs after it.
+fn crash_if_asked(at: &str) {
+    if std::env::var("VST3_FIXTURE_CRASH_IN").is_ok_and(|v| v == at) {
+        unsafe { _exit(9) }
+    }
 }
 
 /// The OS id of the calling thread (`std::thread::current` is gone in exit handlers).

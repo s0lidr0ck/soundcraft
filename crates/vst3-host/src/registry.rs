@@ -4,6 +4,7 @@ use crate::ffi::{Bundle, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN
 use crate::plugin::Vst3Plugin;
 use crate::scan as paths;
 use crate::{AUDIO_MODULE_CLASS, Vst3Descriptor, Vst3Error, parse_id};
+use soundcraft_dsp::plugin_activity::{self, Action, note};
 use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -150,6 +151,24 @@ fn info_for(r: &Registry, id: &str) -> Option<&'static PluginInfo> {
 /// `id` failed to start, and the copy that failed is the one it would be made from now.
 fn failed_now(r: &Registry, id: &str) -> bool {
     r.failed.get(id).is_some_and(|p| copy_for(r, id).is_some_and(|d| d.path == *p))
+}
+
+/// The name of `id` while it is kept switched off after a crash ([`plugin_activity::hold`]).
+fn held_now(r: &Registry, id: &str) -> Option<String> {
+    if !plugin_activity::any_held(crate::FORMAT) {
+        return None;
+    }
+    copy_for(r, id).map(|d| d.name).filter(|name| plugin_activity::is_held(crate::FORMAT, name))
+}
+
+pub fn held_name(id: &str) -> Option<String> {
+    parse_id(id)?;
+    let mut r = lock();
+    // The name comes from the list. When nothing has asked for it yet, it is only worth reading for a switched-off plugin.
+    if copy_for(&r, id).is_none() && plugin_activity::any_held(crate::FORMAT) {
+        r = ensure_scanned(r);
+    }
+    held_now(&r, id)
 }
 
 fn registry() -> &'static Mutex<Registry> {
@@ -1012,13 +1031,16 @@ fn build_info(d: &Vst3Descriptor, inst: &Instance) -> &'static PluginInfo {
 /// Finds the descriptor, loads its binary and creates an instance plus its (cached) info.
 fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Error> {
     // One of them may be the only copy its plugin allows.
-    crate::ffi::release_dropped();
+    crate::ffi::release_dropped(crate::ffi::Release::Ready);
     let cid = parse_id(id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
     let (mut desc, known) = {
         let r = ensure_scanned(lock());
         let desc = copy_for(&r, id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
         if r.failed.get(id) == Some(&desc.path) {
             return Err(Vst3Error::Instantiate(id.to_string(), "failed before".into()));
+        }
+        if held_now(&r, id).is_some() {
+            return Err(Vst3Error::Instantiate(id.to_string(), plugin_activity::held_reason().into()));
         }
         (desc, r.infos.contains_key(id))
     };
@@ -1029,7 +1051,18 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
     }
     // The file as it is just before its code is loaded: that is the copy this process then keeps.
     let at_load = stamp(&desc.path);
-    let made = Bundle::load(&desc.path).and_then(|b| b.instantiate(&cid));
+    let activity = note(crate::FORMAT, &desc.name, Action::Load);
+    let bundle = Bundle::load(&desc.path);
+    let made = bundle.and_then(|b| {
+        b.instantiate(&cid).or_else(|e| {
+            // Perhaps for a copy that still waits for its messages.
+            if !crate::ffi::release_waiting() {
+                return Err(e);
+            }
+            b.instantiate(&cid)
+        })
+    });
+    drop(activity);
     let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
     match made {
         Ok(inst) => {
@@ -1043,6 +1076,7 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
             let info = match r.infos.get(id).filter(|(d, _)| d.path == desc.path) {
                 Some((_, i)) if !(r.provisional.contains(id) && on_main_thread()) => *i,
                 _ => {
+                    let reading = note(crate::FORMAT, &desc.name, Action::Load);
                     let i = build_info(&desc, &inst);
                     if !on_main_thread() && i.params.iter().any(|p| p.unit == Unit::Choice) {
                         r.provisional.insert(id.to_string());
@@ -1055,13 +1089,18 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
                     } else {
                         r.mono_to_stereo.remove(id);
                     }
+                    // Only now: the plugin answered that question too.
+                    drop(reading);
                     i
                 }
             };
             Ok((inst, info))
         }
         Err(e) => {
-            r.failed.insert(id.to_string(), desc.path.clone());
+            // Perhaps refused for a copy that still waits, which only the UI thread can end: not for good then.
+            if !crate::ffi::any_waiting() {
+                r.failed.insert(id.to_string(), desc.path.clone());
+            }
             Err(e)
         }
     }
@@ -1073,6 +1112,7 @@ pub fn instantiate(id: &str) -> Result<Box<dyn Plugin>, Vst3Error> {
 
 pub fn instantiate_plugin(id: &str) -> Result<Vst3Plugin, Vst3Error> {
     let (inst, info) = instantiate_raw(id)?;
+    let _activity = note(crate::FORMAT, info.name, Action::SetUp);
     let mut p = Vst3Plugin::new(inst, info);
     p.prepare(48_000.0, 1024, 2);
     Ok(p)
@@ -1082,6 +1122,10 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     parse_id(id)?;
     let cached = {
         let r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+        // Before what is remembered of it: a plugin that is kept switched off doesn't play, known or not.
+        if held_now(&r, id).is_some() {
+            return None;
+        }
         let cached = info_for(&r, id);
         if let Some(i) = cached
             && !(r.provisional.contains(id) && on_main_thread())

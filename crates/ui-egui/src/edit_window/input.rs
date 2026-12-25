@@ -1,6 +1,6 @@
 use super::automation::{automation_id, breakpoint_at, plugin_range, shown_automation};
 use super::clips::fade_control_position;
-use super::drag::{ClipDrag, drag_snap, fade_curve_drag_value, fade_drag_range, spot_or_run};
+use super::drag::{ClipDrag, drag_snap, fade_curve_drag_value, fade_drag_range, refuse_drop, spot_or_run};
 use super::gain_line::{self, GainHit, GainLane};
 use super::layout::{sample_at, x_of};
 use super::{
@@ -67,11 +67,12 @@ fn fade_curve_handle_at(s: &Session, tl: Rect, lane: Rect, clip: &Clip, p: Pos2)
 
 pub const CLIP_FADER_TRAVEL: f32 = 200.0;
 
-/// Bottom-left of an audio clip's visible part, when Clip Gain Info is on or the clip has gain and it fits.
+/// Bottom-left of an audio clip's visible part, when Clip Gain Info is on or the clip has gain, or a bypassed one, and it fits.
 pub fn clip_gain_icon(s: &Session, tl: Rect, lane: Rect, clip: &Clip) -> Option<Rect> {
     let x0 = x_of(s, tl, clip.start).max(lane.min.x);
     let x1 = x_of(s, tl, clip.end()).min(lane.max.x);
-    let shown = matches!(clip.content, ClipContent::Audio { .. }) && (s.edit.flag("view.clip.gain_info") || clip.gain_db.abs() > 0.01);
+    let has_gain = || clip.gain_db.abs() > 0.01 || soundcraft_mix::clip_gain_bypassed(s, clip.id);
+    let shown = matches!(clip.content, ClipContent::Audio { .. }) && (s.edit.flag("view.clip.gain_info") || has_gain());
     (shown && x1 - x0 >= 48.0 && lane.height() >= 30.0).then(|| Rect::from_min_size(pos2(x0 + 4.0, lane.max.y - 16.0), vec2(9.0, 13.0)))
 }
 
@@ -151,12 +152,19 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
         && let Some(src) = resp.dnd_release_payload::<crate::DragSource>()
         && let Some(p) = ui.ctx().pointer_latest_pos()
     {
-        let s = app.engine.session();
-        let at = drag_snap(s, sample_at(s, tl, p.x).max(0), ui.input(|i| i.modifiers.command));
-        let spot = Spot::source(s, soundcraft_model::SourceId(src.0), track.id, at);
-        spot_or_run(app, spot);
+        let (s, source) = (app.engine.session(), soundcraft_model::SourceId(src.0));
+        if let Some(why) = ops::source_refusal(s, source, track.id) {
+            refuse_drop(app, crate::localization::error_text(&why));
+        } else {
+            let at = drag_snap(s, sample_at(s, tl, p.x).max(0), ui.input(|i| i.modifiers.command));
+            let spot = Spot::source(s, source, track.id, at);
+            spot_or_run(app, spot);
+        }
     }
-    if resp.dnd_hover_payload::<crate::DragSource>().is_some() {
+    // Outlined only where the file can land.
+    if let Some(src) = resp.dnd_hover_payload::<crate::DragSource>()
+        && ops::source_refusal(app.engine.session(), soundcraft_model::SourceId(src.0), track.id).is_none()
+    {
         ui.painter().rect_stroke(lane, 0.0, Stroke::new(2.0, Tokens::current().accent), StrokeKind::Inside);
     }
     // Audio files dropped from outside onto an instrument track load its sampler.
@@ -703,7 +711,7 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         ui.separator();
         for (label, cmd) in edits {
             if menu_button(ui, label, cmd, true) {
-                let _ = app.run(cmd, json!({}));
+                let _ = crate::work::run(app, cmd, json!({}));
             }
         }
     }

@@ -21,7 +21,8 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
         // The bars fill the window's width: room for the options on one line in English.
         .default_width(364.0)
         .show(ctx, |ui| {
-            let flags = app.engine.session().edit.flags.clone();
+            let flags = &app.engine.session().edit.flags;
+            let flags: std::collections::BTreeSet<String> = flags.iter().filter(|f| !f.starts_with(soundcraft_mix::SETTLED_FLAG)).cloned().collect();
             let expanded = flags.contains("view.transport.expanded");
             bar("Transport controls").show(ui, |ui, _| {
                 for (icon, cmd) in [
@@ -44,8 +45,14 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                     {
                         egui::Tooltip::for_widget(&resp).show(|ui| ui.label(why));
                     }
-                    if resp.clicked() {
-                        let _ = app.run(cmd, json!({}));
+                    // Rewind and Fast Forward act once when let go, even after a long hold.
+                    let acts = if matches!(cmd, "transport.rewind" | "transport.fast_forward") {
+                        crate::widgets::acts_on_release(&resp)
+                    } else {
+                        resp.clicked()
+                    };
+                    if acts {
+                        let _ = if cmd == "transport.record" { app.record_from_window() } else { app.run(cmd, json!({})) };
                     }
                 }
                 if flags.contains("view.transport.output_meters") {

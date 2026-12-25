@@ -75,20 +75,38 @@ Record-enable one or more MIDI or instrument tracks and record as usual (**Recor
 
 When the pass stops, each track that was record-enabled and active when it started gets a MIDI
 clip with what its input received: notes with their velocities, controllers, pitch bend, aftertouch and
-program changes. What a pass records is settled when it starts: a track put in record while it
-runs is recorded from the next pass, and one taken out of record keeps what it recorded. A track
-that received nothing gets no clip. The clip covers the pass, the punch range, or the loop. A punch
+program changes. During the pass, a MIDI or instrument track put in record starts recording at
+that moment, and one taken out of record ends its take there (a key still held then ends
+there). A key already held when a track is put in record is recorded from that moment only
+when the track was playing it then (input monitoring on, and its MIDI input took the key from when it was pressed);
+otherwise the track was not sounding it (taking a track out of record ends the notes it plays, and an input that
+does not take a key ends it or never plays it), and it is not recorded. Taking a track out of record and putting it
+back within one screen refresh does not end its notes: the audio engine never heard the track out of record. Each such part is a clip of its own, and the pass stays one undo step. In a loop pass
+every part covers the loop, so the parts of one track are one clip with what each part recorded. Changing a recording track's MIDI input during the pass
+ends its take at that moment (the transport plays on); it records again once taken out of record
+and put back. Audio tracks keep their record enable and input until the pass stops: the R button
+and the input selector refuse the change, and Undo leaves the input of a recording audio track as it is. Moving the
+playhead ends the pass, and with it every take of it. A track that received nothing gets no clip. The clip covers the pass, the punch range, or the loop. A punch
 stopped before its end (Stop, or Record pressed again) replaces only up to the stop: the notes after
 it stay, and a key held at the stop ends there. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
-from the start of the range.
+from the start of the range. An earlier note that still sounds where the take begins ends there,
+unless its clip is locked. No note is deleted for this, and none is stored shorter than one tick.
+So when the track's Real-Time Properties lengthen its notes, one that starts right before the take
+can still sound a moment into it: at most 9 ticks (960 make a quarter note), at 1000 % duration.
+Recording from an insertion point with pre-roll on starts at the
+insertion point: the pre-roll only plays, like a punch range with no end. Stopped inside the
+pre-roll, the pass records nothing. The audio take files of such a pass hold only the punch
+range: nothing of the pre-roll or post-roll is written, and a pass stopped in the pre-roll leaves
+no file.
 One **Undo** removes the take.
 
 Each event goes where the player heard the music when it arrived. The audio engine renders ahead of
 what comes out of the speakers by the output latency the audio driver reports with each buffer (the
 buffer plus the device's own output delay), and that is taken off, so a take played in time with
 the click lands on the beat at any buffer size. A key played before the first sound of a pass from
-stop goes to the start of the pass; in loop recording, a key heard just before the loop went round
+stop goes to the start of the pass, also when it is pressed after **Record** while the audio engine is
+still starting or the audio input is still being opened; in loop recording, a key heard just before the loop went round
 belongs to that round. Without a reported output latency, the position the engine was rendering is
 used. That includes WASAPI on Windows: the figure it gives (through cpal) counts the stream latency
 twice and was not the same from one launch to the next, so it is not taken, and MIDI recorded over
@@ -101,8 +119,9 @@ order things were played in.
 recordings. Choose **All** to record every recordable kind, **Only** to record only the checked
 kinds, or **All Except** to record every recordable kind except those checked. The choice is saved
 with the session. System Exclusive and real-time messages are not currently recorded, so their
-filter settings do not change a take. A filter change during recording applies to the next pass,
-so it cannot remove notes already played in this one.
+filter settings do not change a take. A filter change during recording applies to takes that start after it
+(the next pass, or a track put in record later in this one), so it cannot remove notes already played.
+Input Quantize goes by the same rule.
 Opening the dialog and cancelling it leaves the current filter unchanged. MIDI Thru continues to
 play incoming messages independently of this recording filter.
 

@@ -1340,6 +1340,67 @@ fn grouped_grabber_cancels_the_whole_preview_if_a_companion_locks_before_release
     assert!(announced(&h, &status), "and the live region speaks it");
 }
 
+/// A long take that is still being finished isn't drawn yet, so a clip dropped where it goes would
+/// cover it unseen: that drop is cancelled. A drop beside it goes ahead.
+#[test]
+fn a_clip_drop_never_covers_a_take_that_is_still_being_finished() {
+    use soundcraft_engine::io::{Recording, Take};
+    let dir = std::env::temp_dir().join(format!("soundcraft-drop-on-finishing-take-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (dx, moves) in [(160.0, false), (30.0, true)] {
+        let media = dir.join(format!("Stage {dx}"));
+        std::fs::create_dir_all(&media).unwrap();
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"count": 1, "format": "mono"})).unwrap();
+        let mut h = harness_with(engine);
+        let track = row_ids(&h)[0];
+        let app = h.state_mut();
+        app.autosave_dir = Some(media.join("Autosave"));
+        app.run("session.save_as", json!({"path": media.join("Song.scraft")})).unwrap();
+        app.run("edit.tool", json!({"tool": "grabber"})).unwrap();
+        app.run("edit.mode", json!({"mode": "slip"})).unwrap();
+        app.run("view.zoom_set", json!({"samples_per_px": 200})).unwrap();
+        app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+        // Record a take of `frames` at `start`, and Stop.
+        let record = |app: &mut SoundApp, name: &str, start: Samples, frames: u64| {
+            let path = soundcraft_engine::io::take_into(&media, std::path::Path::new(name));
+            let header = soundcraft_engine::io::take_header(&path, 48_000, 1, frames).unwrap();
+            let len = header.len() as u64 + frames * 4;
+            std::fs::write(&path, header).unwrap();
+            std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(len).unwrap();
+            app.take_plan =
+                Some(Recording { start, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path, channels: 1 }], placed: Vec::new() });
+            app.engine.transport.recording = true;
+            app.stop_play();
+        };
+        let clips =
+            |h: &Harness<SoundApp>| h.state().engine.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
+        record(app, "Vox_01.wav", 40_000, 32_000);
+        h.run_steps(3);
+        assert_eq!(clips(&h), [(40_000, 32_000)]);
+
+        let lane = row(&h, 0);
+        let grab = pos2(x_of(h.state().engine.session(), timeline(&h), 56_000), lane.min.y + lane.height() * 0.75);
+        let to = grab + vec2(dx, 0.0);
+        h.hover_at(grab);
+        h.drag_at(grab);
+        h.hover_at(grab + vec2(25.0, 0.0));
+        h.hover_at(to);
+        h.step();
+        let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("expected a held clip drag") };
+        let delta = drag.delta;
+        let frames = crate::app::playback::FINISH_IN_BACKGROUND / 4;
+        record(h.state_mut(), "Vox_02.wav", 80_000, frames);
+        assert!(h.state().finishing.is_some(), "the take is still being finished as the clip drops");
+        h.drop_at(to);
+        h.step();
+        let clip = 40_000 + if moves { delta } else { 0 };
+        assert_eq!(clips(&h), [(clip, 32_000), (80_000, frames as i64)], "the take is whole");
+        assert_eq!(h.state().ui.status.contains("cancelled"), !moves, "{}", h.state().ui.status);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn grouped_grabber_cross_track_move_still_leaves_the_companion() {
     let (mut h, clips, _) = grouped_grabber();
@@ -3486,7 +3547,8 @@ fn a_selection_made_while_recording_leaves_the_live_take_where_it_records() {
     for pass in [None, Some(1_000)] {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         app.record_start = 2_000;
-        app.take_plan = Some(soundcraft_engine::io::Recording { start: 2_000, pass, punch: None, rate: 48_000, takes: Vec::new() });
+        app.take_plan =
+            Some(soundcraft_engine::io::Recording { start: 2_000, pass, punch: None, rate: 48_000, takes: Vec::new(), placed: Vec::new() });
         let before = super::clips::live_take_span(&app, 1_500);
         assert!(before.is_some_and(|(_, shown)| shown.start == 2_000), "pass: {pass:?}");
         let edit = &mut app.engine.session_mut().edit;
@@ -6783,8 +6845,41 @@ fn bodies_in_row(h: &Harness<SoundApp>, i: usize, x0: f32) -> Vec<(Rect, Color32
 /// Where the current clip drag will leave `clip`: its track and start.
 fn move_landing(h: &Harness<SoundApp>, clip: ClipId) -> (TrackId, Samples) {
     let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("not moving") };
-    let (_, t, start) = super::drag::move_landings(&drag.plan, drag.delta, drag.copy).into_iter().find(|l| l.0 == clip).expect("the clip moves");
-    (t, start)
+    let (_, t, there) = super::drag::move_landings(&drag.plan, drag.delta, drag.copy).into_iter().find(|l| l.0 == clip).expect("the clip moves");
+    (t, there.start)
+}
+
+#[test]
+fn a_midi_clip_dragged_with_another_one_lands_on_the_bar_it_was_dropped_on() {
+    // Two bars at 120 bpm on a track that counts in bars and beats. From 8 s on the tempo is 60.
+    let mut e = soundcraft_engine::Engine::default();
+    e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+    e.execute("track.timebase", &json!({"tracks": ["Keys"], "ticks": true})).unwrap();
+    e.execute("event.tempo", &json!({"bpm": 60, "at": 384_000})).unwrap();
+    let [a, b] = [0, 96_000].map(|at| {
+        let r = e.execute("midi.new_clip", &json!({"track": "Keys", "start": at, "length": 96_000})).unwrap();
+        ClipId(r["clip"].as_u64().unwrap())
+    });
+    e.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    e.execute("edit.mode", &json!({"mode": "grid"})).unwrap();
+    e.execute("view.zoom_set", &json!({"samples_per_px": 1000})).unwrap();
+    e.execute("view.scroll", &json!({"to": 0})).unwrap();
+    e.execute("edit.select", &json!({"clips": [a.0, b.0]})).unwrap();
+    let mut h = harness_with(e);
+    h.run_steps(2);
+    // The second clip is grabbed and dropped on bar 6, at 12 s.
+    let from = pos2(clip_x(&h, 96_000) + 40.0, row(&h, 0).center().y);
+    let to = pos2(clip_x(&h, 576_000) + 40.0, from.y);
+    hold_drag(&mut h, from, to);
+    let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("not moving") };
+    let mut shown = super::drag::move_landings(&drag.plan, drag.delta, drag.copy);
+    shown.sort_by_key(|l| l.0.0);
+    assert_eq!(shown[1].2.start, 576_000, "shown on the bar line");
+    h.drop_at(to);
+    h.step();
+    let s = h.state().engine.session();
+    let landed = [a, b].map(|c| s.find_clip(c).unwrap().1.range());
+    assert_eq!([shown[0].2, shown[1].2], landed, "both land where the drag showed them, as long as it showed them");
 }
 
 #[test]
@@ -7300,6 +7395,75 @@ fn an_alt_drop_on_a_track_that_cannot_hold_the_clip_says_why() {
     let status = h.state().ui.status.clone();
     assert!(status.contains("can't land there"), "the status says why ({status})");
     assert!(announced(&h, &status), "and the live region speaks it");
+}
+
+/// A stereo track with a clip of a stereo file, above an empty mono track.
+fn width_harness(mode: &str) -> (Harness<'static, SoundApp>, ClipId) {
+    use soundcraft_model::ChannelFormat;
+    let mut s = Session::default();
+    let wide = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Wide"));
+    s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Narrow"));
+    let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 480_000]; 2] };
+    let src = soundcraft_engine::io::add_source(&mut s, "Door", buf, None, soundcraft_model::FileFormat::Wav);
+    let clip = s.new_clip_id();
+    ops::place_clip(&mut s, wide, Clip::audio(clip, "Door", src, 0, 0, 480_000));
+    let mut e = soundcraft_engine::Engine::new(s);
+    e.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+    (harness_with(e), clip)
+}
+
+/// #3302: the drag shows no landing and the drop says which widths don't match, also in Spot mode, before it asks where.
+#[test]
+fn a_stereo_clip_dragged_over_a_mono_track_does_not_land() {
+    for mode in ["slip", "spot"] {
+        let (mut h, clip) = width_harness(mode);
+        let from = pos2(timeline(&h).min.x + 60.0, row(&h, 0).center().y);
+        let to = pos2(from.x + 80.0, row(&h, 1).center().y);
+        let (before, steps) = (h.state().engine.session().tracks.clone(), h.state().engine.undo_history().len());
+        hold_drag(&mut h, from, to);
+        let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("not moving") };
+        assert_eq!(super::drag::ghost_landings(drag).count(), 0, "{mode}: no ghost of {clip:?}");
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::NotAllowed, "{mode}");
+        h.drop_at(to);
+        h.step();
+        assert!(h.state().dialogs.open.is_none(), "{mode}: nothing is asked");
+        assert_eq!(h.state().engine.session().tracks, before, "{mode}");
+        assert_eq!(h.state().engine.undo_history().len(), steps, "{mode}");
+        let status = h.state().ui.status.clone();
+        assert!(status.contains("2 channels on the 1-channel track Narrow"), "{mode}: {status}");
+        assert!(announced(&h, &status), "{mode}: and the live region speaks it");
+    }
+}
+
+/// #3302: the same for a file from the Clip List. The lane is outlined only where the file can land.
+#[test]
+fn a_stereo_file_dragged_from_the_clip_list_lands_only_where_it_fits() {
+    for mode in ["slip", "spot"] {
+        let (mut h, _) = width_harness(mode);
+        let is_file = |n: &egui_kittest::Node<'_>| n.accesskit_node().label().is_some_and(|l| l == "Door (2ch)");
+        let from = h.get_all_by_role(Role::ListBoxOption).find(is_file).expect("the file's row").rect().center();
+        let outlined = |h: &Harness<SoundApp>, i: usize| {
+            let lane = Stroke::new(2.0, Tokens::current().accent);
+            h.output().shapes.iter().any(|c| matches!(&c.shape, Shape::Rect(r) if r.stroke == lane && row(h, i).contains(r.rect.center())))
+        };
+        let over = |h: &Harness<SoundApp>, i: usize| pos2(timeline(h).min.x + 60.0, row(h, i).center().y);
+        let (wide, narrow) = (over(&h, 0), over(&h, 1));
+        hold_drag(&mut h, from, wide);
+        assert!(outlined(&h, 0), "{mode}: the stereo track takes it");
+        h.hover_at(narrow);
+        h.step();
+        assert!(!outlined(&h, 1), "{mode}: the mono track doesn't");
+        let steps = h.state().engine.undo_history().len();
+        h.drop_at(narrow);
+        h.step();
+        assert!(h.state().dialogs.open.is_none(), "{mode}: nothing is asked");
+        assert!(h.state().engine.session().tracks[1].clips().is_empty(), "{mode}");
+        assert_eq!(h.state().engine.undo_history().len(), steps, "{mode}");
+        let status = h.state().ui.status.clone();
+        assert!(status.contains("2 channels on the 1-channel track Narrow"), "{mode}: {status}");
+        assert!(announced(&h, &status), "{mode}: and the live region speaks it");
+    }
 }
 
 #[test]

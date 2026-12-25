@@ -1,17 +1,42 @@
 use super::{Dialog, SoundApp, Value, json};
 
 /// When `id` would close a session with unsaved changes, ask first; true when the question is
-/// open instead. A take in progress is stopped first, so it counts as a change.
+/// open instead. A take in progress is stopped first, so it counts as a change, as does what was last
+/// changed in a plugin's own window.
 pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     if !matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit" | OPEN_PENDING)
         || soundcraft_engine::find_command(id).is_some_and(|c| (c.enabled)(&app.engine).is_err())
     {
         return false;
     }
+    if id == "app.quit" {
+        crate::work::cancel(app);
+    }
+    // Refused while another session is being opened: the command says so, there is nothing to ask.
+    if id != "app.quit" && (app.opening.busy() || (app.remote_request && app.opening.pending())) {
+        return false;
+    }
     if app.engine.transport.recording {
         app.stop_play_unasked();
     }
+    app.finish_waiting_pass();
+    if crate::save::wait_for(app, id, params) {
+        return true;
+    }
     if !app.engine.is_dirty() {
+        // An insert edit an export held back, or one not polled yet, reaches the session first.
+        app.editor_poll_due = true;
+        app.apply_editor_edits();
+    }
+    if !app.engine.is_dirty() && (app.has_unsaved_changes() || !app.unstored_plugins.is_empty()) {
+        // A plugin changed in its own window: the session takes that change now. One that can't be read is asked about.
+        // (Another plugin that can't be read but reported no change isn't a reason to ask.)
+        app.capture_plugin_states();
+        if app.unstored_plugins.is_empty() && !app.engine.is_dirty() {
+            app.editor_states.clear();
+            return false;
+        }
+    } else if !app.engine.is_dirty() {
         return false;
     }
     app.dialogs.set(Dialog::SaveChanges { then: (id.into(), params.clone()) });
@@ -30,7 +55,7 @@ pub fn run_or_ask(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, 
     if ask_to_save(app, id, &params) {
         return Ok(Value::Null);
     }
-    app.run(id, params)
+    if matches!(id, "session.open" | "session.revert") { crate::opening::run(app, id, params) } else { crate::work::run(app, id, params) }
 }
 
 /// A path the engine needs as text (its commands take `"path": string`) that is not valid Unicode.
@@ -53,8 +78,16 @@ pub fn unicode(path: &std::path::Path) -> Result<&str, NotUnicode> {
 
 /// Opens a dropped, picked or command-line file by its extension: a session opens (asking to save
 /// first), an AAF or OMF opens the Session Data window, MIDI imports, and anything else imports as audio, decoded in the background so a long
-/// file doesn't freeze the window (#597). A name that is not valid Unicode goes on the status line.
+/// file doesn't freeze the window (#597). While a session is being opened, the file waits for it. A name that is not valid Unicode goes on the status line.
+/// While a notice about a plugin that crashed is up, the file waits until it is closed.
 pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
+    if super::plugin_crash::asking(app) {
+        app.open_after_crash_notice.push(path.to_path_buf());
+        return;
+    }
+    if app.opening.hold(path) {
+        return;
+    }
     let p = match unicode(path) {
         Ok(p) => p,
         Err(e) => {

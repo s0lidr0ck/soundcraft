@@ -5,8 +5,8 @@ use super::{CommandSpec, always, bad, command_specs, i64_or, str_param, track_pa
 use super::more_util::{midi_settings_of_copy, set_text, store_value, text, text_value, toggle_flag, unused, values_with_prefix};
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{BusId, ChannelFormat, ClipContent, OutputPath, Route, Session, SourceId, TrackId, TrackKind};
-use soundcraft_time::Timecode;
+use soundcraft_model::{BusId, ChannelFormat, ClipContent, Group, GroupId, OutputPath, Route, Session, SourceId, TrackId, TrackKind};
+use soundcraft_time::{TimeFormat, Timecode};
 use std::path::Path;
 
 /// An Options toggle; an `unused` one as in `view_more.rs`.
@@ -68,6 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |e, p| engine_settings(e, p, "setup.playback_engine")
         ),
         cmd!(noundo "setup.disk_allocation", "Disk Allocation...", ["Setup"], None, "{path?, track?} — the record folder for the session, or for one track", always, disk_allocation),
+        cmd!(noundo "setup.disk_cache", "Disk Cache", [], None, "{limit_mb?: 128..=65536, or null for the default} — the most memory all files played from disk may keep together; kept for the app, not the session. Returns limit_mb, used_mb and, after a change, saved", always, crate::disk_cache::command),
         cmd!(noundo "setup.peripherals", "Peripherals...", ["Setup"], None, "{settings?: {name: number|bool|string}} — control surface / sync device settings", always, peripherals),
         cmd!(
             "setup.io",
@@ -83,7 +84,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Current Timecode Position...",
             ["Setup"],
             None,
-            "{timecode: 'HH:MM:SS:FF'} — sets the session start so the insertion point reads this timecode",
+            "{timecode: 'HH:MM:SS:FF'} — sets the session start so the insertion point reads this timecode; one the session's timecode rate doesn't have is refused",
             always,
             current_timecode
         ),
@@ -138,7 +139,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Session Data...",
             ["File", "Import"],
             Some("Alt+Shift+I"),
-            "{path, tracks?: [names]} — imports tracks (clips, playlists, mixer, automation, audio) from another session",
+            "{path, tracks?: [names]} — imports tracks (clips, playlists, mixer, automation, audio, and the groups that link them) from another session",
             always,
             import_session_data
         ),
@@ -448,8 +449,16 @@ fn renames_to_own_name(s: &Session, action: &str, name: &str, to: &str) -> bool 
 
 fn current_timecode(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "setup.current_timecode";
-    let tc = str_param(p, "timecode").ok_or_else(|| bad(id, "`timecode` required (HH:MM:SS:FF)"))?;
-    let tc = Timecode::parse(tc).map_err(|err| bad(id, err.to_string()))?;
+    let label = str_param(p, "timecode").ok_or_else(|| bad(id, "`timecode` required (HH:MM:SS:FF)"))?.trim();
+    if !label.contains([':', ';', '.']) {
+        return Err(bad(id, "use HH:MM:SS:FF, e.g. 01:00:00:00"));
+    }
+    let tc = Timecode::parse(label).map_err(|err| bad(id, err.to_string()))?;
+    // As for any typed position: no minutes or seconds past 59, no frame number past the rate's last, no label drop-frame skips. The insertion
+    // point would read another timecode than the one asked for.
+    if e.session().parse_position(label, TimeFormat::Timecode).is_err() {
+        return Err(bad(id, format!("{label} doesn't exist at the session's timecode rate, {}", e.session().frame_rate.label())));
+    }
     let s = e.session_mut();
     let at = s.edit.selection.start.max(0);
     let abs = tc.to_samples(s.frame_rate, s.sample_rate);
@@ -653,6 +662,41 @@ fn midi_inputs(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"enabled": enabled, "applied": false}))
 }
 
+/// Brings the groups of `other` that still link two or more of the tracks that came along (`here`: the new track of each
+/// donor id). A name or letter a group here already has gives way, as for a duplicate.
+fn import_groups(s: &mut Session, other: &Session, here: &std::collections::BTreeMap<u64, TrackId>) {
+    use super::track::{free_group_letter, groups_suspended, suspended_flag};
+    for group in &other.groups {
+        let mut members: Vec<TrackId> = Vec::new();
+        for track in group.members.iter().filter_map(|t| here.get(&t.0)) {
+            // A damaged file can name a track twice.
+            if !members.contains(track) {
+                members.push(*track);
+            }
+        }
+        if members.len() < 2 {
+            continue;
+        }
+        let free = if s.groups.iter().any(|g| g.letter == group.letter) { free_group_letter(s) } else { Some(group.letter) };
+        // Out of letters, a group shares the last one, as a new group does, and names may repeat too: looking for a free
+        // one among any number of groups in a file could take minutes.
+        let name = if free.is_some() && s.groups.iter().any(|g| g.name == group.name) {
+            super::duplicate_group_name(s, &group.name)
+        } else {
+            group.name.clone()
+        };
+        let letter = free.unwrap_or('z');
+        let id = GroupId(s.alloc());
+        // Suspend All Groups is this session's own: one that is only off for it there is on, and it turns this one off here.
+        let mut active = group.active || other.edit.flag(&suspended_flag(group.id));
+        if active && groups_suspended(s) {
+            s.edit.set_flag(&suspended_flag(id), true);
+            active = false;
+        }
+        s.groups.push(Group { id, name, letter, members, active, ..group.clone() });
+    }
+}
+
 fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "file.import_session_data";
     let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad(id, "`path` required"))?.to_string();
@@ -684,15 +728,16 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     needed.sort_by_key(|x| (!samples.contains(x), x.0));
     needed.dedup();
     let sr = e.session().sample_rate.hz();
-    let mut reader = crate::io::SourceReader::new(e, sr);
+    let original = crate::io::backup_original(Path::new(&path), &other).unwrap_or_else(|| Path::new(&path).to_path_buf());
+    let mut reader = crate::io::SourceReader::new(e, sr, crate::io::DecodedAudioUse::from_session(e.session()));
     let s = e.session_mut();
     let mut map: std::collections::BTreeMap<u64, SourceId> = Default::default();
     let mut missing = Vec::new();
     for src in needed.iter().filter_map(|sid| other.source(*sid)) {
         let mut ns = src.clone();
         ns.id = SourceId(s.alloc());
-        let read = reader.read(&mut ns, Path::new(&path), samples.contains(&src.id));
-        if let Ok(abs) = crate::io::stored_path(&src.path, Path::new(&path)) {
+        let read = reader.read(&mut ns, &original, samples.contains(&src.id));
+        if let Ok(abs) = crate::io::stored_path(&src.path, &original) {
             ns.path = abs.to_string_lossy().into_owned();
         }
         match read {
@@ -779,6 +824,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
             tr.mixer.vca = vca.and_then(|v| here.get(&v)).map(|v| v.0);
         }
     }
+    import_groups(s, &other, &here);
     s.edit.selected_tracks = out.clone();
     Ok(json!({"tracks": out, "sources": map.len(), "missing": missing}))
 }
@@ -938,6 +984,40 @@ mod tests {
         let s = e.session();
         let shown = s.format_position(48_000, soundcraft_time::TimeFormat::Timecode);
         assert_eq!(shown, "01:00:00:00");
+    }
+
+    /// Such a label would leave the insertion point reading another timecode than the one asked for.
+    #[test]
+    fn current_timecode_refuses_a_label_the_rate_does_not_have() {
+        use soundcraft_time::FrameRate;
+        for (rate, wrong, right) in [
+            (FrameRate::Fps24, "01:00:00:24", "01:00:00:23"),
+            (FrameRate::Fps24, "01:60:00:00", "01:59:00:00"),
+            (FrameRate::Fps29_97Drop, "01:01:00;00", "01:01:00;02"),
+            (FrameRate::Fps29_97Drop, "01:01:00;01", "01:10:00;00"),
+        ] {
+            let mut e = Engine::default();
+            e.session_mut().frame_rate = rate;
+            e.execute("edit.select", &json!({"start": 48_000})).unwrap();
+            let before = e.session().to_json().unwrap();
+            let err = e.execute("setup.current_timecode", &json!({"timecode": wrong})).unwrap_err().to_string();
+            assert!(err.contains(wrong) && err.contains(rate.label()), "names the label and the rate: {err}");
+            assert_eq!(e.session().to_json().unwrap(), before, "{wrong} changed nothing");
+            e.execute("setup.current_timecode", &json!({"timecode": right})).unwrap();
+            assert_eq!(e.session().format_position(48_000, TimeFormat::Timecode), right);
+        }
+    }
+
+    /// Dots separate the fields too, as in every other timecode field: a numeric keypad has no colon.
+    #[test]
+    fn current_timecode_takes_dots_and_refuses_bare_digits() {
+        let mut e = Engine::default();
+        e.execute("setup.current_timecode", &json!({"timecode": "01.00.00.00"})).unwrap();
+        assert_eq!(e.session().format_position(0, TimeFormat::Timecode), "01:00:00:00");
+        for digits in ["100", "01000000"] {
+            let err = e.execute("setup.current_timecode", &json!({"timecode": digits})).unwrap_err().to_string();
+            assert!(err.contains("HH:MM:SS:FF"), "{digits}: {err}");
+        }
     }
 
     #[test]
@@ -1174,6 +1254,41 @@ mod tests {
         assert_eq!(e.session().track_by_name("Keys").unwrap().clips().len(), 1);
         assert!(e.execute("file.import_session_data", &json!({"path": path, "tracks": ["Nope"]})).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_session_data_brings_the_groups_of_the_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = crate::demo::demo_engine();
+        donor.session_mut().groups.clear();
+        donor.execute("track.group", &json!({"name": "Rhythm", "tracks": ["Kick", "Snare", "Keys"], "edit": false, "attributes": ["pan"]})).unwrap();
+        donor.execute("track.group", &json!({"name": "Low", "tracks": ["Kick", "Bass"]})).unwrap();
+        donor.execute("track.group_suspend_all", &json!({})).unwrap();
+        crate::io::save_session(&mut donor, &path).unwrap();
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"count": 2})).unwrap();
+        e.execute("track.group", &json!({"name": "Rhythm", "tracks": "all"})).unwrap();
+        let own = e.session().groups.clone();
+        let import = json!({"path": path, "tracks": ["Kick", "Keys"]});
+        e.execute("file.import_session_data", &import).unwrap();
+
+        let s = e.session();
+        assert_eq!(s.groups.len(), 2, "one group still links two tracks");
+        let (mine, came) = (&s.groups[0], &s.groups[1]);
+        assert_eq!(*mine, own[0], "the session's own group stays as it was");
+        assert_eq!(came.members, ["Kick", "Keys"].map(|n| s.track_by_name(n).unwrap().id));
+        assert_eq!((came.edit, came.mix, came.active, came.attributes.clone()), (false, true, true, vec!["pan".to_string()]));
+        assert!(came.id != mine.id && came.letter != mine.letter && came.name != mine.name);
+
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(e.session().groups, own);
+        // Where groups are suspended, the new one is too, and comes back with the others.
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        e.execute("file.import_session_data", &import).unwrap();
+        assert!(!e.session().groups[1].active);
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert!(e.session().groups.iter().all(|g| g.active));
     }
 
     /// #2920: as when that session is opened, also when this one runs at another rate, and again when this one is opened.

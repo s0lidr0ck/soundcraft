@@ -6,6 +6,7 @@ use craft_media::mxf::{OpAtomPcm, PackageIds, write_opatom_pcm};
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use soundcraft_engine::autosave::{self, Autosaver, PlanKept};
+use soundcraft_engine::file_access::{AutomationRoots, confine};
 use soundcraft_engine::io::{self, Recording, Take};
 use soundcraft_engine::managed::Refresh;
 use soundcraft_model::{Source, TrackId};
@@ -338,7 +339,7 @@ fn an_import_into_a_media_folder_that_fails_leaves_nothing_there() {
         assert_eq!(*e.session_arc(), *before, "{params}");
     }
     // Audio the app prepared off the UI thread, and then didn't place.
-    let prepared = soundcraft_engine::io::decode_into(good.to_str().unwrap(), 48_000, &e.media_catalog, &media).unwrap();
+    let prepared = soundcraft_engine::io::decode_into(good.to_str().unwrap(), 48_000, u64::MAX, &e.media_catalog, &media).unwrap();
     e.offer_import(prepared);
     e.drop_offered_imports();
     assert_eq!(recordings(&media), Vec::<String>::new());
@@ -370,7 +371,7 @@ fn recorded(e: &Engine, dir: &Path, rate: u32, parts: &[&[f32]]) -> (Recording, 
         (track, path)
     });
     let files = files.collect();
-    (Recording { start: 120, pass: None, punch: None, rate, takes: vec![Take { track, path: first, channels: 1 }] }, files)
+    (Recording { start: 120, pass: None, punch: None, rate, takes: vec![Take { track, path: first, channels: 1 }], placed: Vec::new() }, files)
 }
 
 fn ramp(from: usize, frames: usize) -> Vec<f32> {
@@ -437,6 +438,38 @@ fn a_take_its_media_folder_refuses_is_kept_with_the_session() {
     assert_eq!(render(&e), expected);
 }
 
+/// A take whose only header is the one it started with, of 0 frames, because the take writer hit a bug within its first
+/// second: Stop brings it up to date, and the take plays from its Media Folder like any other.
+#[test]
+fn a_take_with_only_its_first_header_is_published_at_stop() {
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, "Stage");
+    let (mut e, _) = recording_into(&dir, &media);
+    let (plan, files) = recorded(&e, &dir, 48_000, &[&ramp(0, 1000)]);
+    let mut bytes = fs::read(&files[0].1).unwrap();
+    let first = io::take_header(&files[0].1, 48_000, 1, 0).unwrap();
+    bytes[..first.len()].copy_from_slice(&first);
+    fs::write(&files[0].1, bytes).unwrap();
+    assert_eq!(io::finish_recording(&mut e, &plan, files).clips.len(), 1);
+    let src = &e.session().sources[0];
+    assert_eq!((location(src).unwrap().parent(), src.frames), (Some(media.as_path()), 1000));
+    assert!(recordings(&media).iter().all(|name| !name.starts_with('.')), "{:?}", recordings(&media));
+}
+
+/// A take that can't be read back, here because an agent may read another folder only, is reported once, though it has
+/// another name in its Media Folder by the time it is placed.
+#[test]
+fn a_take_that_cant_be_read_in_its_media_folder_is_reported_once() {
+    let (_tmp, dir) = scratch();
+    let (media, readable) = (folder(&dir, "Stage"), folder(&dir, "Agent"));
+    let (mut e, _) = recording_into(&dir, &media);
+    let (plan, files) = recorded(&e, &dir, 48_000, &[&ramp(0, 1000)]);
+    let roots = AutomationRoots::new(&[&readable], &[]).unwrap();
+    let placed = confine(roots.as_ref(), || io::finish_recording(&mut e, &plan, files));
+    assert_eq!((placed.clips.len(), placed.load_errors.len()), (0, 1), "{placed:?}");
+    assert!(recordings(&media).iter().all(|name| !name.starts_with('.')), "{:?}", recordings(&media));
+}
+
 /// A crash while recording into a Media Folder, or as the take was being placed.
 #[test]
 fn a_take_recorded_into_a_media_folder_is_recovered_after_a_crash() {
@@ -463,7 +496,7 @@ fn recover_media_take(publish_first: bool) {
 
     // Only a Media Folder of this computer is written to, whatever the plan says.
     let mut elsewhere = Engine::default();
-    let (missing, keep) = autosave::recover_with_status(&mut elsewhere, &left).unwrap();
+    let (missing, keep) = autosave::recover_with_status(&mut elsewhere, &left, &autosave::claim(&left).unwrap()).unwrap();
     assert_eq!(missing.len(), 1);
     assert_eq!(fs::read(&files[1].1).unwrap(), bytes);
     assert_eq!(keep, Some(PlanKept::CatalogOff), "it can be recovered once the folder is there");
@@ -473,7 +506,7 @@ fn recover_media_take(publish_first: bool) {
     fs::rename(&media, &away).unwrap();
     fs::create_dir(&media).unwrap();
     let mut offline = engine(&dir, &[&media]);
-    let (missing, keep) = autosave::recover_with_status(&mut offline, &left).unwrap();
+    let (missing, keep) = autosave::recover_with_status(&mut offline, &left, &autosave::claim(&left).unwrap()).unwrap();
     assert_eq!(missing.len(), 1);
     assert_eq!(keep, Some(PlanKept::Away));
     fs::remove_dir(&media).unwrap();
@@ -487,7 +520,7 @@ fn recover_media_take(publish_first: bool) {
     let mut previous = None;
     for attempt in 0..2 {
         let mut e = engine(&dir, &[&media]);
-        assert_eq!(autosave::recover_with_status(&mut e, &left).unwrap(), (Vec::<String>::new(), None));
+        assert_eq!(autosave::recover_with_status(&mut e, &left, &autosave::claim(&left).unwrap()).unwrap(), (Vec::<String>::new(), None));
         let heard: Vec<f32> = e.session().sources.iter().flat_map(|s| e.session().pool.get(s.id).unwrap().buffer.channels[0].clone()).collect();
         assert_eq!(heard, ramp(0, 1510));
         let ids = |e: &Engine| e.session().sources.iter().map(|s| s.media_identity.clone().unwrap()).collect::<Vec<_>>();
@@ -524,7 +557,7 @@ fn a_take_deleted_from_a_connected_media_folder_does_not_keep_the_plan() {
     fs::write(media.join("other.wav"), wave(Some([7; 16]), 0.25)).unwrap();
 
     let mut e = engine(&dir, &[&media]);
-    let (missing, keep) = autosave::recover_with_status(&mut e, &left).unwrap();
+    let (missing, keep) = autosave::recover_with_status(&mut e, &left, &autosave::claim(&left).unwrap()).unwrap();
     assert_eq!(missing.len(), 1);
     assert!(keep.is_none(), "{missing:?}");
 }
@@ -541,7 +574,7 @@ fn a_take_in_a_folder_not_in_the_media_folders_list_says_so() {
     let left = autosave::leftovers(&root).remove(0);
 
     let mut e = engine(&dir, &[&other]);
-    let (missing, keep) = autosave::recover_with_status(&mut e, &left).unwrap();
+    let (missing, keep) = autosave::recover_with_status(&mut e, &left, &autosave::claim(&left).unwrap()).unwrap();
     assert_eq!(missing.len(), 1);
     assert_eq!(keep, Some(PlanKept::NotListed));
     assert!(files[0].1.exists(), "the take is left where it is");
@@ -561,7 +594,7 @@ fn a_damaged_take_in_a_connected_media_folder_does_not_keep_the_plan() {
     fs::write(&files[0].1, &bytes).unwrap();
 
     let mut e = engine(&dir, &[&media]);
-    let (missing, keep) = autosave::recover_with_status(&mut e, &left).unwrap();
+    let (missing, keep) = autosave::recover_with_status(&mut e, &left, &autosave::claim(&left).unwrap()).unwrap();
     assert_eq!(missing.len(), 1);
     assert!(keep.is_none(), "{missing:?}");
     assert_eq!(fs::read(&files[0].1).unwrap(), bytes, "the file is left as it is");
@@ -594,7 +627,7 @@ fn nothing_goes_into_the_folder_a_drive_that_is_away_left_behind() {
         let refused = io::record_folder(&e).unwrap_err().to_string();
         assert!(refused.contains(&media.display().to_string()), "{refused}");
         assert!(e.execute("file.import_audio", &json!({"path": good, "media_folder": media})).is_err());
-        assert!(io::decode_into(good.to_str().unwrap(), 48_000, &e.media_catalog, &media).is_err());
+        assert!(io::decode_into(good.to_str().unwrap(), 48_000, u64::MAX, &e.media_catalog, &media).is_err());
         assert!(fs::read_dir(&media).unwrap().next().is_none());
         assert_eq!(run(&mut e, "media.refresh", json!({}))["offline_folders"], json!([media]));
     }
@@ -754,13 +787,13 @@ fn a_take_on_a_drive_that_left_a_folder_with_files_keeps_its_plan() {
     fs::write(media.join("desktop.ini"), b"left behind").unwrap();
 
     let mut e = drive_left_folder(&dir, &media);
-    let (missing, keep) = autosave::recover_with_status(&mut e, &left).unwrap();
+    let (missing, keep) = autosave::recover_with_status(&mut e, &left, &autosave::claim(&left).unwrap()).unwrap();
     assert_eq!((missing.len(), keep), (1, Some(PlanKept::Away)));
 
     fs::remove_dir_all(&media).unwrap();
     fs::rename(&drive, &media).unwrap();
     let mut e = engine(&dir, &[&media]);
-    assert_eq!(autosave::recover_with_status(&mut e, &left).unwrap(), (Vec::<String>::new(), None));
+    assert_eq!(autosave::recover_with_status(&mut e, &left, &autosave::claim(&left).unwrap()).unwrap(), (Vec::<String>::new(), None));
 }
 
 /// `/dev` is a mounted file system of its own on the Unix systems SoundCraft runs on.

@@ -60,8 +60,29 @@ snapshots through a channel).
 Device I/O today is the system's *default* output and *default* input device, opened as two
 separate cpal streams; the mix renders 512-sample blocks and resamples to the device rate when
 they differ. There is no device or buffer-size selection, no ASIO, and no MIDI device layer yet
-(see [`hardware-parity.md`](hardware-parity.md)). Sources are decoded whole into the `SourcePool`
-while recordings are written to disk as they record, a long take going on in a new file.
+(see [`hardware-parity.md`](hardware-parity.md)). Long PCM WAV and AIFF sources at the session's
+rate play from disk, a few blocks at a time in memory, and other long files are converted to one
+as they are imported; other sources (short ones, movie soundtracks, links to files that can't
+play as they are) are decoded whole into the `SourcePool`. Recordings are
+written to disk as they record, a long take going on in a new file.
+
+A save with much audio to write (the first one after a long import) is done in two steps in the
+app: a worker thread writes the audio next to the session (`io::SaveAhead`, started by
+`ui-egui/src/save.rs`), then the save command runs on the session as it is by then, finds those
+files and writes the session file last. Until that last step the session last saved is untouched.
+The command line and automation save in one step. *Export > Selected Tracks as New Session* goes the
+same way, on a session with only the tracks that were selected when it was asked for.
+
+Files played from disk (`crates/mix/src/stream.rs`) share one memory limit for the whole app, 1 GB
+unless `setup.disk_cache` or *Setup › Playback Engine* says otherwise. When it is full, blocks
+nothing plays go first, then the read-ahead furthest from playing. The block a clip plays and the
+next one are always read, even over the limit, for up to eight clips of one file playing at once
+(a ninth at another place in the file is not followed, so its block may not be there). The
+waveform overviews are not counted.
+One thread reads ahead, up to four blocks of a file in a row, because a hard disk takes longer to
+get to a file than to read a block. At Play and at a jump playback stands still until the blocks
+that sound first are read, five seconds at most, and the window goes on meanwhile. A recording
+doesn't wait: its blocks are read before the transport starts.
 
 `soundcraft-video` holds our own H.264, ProRes and Motion JPEG decoders and the ISO-BMFF demuxer
 for the video track. Hosted plugins (`clap-host`, `vst3-host`, `au-host`) are scanned, created and
