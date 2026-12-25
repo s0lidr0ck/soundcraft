@@ -1,12 +1,13 @@
 //! The command registry. One module per menu area; each exposes `specs()`.
 
 use crate::{Engine, EngineError, Result};
+pub(crate) use midi::NoteSteps;
 use serde_json::Value;
 use soundcraft_model::{ClipId, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::sync::OnceLock;
 
-pub use track_paths::{PathRef, PathView, path_view, tracks_using_path};
+pub use track_paths::{PathRef, PathView, feeds_output, path_view, tracks_using_path};
 
 mod aaf;
 mod audio_midi;
@@ -26,6 +27,7 @@ pub(crate) mod impulse;
 mod instrument;
 mod midi;
 pub(crate) mod midi_clipboard;
+mod midi_options;
 mod midi_overlaps;
 mod midi_range;
 mod midi_set;
@@ -33,6 +35,7 @@ mod mix;
 pub(crate) mod more_util;
 mod options;
 mod param_key;
+mod patterns;
 mod plugin_params;
 mod plugin_presets;
 mod plugin_state;
@@ -98,7 +101,10 @@ pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
 pub use midi::{
     MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, midi_editor_note_names, midi_reference_tracks, scientific_note_name,
 };
+pub(crate) use midi_options::{HELD_KEY as MIDI_HELD_CLIP, KEPT_BY_UNDO as MIDI_OPTIONS_KEPT_BY_UNDO, hold_clip};
+pub use midi_options::{MidiNoteColor, MidiNoteLength, MidiQuantize, midi_follows_track};
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute};
+pub use patterns::{Pattern, edited_midi_clip, open_midi_clip, patterns, selected_midi_clip};
 
 pub(crate) use edit::remember_selection;
 pub(crate) use mix::current_value;
@@ -142,7 +148,8 @@ pub struct CommandInfo {
 
 impl CommandSpec {
     pub fn info(&self, e: &Engine) -> CommandInfo {
-        let en = (self.enabled)(e);
+        // `Engine::execute` refuses what waits for a take before it asks `enabled`.
+        let en = if e.blocked_while_recording(self.id) { Err("stop recording first".to_string()) } else { (self.enabled)(e) };
         CommandInfo {
             id: self.id.into(),
             label: self.label.into(),
@@ -191,6 +198,8 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(audiosuite::specs());
         v.extend(audio_midi::specs());
         v.extend(midi::specs());
+        v.extend(midi_options::specs());
+        v.extend(patterns::specs());
         v.extend(midi_range::specs());
         v.extend(midi_clipboard::specs());
         v.extend(midi_overlaps::specs());
@@ -232,10 +241,16 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
 /// have them. The UI crate checks that it registers each one.
 pub const WINDOW_ONLY: &[&str] = &["window.plugin", "window.plugin_close", "window.plugin_keep"];
 
-/// Whether `id` is one of [`WINDOW_ONLY`]. A caller without the window (the CLI, headless MCP)
-/// says so instead of calling it an unknown command; any other unknown id stays unknown.
+/// Commands that start playback or recording. This registry has them, but all they do is ask the open
+/// window's audio engine to start.
+const STARTS_TRANSPORT: &[&str] =
+    &["transport.play", "transport.toggle", "transport.record", "transport.half_speed", "transport.play_selection", "edit.play_timeline"];
+
+/// Whether `id` does nothing without the open window: one of [`WINDOW_ONLY`], or a command that starts
+/// playback or recording. A caller without the window (the CLI, headless MCP) says so instead of calling
+/// it an unknown command or answering as if it had played; any other unknown id stays unknown.
 pub fn needs_window(id: &str) -> bool {
-    WINDOW_ONLY.contains(&id)
+    WINDOW_ONLY.contains(&id) || STARTS_TRANSPORT.contains(&id)
 }
 
 // ---- enablement --------------------------------------------------------------------------
