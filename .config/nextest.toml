@@ -15,3 +15,6 @@ fail-fast = false
 platform = 'cfg(windows)'
 filter = 'package(soundcraft-automation) & test(/^control_token::tests::/)'
 retries = 2
+
+[profile.default]
+success-output = "immediate"
