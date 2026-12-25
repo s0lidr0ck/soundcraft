@@ -394,6 +394,7 @@ impl SoundApp {
             part: soundcraft_engine::io::take_part,
             header: soundcraft_engine::io::take_header,
         };
+        r.follow(self.player.as_ref().and_then(|p| p.output_clock(r)));
         r.arm(plan, files)?;
         Ok(takes)
     }

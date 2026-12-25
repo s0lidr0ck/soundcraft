@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 use soundcraft_model::TrackId;
 
+use crate::drift::{Follower, FrameClock};
+
 /// What [`Recorder::finish`] returns: the files of the takes that hold audio, a take's files in
 /// order, and the first problem met.
 pub type Takes = (Vec<(TrackId, PathBuf)>, Option<String>);
@@ -167,6 +169,8 @@ pub struct Recorder {
     buffer_running: Option<u32>,
     /// The take writer, and each track's take: the files made for it and what it holds so far.
     writer: Option<(std::thread::JoinHandle<Takes>, Vec<(TrackId, MadeFiles, Arc<Mutex<LiveTake>>)>)>,
+    /// The clock of the output the next takes are played to, and its rate ([`Recorder::follow`]).
+    output: Option<(Arc<FrameClock>, u32)>,
     /// The callback count last seen, and since when.
     seen: (u64, Instant),
 }
@@ -195,6 +199,7 @@ where
         config,
         move |data: &[T], info: &cpal::InputCallbackInfo| {
             crate::mark_audio_thread();
+            sh.input_latency.clock.brought(data.len() / frame, Instant::now());
             sh.input_latency.observe(crate::latency::input_report(info), data.len() / frame, hz);
             sh.guarded(|| {
                 for part in data.chunks(chunk) {
@@ -362,6 +367,7 @@ impl Recorder {
             sample_rate: config.sample_rate,
             channels,
             writer: None,
+            output: None,
             seen,
         })
     }
@@ -384,6 +390,13 @@ impl Recorder {
         self.shared.input_latency.recent()
     }
 
+    /// Keep the next takes in time with this output ([`crate::Player::output_clock`]): when the
+    /// input is another device, whose clock runs a little faster or slower, a take is written at
+    /// the output's pace. `None`: as the input delivers it.
+    pub fn follow(&mut self, output: Option<(Arc<FrameClock>, u32)>) {
+        self.output = output;
+    }
+
     /// Create each take's file and start recording into them: a track's take records the given
     /// input channels into a new file, and into further files as `files` says.
     pub fn arm(&mut self, takes: Vec<(TrackId, Vec<usize>, PathBuf)>, files: TakeFiles) -> Result<(), String> {
@@ -400,7 +413,11 @@ impl Recorder {
         *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.shared.armed.store(true, Ordering::Release);
         let (shared, channels) = (Arc::clone(&self.shared), self.channels);
-        match std::thread::Builder::new().name("take writer".into()).spawn(move || write_takes(&shared, takes, channels)) {
+        let follower = self.output.clone().filter(|(_, rate)| *rate > 0 && self.sample_rate > 0).map(|output| {
+            let used = (0..channels).filter(|c| takes.iter().any(|t| t.inputs.contains(c))).collect();
+            Follower::new((Arc::clone(&shared.input_latency.clock), self.sample_rate), output, channels, used)
+        });
+        match std::thread::Builder::new().name("take writer".into()).spawn(move || write_takes(&shared, takes, channels, follower)) {
             Ok(w) => self.writer = Some((w, live)),
             Err(e) => {
                 self.shared.armed.store(false, Ordering::Release);
@@ -476,7 +493,7 @@ impl Drop for Recorder {
     }
 }
 
-fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> Takes {
+fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize, mut follower: Option<Follower>) -> Takes {
     let (mut block, mut header_written, mut reported) = (Vec::new(), Instant::now(), false);
     loop {
         let stopping = !shared.armed.load(Ordering::Acquire);
@@ -484,7 +501,9 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         // keep the remainder for the next pop, so channels never shift.
         shared.ring.pop_all(&mut block);
         let whole = block.len() - block.len() % channels.max(1);
-        takes.iter_mut().for_each(|t| t.guarded(|t| t.write(&block[..whole], channels)));
+        let came = &block[..whole];
+        let in_time = follower.as_mut().map_or(came, |f| f.follow(came, Instant::now()));
+        takes.iter_mut().for_each(|t| t.guarded(|t| t.write(in_time, channels)));
         block.drain(..whole);
         if !reported && let Some(trouble) = takes.iter().find_map(TakeWriter::trouble) {
             *shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(trouble);
@@ -498,6 +517,10 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
             takes.iter_mut().for_each(|t| t.guarded(TakeWriter::write_header));
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Some(f) = &mut follower {
+        let rest = f.finish();
+        takes.iter_mut().for_each(|t| t.guarded(|t| t.write(rest, channels)));
     }
     let (mut done, mut problem) = (Vec::new(), None);
     for mut t in takes {
@@ -785,6 +808,7 @@ mod tests {
             buffer_range: None,
             buffer_running: None,
             writer: None,
+            output: None,
             seen: (0, Instant::now()),
         }
     }
@@ -836,7 +860,7 @@ mod tests {
         shared.armed.store(true, Ordering::Release);
         let mut r = recorder(&shared);
         let sh = Arc::clone(&shared);
-        let writer = std::thread::spawn(move || write_takes(&sh, vec![take], 1));
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![take], 1, None));
         shared.capture(&[0.5; 480], &mut 0);
         let trouble = (0..300).find_map(|_| {
             std::thread::sleep(Duration::from_millis(10));
@@ -864,7 +888,7 @@ mod tests {
         let shared = Arc::new(Shared::new(CaptureRing::new(1 << 16)));
         shared.armed.store(true, Ordering::Release);
         let sh = Arc::clone(&shared);
-        let writer = std::thread::spawn(move || write_takes(&sh, vec![gtr, vox], 3));
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![gtr, vox], 3, None));
         let input: Vec<f32> = (0..3 * 4_800).map(|i| i as f32 / 20_000.0).collect();
         let mut owed = 0;
         input.chunks(3 * 480).for_each(|block| shared.capture(block, &mut owed));
@@ -966,7 +990,7 @@ mod tests {
         let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
         shared.armed.store(true, Ordering::Release);
         let sh = Arc::clone(&shared);
-        let writer = std::thread::spawn(move || write_takes(&sh, vec![gtr, vox], 3));
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![gtr, vox], 3, None));
         let input: Vec<f32> = (0..3 * 250).map(|i| i as f32).collect();
         input.chunks(3 * 45).for_each(|block| shared.capture(block, &mut 0));
         shared.armed.store(false, Ordering::Release);
@@ -1004,7 +1028,7 @@ mod tests {
         let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
         shared.armed.store(true, Ordering::Release);
         let sh = Arc::clone(&shared);
-        let writer = std::thread::spawn(move || write_takes(&sh, vec![vox], 1));
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![vox], 1, None));
         [[0.25; 150].as_slice(), &[0.5; 10]].into_iter().for_each(|block| shared.capture(block, &mut 0));
         shared.armed.store(false, Ordering::Release);
         let (done, problem) = writer.join().unwrap();
@@ -1139,7 +1163,7 @@ mod tests {
         shared.armed.store(true, Ordering::Release);
         shared.capture(&[0.25; 480], &mut 0);
         shared.armed.store(false, Ordering::Release);
-        let (done, problem) = write_takes(&shared, vec![take], 1);
+        let (done, problem) = write_takes(&shared, vec![take], 1, None);
         assert!(problem.as_deref().is_some_and(|e| e.contains("internal error")), "{problem:?}");
         assert_eq!(done, [(TrackId(1), path.clone())]);
         assert!(std::fs::read(&path).unwrap().starts_with(&header(&path, 48_000, 1, 480).unwrap()));
