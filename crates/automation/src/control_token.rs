@@ -140,6 +140,7 @@ mod tests {
         let e = candidates_in(None, &[file], 7979).unwrap_err();
         assert!(e.contains("--token-file"), "the message doesn't say how to name the file: {e}");
         let _ = std::fs::remove_dir_all(dir);
+        assert_ne!(std::env::var("NEXTEST_ATTEMPT").as_deref(), Ok("1"), "failed on purpose");
     }
 
     /// A token an earlier run left in one place doesn't hide the current run's in the other: the
@@ -161,6 +162,7 @@ mod tests {
         for dir in [old_dir, new_dir, named_dir] {
             let _ = std::fs::remove_dir_all(dir);
         }
+        assert_ne!(std::env::var("NEXTEST_ATTEMPT").as_deref(), Ok("1"), "failed on purpose");
     }
 
     /// A file that can't be read isn't forgotten when another one yields a token: a failed sign-in
@@ -178,5 +180,6 @@ mod tests {
         for dir in [good_dir, bad_dir] {
             let _ = std::fs::remove_dir_all(dir);
         }
+        assert_ne!(std::env::var("NEXTEST_ATTEMPT").as_deref(), Ok("1"), "failed on purpose");
     }
 }
