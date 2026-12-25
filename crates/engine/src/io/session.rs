@@ -1700,6 +1700,42 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The Mac's panels give a name with its accents split, whatever way it is stored: with the original gone, that is
+    /// still a backup's name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_backup_picked_with_split_accents_opens_without_its_original() {
+        let dir = Scratch::new("split-accents");
+        let path = dir.0.join("\u{c9}tude.scraft");
+        let mut e = with_take(0.5);
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        e.execute("track.new", &json!({"name": "Later"})).unwrap();
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut b = Engine::default();
+        assert_eq!(open_session(&mut b, dir.0.join("Backups/E\u{301}tude backup 1.scraft")).unwrap(), Vec::<String>::new());
+        assert!(b.path.is_none(), "Save would write over the backup");
+    }
+
+    /// A session saved over a backup keeps the file's old spelling on a Mac, and is no backup all the same.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_own_session_with_split_accents_is_not_pruned() {
+        let dir = Scratch::new("split-accents-own");
+        let path = dir.0.join("\u{c9}tude.scraft");
+        let mut e = with_take(0.5);
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        e.execute("track.new", &json!({"name": "Later"})).unwrap();
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        let own = dir.0.join("Backups/E\u{301}tude backup 1.scraft");
+        save_session(&mut with_take(0.25), &own.to_string_lossy()).unwrap();
+        for n in 0..10 {
+            e.execute("track.new", &json!({"name": format!("Edit {n}")})).unwrap();
+            save_session(&mut e, &path.to_string_lossy()).unwrap();
+        }
+        assert!(own.is_file(), "deleted as an old backup");
+    }
+
     /// The contents of every backup of `Song.scraft` in `dir` (every file in `Backups/`), sorted.
     fn backup_contents(dir: &std::path::Path) -> Vec<Vec<u8>> {
         let mut found: Vec<Vec<u8>> = std::fs::read_dir(dir.join("Backups"))
