@@ -14,6 +14,11 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
         app.ui.say(crate::localization::text("A bounce is already running").into());
         return false;
     }
+    // The session being read couldn't take over while the bounce runs. The menu bar of macOS still gets here.
+    if app.opening.busy() {
+        app.ui.say(crate::opening::wait_for_it().into());
+        return false;
+    }
     // Publication refuses to run during a take.
     if app.engine.transport.recording {
         app.ui.say(crate::localization::text("Finish recording before bouncing").to_owned());
@@ -48,6 +53,11 @@ pub(crate) struct StemsExport {
 pub(crate) fn start_stems(app: &mut SoundApp, params: &Value, reply: std::sync::mpsc::Sender<Value>) -> Result<(), String> {
     if app.bounce.is_some() {
         app.ui.say(crate::localization::text("A bounce is already running").to_owned());
+        return Err(app.ui.status.clone());
+    }
+    // As in [`start`]: the session being read couldn't take over while the stems render.
+    if app.opening.busy() {
+        app.ui.say(crate::opening::wait_for_it().into());
         return Err(app.ui.status.clone());
     }
     if app.engine.transport.recording {
@@ -130,8 +140,15 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     // Control commands run before this slice, but their transport requests are applied later
-    // in the frame. Do not start a publication while a new take is about to be recorded.
-    if !publishing && app.engine.transport_requests.iter().any(|r| matches!(r, soundcraft_engine::TransportRequest::Record)) {
+    // in the frame. Do not start a publication while a new take is about to be recorded, whether the
+    // request is a plain Record or a RecordInto that Return to Zero made of it.
+    if !publishing
+        && app
+            .engine
+            .transport_requests
+            .iter()
+            .any(|r| matches!(r, soundcraft_engine::TransportRequest::Record | soundcraft_engine::TransportRequest::RecordInto(_)))
+    {
         stop(app, "Finish or cancel the bounce before recording");
         return;
     }
@@ -208,8 +225,12 @@ pub(crate) fn refuse_during_publication(app: &mut SoundApp) -> bool {
     true
 }
 
+/// Holds a close back while a bounce is published, and for all of a stems bounce: whoever asked for it over a control
+/// channel waits for its files. Its window can cancel it.
 pub(crate) fn defer_close(app: &mut SoundApp) -> bool {
-    if !refuse_during_publication(app) {
+    if app.stems.is_some() {
+        app.ui.say(crate::localization::text("Finish or cancel the bounce first").to_owned());
+    } else if !refuse_during_publication(app) {
         return false;
     }
     app.bounce_close_pending = true;
@@ -274,14 +295,18 @@ pub(crate) fn explain_failed_plugins(app: &mut SoundApp, reply: &Value) {
     }
 }
 
-/// Refuses to replace the session while a bounce holds its own copy: two large sessions could run
-/// out of memory. True when refused; the status line says why.
+/// Refuses to replace the session while a bounce holds its own copy, or another session is being
+/// opened: two large sessions could run out of memory. A control request is also refused while one
+/// that is read waits for an answer. True when refused; the status line says why.
 pub fn refuses_session_switch(app: &mut SoundApp) -> bool {
+    let opening = app.opening.busy() || (app.remote_request && app.opening.pending());
     if let Some(job) = &app.bounce {
         let message = if job.is_publishing() { "Wait for the bounce to finish publishing" } else { "Finish or cancel the bounce first" };
         app.ui.say(crate::localization::text(message).into());
+    } else if opening {
+        app.ui.say(crate::opening::wait_for_it().into());
     }
-    app.bounce.is_some()
+    app.bounce.is_some() || opening
 }
 
 /// Whether to render another block in this call: for 30 ms.
