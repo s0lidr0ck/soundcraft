@@ -786,7 +786,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             if crate::bounce::refuse_during_publication(app) {
                 err(app.ui.status.clone())
             } else {
-                app.quit_requested = true;
+                app.request_quit();
                 ok(json!({}))
             }
         }

@@ -5,7 +5,7 @@ use soundcraft_midi::ops::QuantizeOptions;
 use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
 use soundcraft_model::{ClipId, MidiInput, Route};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A MIDI message played during a record pass, at its timeline position; or, with the status
 /// [`MidiTakeEvent::LOST`], the point where the input queues dropped events; or, with
@@ -40,9 +40,10 @@ pub enum MidiPass {
     /// earlier than its key press (the audio callback ran late) ends the note at the press.
     #[default]
     Linear,
-    /// Loop recording: over the range again and again. `stopped` is where inside the loop the
-    /// pass stopped: the keys still down end there. When that is not known they count as held
-    /// to the end of the range. `marked`: the take has a [`MidiTakeEvent::WRAP`] entry at every
+    /// Loop recording: over the range again and again. `stopped` is where the pass stopped,
+    /// inside the loop or, before the first round began, in the pre-roll: the keys still down
+    /// end there (a key held from the pre-roll of a pass that never reached the loop leaves
+    /// nothing). When that is not known they count as held to the end of the range. `marked`: the take has a [`MidiTakeEvent::WRAP`] entry at every
     /// round, as the audio engine writes them, and only those say that the loop went round (a
     /// release stamped before its press in one round is a late callback, as in a linear pass).
     /// A take without those entries is not `marked`: there a release earlier on the timeline
@@ -53,7 +54,7 @@ pub enum MidiPass {
 /// What a record pass made of the MIDI that was played.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MidiTake {
-    /// The clips made, one per track that received something.
+    /// The clips made, or the edit-locked clips recorded into, for each track that received something.
     pub clips: Vec<ClipId>,
     /// Places within the pass where input was dropped ([`MidiTakeEvent::LOST`]): the take is
     /// incomplete when this is not zero.
@@ -219,8 +220,9 @@ fn recorded_sequence(
             _ => {}
         }
     }
-    // Still down when the pass stopped. A loop pass stops somewhere inside the loop: the keys end
-    // there, in the round the stop is in. Otherwise, or when nothing says where it stopped, they
+    // Still down when the pass stopped. A loop pass stops somewhere inside the loop, or in the
+    // pre-roll before its first round (see below): the keys end there, in the round the stop is
+    // in. Otherwise, or when nothing says where it stopped, they
     // are held to the end of the range, in the round that was playing (after a round or more,
     // that is the whole loop).
     // A take cut at the event cap may have lost the marks of its last rounds: the stop position
@@ -237,6 +239,10 @@ fn recorded_sequence(
     for (key, open) in down {
         close(&mut seq, key, open, stop_at.map_or(end_tick, tick), 64, round, stop_at.unwrap_or(range.end));
     }
+    // Everything played before the transport starts is at the start of the pass. A key tapped there
+    // and pressed again would end its own longer note a tick later: that one stands for both.
+    let longer: HashSet<_> = seq.notes.iter().filter(|n| n.length > 1).map(|n| (n.channel, n.pitch, n.start)).collect();
+    seq.notes.retain(|n| n.length > 1 || !longer.contains(&(n.channel, n.pitch, n.start)));
     seq.sort();
     seq
 }
@@ -277,7 +283,9 @@ pub const MAX_MIDI_TAKE_EVENTS: usize = 1 << 20;
 /// MIDI and instrument track that is record-enabled now, each taking the events of its MIDI input
 /// (device and channel). `devices` names the devices by [`MidiTakeEvent::device`]. A track that
 /// received nothing gets no clip. One undo step ("Record"); with `same_pass` the clips join the
-/// step the audio takes of this pass already made. The result says where input was dropped
+/// step the audio takes of this pass already made. A take cuts a time-locked clip around itself and
+/// is recorded into an edit-locked MIDI clip ([`crate::edit::record_midi_take`]); it is never held.
+/// The result says where input was dropped
 /// during the pass.
 pub fn add_midi_recording(e: &mut Engine, range: Range, events: &[MidiTakeEvent], devices: &[String], same_pass: bool) -> MidiTake {
     let inputs = midi_record_inputs(e);
@@ -425,15 +433,19 @@ pub fn add_midi_recording_from(
             .filter(|(_, _, seq, _)| !seq.notes.is_empty() || !seq.ctrls.is_empty())
             .collect()
     };
+    let mut report = std::mem::take(&mut e.locked_takes);
+    let mut locks = super::TakesOverLocked { over: e.over_edit_locked, report: &mut report };
     for (tid, name, seq, played) in takes {
         let s = e.session_mut();
         let cid = s.new_clip_id();
-        crate::edit::place_clip(s, tid, Clip::midi(cid, name, range.start, range.len(), seq));
+        // The take as played goes where the take goes: with its clip, or into an edit-locked clip's.
         if let Some(played) = played {
             s.midi_originals.insert(cid.0, played);
         }
-        out.clips.push(cid);
+        let placed = super::place_take_clips(s, tid, vec![Clip::midi(cid, name, range.start, range.len(), seq)], &mut locks);
+        out.clips.extend(placed);
     }
+    e.locked_takes = report;
     if !out.clips.is_empty() && !same_pass {
         e.push_undo("Record", before);
     }
@@ -553,6 +565,58 @@ mod tests {
         e.run("edit.undo").unwrap();
         e.run("edit.undo").unwrap();
         assert!(e.session().track(keys).unwrap().clips().is_empty() && e.session().midi_originals.is_empty());
+    }
+
+    /// A take recorded into an edit-locked clip is in what Restore Performance brings back, as it was played.
+    #[test]
+    fn restore_performance_keeps_a_take_recorded_into_an_edit_locked_clip() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        let note = |pitch, at| [ev(at, 0, 0x90, pitch, 100), ev(at + 4_000, 0, 0x80, pitch, 0)];
+        let whole = Range::new(0, 192_000);
+        e.execute("event.input_quantize", &json!({"enabled": true, "grid": "1/4"})).unwrap();
+        let first = [note(60, 23_000), note(62, 71_000), note(64, 143_000)].concat();
+        let clip = add_midi_recording(&mut e, whole, &first, &[], false).clips[0];
+        e.execute("clip.edit_lock", &json!({"clips": [clip.0]})).unwrap();
+        let into = add_midi_recording(&mut e, Range::new(48_000, 96_000), &note(72, 73_000), &[], false).clips;
+        assert_eq!(into, [clip], "recorded into the locked clip");
+        e.execute("clip.edit_lock", &json!({"clips": [clip.0]})).unwrap();
+        let pitches = |e: &Engine| sequence(e, keys, whole).notes.iter().map(|n| n.pitch).collect::<Vec<_>>();
+        assert_eq!(pitches(&e), [60, 72, 64]);
+        e.execute("event.restore_performance", &json!({"clips": [clip.0]})).unwrap();
+        let tick = |at| e.session().tempo.samples_to_ticks(at, e.session().sample_rate);
+        let got: Vec<_> = sequence(&e, keys, whole).notes.iter().map(|n| (n.pitch, n.start)).collect();
+        assert_eq!(got, [(60, tick(23_000)), (72, tick(73_000)), (64, tick(143_000))]);
+    }
+
+    /// So is a take that goes past the locked clip's end, when the clip itself was not recorded with Input Quantize.
+    #[test]
+    fn restore_performance_brings_back_a_quantized_take_on_both_sides_of_a_locked_clips_edge() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        let note = |pitch, at| [ev(at, 0, 0x90, pitch, 100), ev(at + 4_000, 0, 0x80, pitch, 0)];
+        let clip = add_midi_recording(&mut e, Range::new(0, 96_000), &note(60, 23_000), &[], false).clips[0];
+        e.execute("clip.edit_lock", &json!({"clips": [clip.0]})).unwrap();
+        let take = Range::new(48_000, 192_000);
+        let played = [note(72, 73_000), note(74, 121_000)].concat();
+        e.execute("event.input_quantize", &json!({"enabled": true, "grid": "1/4"})).unwrap();
+        let clips = add_midi_recording(&mut e, take, &played, &[], false).clips;
+        assert_eq!((clips.len(), clips[0]), (2, clip));
+        let notes = |e: &Engine| {
+            let s = e.session();
+            let mut all = Vec::new();
+            for c in s.track(keys).unwrap().clips() {
+                let ClipContent::Midi { sequence } = &c.content else { continue };
+                let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
+                all.extend(sequence.notes.iter().map(|n| (n.pitch, base + n.start)));
+            }
+            all
+        };
+        let tick = |at| Engine::default().session().tempo.samples_to_ticks(at, Engine::default().session().sample_rate);
+        assert_eq!(notes(&e), [(60, tick(23_000)), (72, tick(72_000)), (74, tick(120_000))], "on the grid");
+        e.execute("clip.edit_lock", &json!({"clips": [clip.0]})).unwrap();
+        e.execute("event.restore_performance", &json!({"clips": clips.iter().map(|c| c.0).collect::<Vec<_>>()})).unwrap();
+        assert_eq!(notes(&e), [(60, tick(23_000)), (72, tick(73_000)), (74, tick(121_000))], "as played");
     }
 
     /// Quantized notes of `keys` (press, release) in ticks, all of one pitch, over `range` ticks.
@@ -684,13 +748,67 @@ mod tests {
         seq.notes.iter().map(|n| (n.channel, n.pitch, n.start, n.length, n.velocity, n.release_velocity)).collect()
     }
 
+    /// A loop pass stopped in the pre-roll, with a key pressed there and still down, never reached
+    /// the loop: the key leaves no note, so no clip replaces what the loop held. Stopped in the
+    /// loop, the same key is held from the loop start to the stop.
+    #[test]
+    fn a_key_held_in_the_pre_roll_of_a_loop_stopped_before_it_leaves_nothing() {
+        // 120 bpm at 48 kHz: a quarter note is 24 000 samples and 960 ticks.
+        let s = Session::default();
+        let range = Range::new(48_000, 144_000);
+        let q = 24_000;
+        let pre_roll_key = [ev(range.start - q, 0, 0x90, 60, 100)];
+        for at in [range.start - q / 2, range.start] {
+            let seq = midi_take_sequence(&s, &MidiInput::default(), range, MidiPass::Loop { stopped: Some(at), marked: true }, &pre_roll_key, &[]);
+            assert!(seq.notes.is_empty(), "stopped at {at}: {:?}", notes_of(&seq));
+        }
+        // Stopped in the loop, the same key is held from the loop start to the stop.
+        let got = notes_of(&midi_take_sequence(
+            &s,
+            &MidiInput::default(),
+            range,
+            MidiPass::Loop { stopped: Some(range.start + q), marked: true },
+            &pre_roll_key,
+            &[],
+        ));
+        assert_eq!(got.iter().map(|n| (n.2, n.3)).collect::<Vec<_>>(), [(0, 960)]);
+        // Stopped at the loop start after the loop went round: the key was played into the loop
+        // and held for a whole round, so it still covers the loop.
+        let wrap = ev(range.end, u8::MAX, MidiTakeEvent::WRAP, 0, 0);
+        let went_round = [pre_roll_key[0], wrap];
+        let seq = midi_take_sequence(&s, &MidiInput::default(), range, MidiPass::Loop { stopped: Some(range.start), marked: true }, &went_round, &[]);
+        assert!(!seq.notes.is_empty(), "a round later the held key is kept");
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        let clips = e.session().track(keys).map(|t| t.clips().len());
+        let undo = e.undo_history().len();
+        let inputs = midi_record_inputs(&e);
+        let take = add_midi_recording_from(
+            &mut e,
+            range,
+            MidiPass::Loop { stopped: Some(range.start - q / 2), marked: true },
+            &pre_roll_key,
+            &[],
+            &inputs,
+            false,
+        );
+        assert!(take.clips.is_empty(), "no clip");
+        assert_eq!(e.session().track(keys).map(|t| t.clips().len()), clips);
+        assert_eq!(e.undo_history().len(), undo, "no undo step");
+    }
+
     #[test]
     fn note_edge_cases_make_the_notes_a_player_would_expect() {
         // 120 bpm at 48 kHz: a quarter note is 24 000 samples and 960 ticks.
         let s = Session::default();
         let range = Range::new(0, 96_000);
         let q = 24_000;
-        let cases: [(&str, Vec<MidiTakeEvent>, Vec<(u8, u8, i64, i64, u8, u8)>); 7] = [
+        let cases: [(&str, Vec<MidiTakeEvent>, Vec<(u8, u8, i64, i64, u8, u8)>); 8] = [
+            (
+                "tapped and then held before the transport starts: the held note, which the tap would cut off",
+                vec![ev(0, 0, 0x90, 60, 90), ev(0, 0, 0x80, 60, 0), ev(0, 0, 0x90, 60, 100), ev(q, 0, 0x80, 60, 10)],
+                vec![(0, 60, 0, 960, 100, 10)],
+            ),
             (
                 "the same key again without a release: the first note ends where the second starts",
                 vec![ev(0, 0, 0x90, 60, 100), ev(q, 0, 0x90, 60, 90), ev(2 * q, 0, 0x80, 60, 0)],

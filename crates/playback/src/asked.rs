@@ -21,6 +21,15 @@ struct Sent {
     count: u64,
     playing: Option<(u64, bool)>,
     position: Option<(u64, Samples)>,
+    countoff: Option<(u64, Samples)>,
+}
+
+/// What a command sets: whether the transport plays, where it is, and how much of a count-off it has to go.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct State {
+    pub(crate) playing: Option<bool>,
+    pub(crate) position: Option<Samples>,
+    pub(crate) countoff: Option<Samples>,
 }
 
 impl Asked {
@@ -41,20 +50,26 @@ impl Asked {
         self.waiting(|sent| sent.position)
     }
 
+    /// How much of a count-off it was asked for; `None` once the callback has taken that.
+    pub(crate) fn countoff(&self) -> Option<Samples> {
+        self.waiting(|sent| sent.countoff)
+    }
+
     fn waiting<T>(&self, what: impl Fn(&Sent) -> Option<(u64, T)>) -> Option<T> {
         let (number, asked) = what(&self.sent.lock().unwrap_or_else(PoisonError::into_inner))?;
         // What the callback reported before it counted is read after this.
         (self.taken.load(Ordering::Acquire) < number).then_some(asked)
     }
 
-    /// Sends `cmd` (Play, Stop or Locate), which sets whether the transport plays, where it is, or both.
-    pub(crate) fn ask(&self, tx: &Sender<Cmd>, playing: Option<bool>, position: Option<Samples>, cmd: Cmd) {
+    /// Sends `cmd` (Play, Stop or Locate), which sets `state`.
+    pub(crate) fn ask(&self, tx: &Sender<Cmd>, state: State, cmd: Cmd) {
         // Held until `cmd` is sent, so the numbers follow the order in which the callback takes them.
         let mut sent = self.sent.lock().unwrap_or_else(PoisonError::into_inner);
         sent.count += 1;
         let number = sent.count;
-        sent.playing = playing.map(|p| (number, p)).or(sent.playing);
-        sent.position = position.map(|p| (number, p)).or(sent.position);
+        sent.playing = state.playing.map(|p| (number, p)).or(sent.playing);
+        sent.position = state.position.map(|p| (number, p)).or(sent.position);
+        sent.countoff = state.countoff.map(|c| (number, c)).or(sent.countoff);
         let _ = tx.send(cmd);
     }
 }
@@ -78,10 +93,12 @@ mod tests {
             let shared = Arc::new(Shared {
                 position: AtomicI64::new(0),
                 playing: AtomicBool::new(false),
+                countoff_left: AtomicI64::new(0),
                 speed: AtomicU32::new(1000),
                 meters: Mutex::default(),
                 output_latency: latency::ReportedLatency::default(),
                 audition: Default::default(),
+                heard: Default::default(),
             });
             let (tx, sent) = channel();
             let (to_callback, rx) = channel();

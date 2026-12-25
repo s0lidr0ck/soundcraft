@@ -2,7 +2,7 @@
 
 use crate::keymap::{given_away, tip, tip_of_keys, tip_with};
 use crate::theme::{Tokens, bold, mono, regular};
-use crate::widgets::{icon_button, key, key_fill};
+use crate::widgets::{acts_on_release, icon_button, key, key_fill};
 use crate::{SoundApp, icons};
 use egui::{Align2, Color32, CornerRadius, Painter, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
@@ -720,10 +720,41 @@ pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2) {
     });
 }
 
+/// Whether a Record button is lit this frame: steadily while recording, and in Record Ready on
+/// and off twice a second, so a flashing Record button shows the transport is armed but not rolling.
+pub(crate) fn record_lit(app: &SoundApp, ctx: &egui::Context) -> bool {
+    if app.engine.transport.recording {
+        return true;
+    }
+    if !app.record_ready() {
+        return false;
+    }
+    let phase = ctx.input(|i| i.time) * 2.0;
+    ctx.request_repaint_after_secs(((1.0 - phase.fract()) / 2.0) as f32);
+    (phase as i64) % 2 == 0
+}
+
+/// The Record buttons' tooltip: they arm the transport; the keys that record at once on `os` (asked
+/// at runtime, as the shortcuts do, so the web build in a Mac browser names Cmd+Space), or those
+/// the command has been given instead.
+pub(crate) fn record_tip(os: egui::os::OperatingSystem) -> std::borrow::Cow<'static, str> {
+    let mac = os == egui::os::OperatingSystem::Mac;
+    // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
+    let text = if mac { "Record Ready (record at once: F12 or Cmd+Space)" } else { "Record Ready (record at once: F12 or Ctrl+Space)" };
+    let tip = tip_with(text, "transport.record", Some("F12"), mac);
+    if tip == crate::localization::text(text) {
+        return tip;
+    }
+    let keys = crate::keymap::shown("transport.record", mac);
+    if keys.is_empty() { tip } else { crate::localized_format!("Record Ready (record at once: {keys})", keys = keys).into() }
+}
+
 fn transport(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let playing = app.is_playing();
     let recording = app.engine.transport.recording;
+    let record_on = recording || app.record_ready();
+    let record_lit = record_lit(app, ui.ctx());
     let looped = app.engine.session().edit.loop_playback;
     let mac = ui.ctx().os().is_mac();
     // 4 buttons of 38 + 3 gaps of 3 + the group's 2 x 5 padding (ponytail: hand-counted, as in `tools`).
@@ -743,17 +774,19 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
                 }
                 play_button(app, ui, vec2(38.0, 28.0));
                 let (r, resp) = ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
-                key(ui.painter(), r, &resp, if recording { Color32::from_rgb(110, 30, 30) } else { key_fill(&resp) });
+                key(ui.painter(), r, &resp, if record_lit { Color32::from_rgb(110, 30, 30) } else { key_fill(&resp) });
                 icons::draw(ui.painter(), r.shrink(5.0), "record", t.rec);
-                // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
-                let resp = resp.on_hover_text(&*tip_with("Record (F12 or Cmd+Space)", "transport.record", Some("F12"), mac));
+                // Its state for assistive technology holds while the button flashes.
+                let tip = record_tip(ui.ctx().os());
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, record_on, &*tip));
+                let resp = resp.on_hover_text(&*tip);
                 if let Some(why) = app.record_hint() {
                     // Below the whole group, so the hint covers none of its buttons.
                     let below = Rect::from_min_max(r.min, pos2(r.max.x, g.max.y));
                     egui::Tooltip::always_open(ui.ctx().clone(), resp.layer_id, resp.id, below).show(|ui| ui.label(why));
                 }
                 if resp.clicked() {
-                    let _ = app.run("transport.record", json!({}));
+                    let _ = app.record_ready_from_window();
                 }
             });
             ui.horizontal(|ui| {
@@ -764,7 +797,10 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
                     ("ffwd", "transport.fast_forward", "Fast Forward"),
                     ("end", "transport.go_to_end", "Go to End (End)"),
                 ] {
-                    if icon_button(ui, vec2(38.0, 22.0), icon, false, &tip(name, cmd, mac)).clicked() {
+                    let resp = icon_button(ui, vec2(38.0, 22.0), icon, false, &tip(name, cmd, mac));
+                    // Rewind and Fast Forward act once when let go, even after a long hold.
+                    let acts = if matches!(cmd, "transport.rewind" | "transport.fast_forward") { acts_on_release(&resp) } else { resp.clicked() };
+                    if acts {
                         let _ = app.run(cmd, json!({}));
                     }
                 }
@@ -801,13 +837,16 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
     if resp.clicked() {
         let _ = app.run("options.countoff", json!({}));
     }
-    ui.painter().text(
-        pos2(r.max.x - 8.0, co.center().y),
-        Align2::RIGHT_CENTER,
-        crate::localized_format!("{bars} bars", bars = bars),
-        mono(11.0),
-        t.counter_text,
-    );
+    // While the count-off runs: the bar being counted.
+    let bars_text = match app.countoff_progress() {
+        Some((bar, of)) => crate::localized_format!("bar {bar}/{bars}", bar = bar, bars = of),
+        None => crate::localized_format!("{bars} bars", bars = bars),
+    };
+    // The readout as assistive technology reads it: what it shows.
+    let readout = Rect::from_min_max(pos2(co.max.x + 2.0, co.min.y), pos2(r.max.x - 4.0, co.max.y));
+    ui.interact(readout, ui.scope_id().with("countoff_bars"), Sense::hover())
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &bars_text));
+    ui.painter().text(pos2(r.max.x - 8.0, co.center().y), Align2::RIGHT_CENTER, bars_text, mono(11.0), t.counter_text);
     ui.painter().text(pos2(r.min.x + 70.0, r.min.y + 32.0), Align2::RIGHT_CENTER, crate::localization::text("Meter"), regular(11.0), t.counter_label);
     ui.painter().text(pos2(r.max.x - 8.0, r.min.y + 32.0), Align2::RIGHT_CENTER, meter, mono(11.0), t.counter_text);
     ui.painter().text(pos2(r.min.x + 70.0, r.min.y + 48.0), Align2::RIGHT_CENTER, crate::localization::text("Tempo"), regular(11.0), t.counter_label);

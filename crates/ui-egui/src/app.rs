@@ -3,8 +3,8 @@ use super::state::MainWindow;
 use super::{
     ControlRequest, Engine, Gesture, HashMap, HashSet, MeterDisplay, OutputTrouble, Player, Range, Receiver, Samples, SoundApp, TrackId,
     TransportRequest, Trouble, UiState, Value, VecDeque, aaf_import, bounce, dialogs, edit_window, extra_windows, fonts, import, json, menus,
-    midi_editor, mix_window, ops_windows, palette, panels, preferences, recovery, sampler_window, score_editor, shortcuts, theme, updates_ui,
-    video_track, video_window, windows,
+    midi_editor, mix_window, opening, ops_windows, palette, panels, preferences, recovery, sampler_window, score_editor, shortcuts, theme,
+    updates_ui, video_track, video_window, windows,
 };
 
 mod audio;
@@ -16,6 +16,7 @@ mod midi;
 mod playback;
 mod plugins;
 
+pub(crate) use audio::Stall;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 pub(crate) use plugins::LinkEchoes;
@@ -47,8 +48,19 @@ impl SoundApp {
             recorder: None,
             record_start: 0,
             record_heard_lag: 0,
+            take_plan_stopped: false,
+            last_take_kept: false,
             punch: None,
+            selection_cued: false,
+            record_selection: None,
+            midi_punch: None,
+            pass_moved: false,
+            pass_ended: false,
+            play_end: None,
+            punch_reached: false,
             recorder_failed: false,
+            lost_refusal: None,
+            stall: None,
             output_wait_said: false,
             presses_after_panels: Vec::new(),
             before_first_frame: true,
@@ -60,6 +72,13 @@ impl SoundApp {
             play_loop: None,
             lost_shown: 0,
             take_plan: None,
+            take_tail: None,
+            #[cfg(test)]
+            arm_in_test: None,
+            take_unread: false,
+            take_notice: None,
+            take_just_ended: false,
+            take_unsaved: false,
             ui: UiState::default(),
             document_command_status: None,
             audio_health_report: None,
@@ -153,8 +172,15 @@ impl SoundApp {
             framework_dialogs: craft_ui::dialog::DialogHost::new(),
             framework_host: crate::framework::host(),
             sim: None,
+            sim_countoff: 0,
+            countoff_run: None,
             record_hint: None,
+            record_ready_lost: None,
+            countoff_lost: None,
+            lost_output: None,
+            lost_input: None,
             quit_requested: false,
+            take_at_quit: false,
             bounce_close_pending: false,
             bounce_close_decided: false,
             arrange_request: false,
@@ -165,6 +191,7 @@ impl SoundApp {
             last_write_at: i64::MIN,
             write_pass: crate::WritePass::default(),
             editor_states: Vec::new(),
+            editor_states_unread: Vec::new(),
             linked_echoes: LinkEchoes::default(),
             panel_corrections: std::collections::HashSet::new(),
             editor_poll_due: true,
@@ -184,6 +211,7 @@ impl SoundApp {
             video: video_track::VideoPool::default(),
             bounce: None,
             imports: import::Imports::default(),
+            opening: opening::Opening::default(),
             #[cfg(any(unix, windows))]
             media: Default::default(),
             #[cfg(test)]
@@ -194,6 +222,8 @@ impl SoundApp {
             captured_generation_for_test: None,
             #[cfg(test)]
             synthetic_applied_batches: 0,
+            #[cfg(test)]
+            take_finished_at_speed: None,
         };
         // Loading a hosted plugin to read parameter text would stall the window: the app reads
         // text only through the running instance.
@@ -289,6 +319,10 @@ impl SoundApp {
         let _language = crate::localization::enter(self.ui.language);
         self.ui.undo_levels = self.ui.undo_levels.clamp(1, 64);
         self.engine.set_history_limit(self.ui.undo_levels);
+        // Saved preferences are read as they are: a record offset out of range would place every
+        // take that far off, and a punch would wait that long for it.
+        self.ui.record_offset = self.ui.record_offset.clamp(-crate::RECORD_OFFSET_LIMIT, crate::RECORD_OFFSET_LIMIT);
+        self.follow_record_offset();
         // A saved state (a hand-edited `ui.json`) can hold more than the menu keeps: keep the newest
         // (the list is newest first) and have the host save the corrected list.
         if self.ui.recent_sessions.len() > crate::dialogs::recent::MAX_RECENT {
@@ -352,6 +386,7 @@ impl SoundApp {
         // polling are per host frame.
         if ctx.current_pass_index() == 0 {
             bounce::step(self, ctx);
+            opening::step(self);
             import::step(self, ctx);
             #[cfg(any(unix, windows))]
             crate::media_catalog::step(self, ctx);
@@ -367,10 +402,19 @@ impl SoundApp {
                 self.end_idle_merge();
             }
         }
+        // A punch's tail ends on a frame of its own: the input took in all the punch needs.
+        if let Some(left) = self.poll_take_tail() {
+            ctx.request_repaint_after(left);
+        }
         self.watch_output();
         self.watch_input();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
+        // A Stop just handled can have started a punch's tail: its frame is asked for now, or an
+        // idle or hidden window would finish the take only at the next idle tick, up to a second on.
+        if let Some(left) = self.poll_take_tail() {
+            ctx.request_repaint_after(left);
+        }
         // A state given again unchanged moves only the generations, which the player must have too.
         if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
             self.last_rev = self.engine.revision;
@@ -577,6 +621,7 @@ impl SoundApp {
         if self.ui.mix_separate {
             mix_window::show_separate(self, &ctx);
         }
+        let window_open = self.dialogs.open.is_some() || self.ui.show_preferences;
         panels::floating(self, &ctx);
         windows::show(self, &ctx);
         preferences::show(self, &ctx);
@@ -588,6 +633,7 @@ impl SoundApp {
         palette::show(self, ui);
         dialogs::show(self, ui);
         aaf_import::show(self, &ctx);
+        opening::show(self, &ctx, window_open);
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);
         mix_window::announce_send_pre_fader_changes(self, &ctx);

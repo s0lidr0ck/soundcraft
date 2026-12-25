@@ -135,6 +135,16 @@ pub(crate) fn clip_at_rate(c: &mut Clip, from: u32, s: &Session) -> Samples {
     end
 }
 
+/// Move the start edge of `c` to `at`, as [`Clip::trim_start_to`] does, but keep the clip gain points that this leaves
+/// before the clip, as an end trim keeps those past its end: pulling the edge back out brings them back.
+pub(crate) fn trim_start(c: &mut Clip, at: Samples) {
+    let was = c.start;
+    let points = std::mem::take(&mut c.gain_env);
+    c.trim_start_to(at);
+    let by = c.start.saturating_sub(was);
+    c.gain_env = points.into_iter().map(|(at, db)| (at.saturating_sub(by), db)).collect();
+}
+
 /// Split `clip` at absolute position `at` (strictly inside). Returns (left, right) where right gets `new_id`.
 pub fn split_clip(clip: &Clip, at: Samples, new_id: ClipId, t: TimeCtx<'_>) -> Option<(Clip, Clip)> {
     if at <= clip.start || at >= clip.end() {
@@ -144,7 +154,7 @@ pub fn split_clip(clip: &Clip, at: Samples, new_id: ClipId, t: TimeCtx<'_>) -> O
     let mut right = clip.clone();
     right.id = new_id;
     left.trim_end_to(at);
-    right.trim_start_to(at);
+    trim_start(&mut right, at);
     left.fade_out = Fade::default();
     right.fade_in = Fade::default();
     if let (ClipContent::Midi { sequence: ls }, ClipContent::Midi { sequence: rs }) = (&mut left.content, &mut right.content) {
@@ -481,7 +491,7 @@ pub fn copy_range(s: &Session, track: TrackId, range: Range) -> Vec<Clip> {
         let mut part = c.clone();
         if isect.start > part.start {
             let old = part.start;
-            part.trim_start_to(isect.start);
+            trim_start(&mut part, isect.start);
             rebase_midi_start(&mut part, old, t);
             part.fade_in = Fade::default();
         }
@@ -559,13 +569,195 @@ pub fn paste(s: &mut Session, track: TrackId, at: Samples, clips: &[Clip], lengt
 }
 
 /// Place one clip, overwriting whatever it covers except time- and edit-locked clips, which it
-/// overlaps (see [`clear_range`]).
+/// overlaps (see [`clear_range`]). A recorded take is placed with [`place_take`] instead.
 pub fn place_clip(s: &mut Session, track: TrackId, clip: Clip) {
     clear_range(s, track, clip.range(), false);
     if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
         pl.clips.push(clip);
         pl.sort();
     }
+}
+
+/// Place a recorded take, overwriting whatever it covers, time- and edit-locked clips included: a
+/// locked clip is cut at the take's edges ([`clear_all_range`]) and the covered part goes, so the
+/// two never play together. The pieces left keep their lock and their positions. Returns whether
+/// the take cut into a locked clip. Whether an audio take may change an edit-locked clip is the
+/// caller's decision: see [`crate::io::OverEditLocked`]; a MIDI take is recorded into an edit-locked
+/// MIDI clip instead ([`record_midi_take`]).
+pub fn place_take(s: &mut Session, track: TrackId, clip: Clip) -> bool {
+    let cut = holds_locked(s, track, clip.range());
+    clear_all_range(s, track, clip.range(), false);
+    if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
+        pl.clips.push(clip);
+        pl.sort();
+    }
+    cut
+}
+
+/// Record a MIDI take into the edit-locked MIDI clips it covers. An edit lock keeps a clip from being
+/// cut, moved or trimmed, but recording into it is allowed: inside such a clip the take replaces the
+/// clip's notes, controller and SysEx events over the recorded range, and the clip keeps its id, place,
+/// name and lock. A note of the clip that starts before the take and still sounds when it begins is
+/// ended there. Any other clip over the recorded range (one laid over the locked clip) is cut around
+/// the take, as [`place_take`] cuts it. The take is cut where an edit-locked clip starts or ends inside
+/// it; a note of the take that sounds across such an edge goes on from there in the next piece. The
+/// parts of the take outside every edit-locked clip are placed as [`place_take`] places a take.
+/// The take's performance as played (`midi_originals`, when Input Quantize moved its notes) goes with
+/// its parts, and into the one of a clip recorded into, so Restore Performance keeps the take.
+/// Returns the ids of the clips that received the take (the edit-locked clips recorded into, then the
+/// new clips), and how many pieces of the take cut a time-locked clip.
+pub fn record_midi_take(s: &mut Session, track: TrackId, take: Clip) -> (Vec<ClipId>, usize) {
+    let range = take.range();
+    let hosts: Vec<(ClipId, Samples, Samples)> = s.track(track).map_or_else(Vec::new, |t| {
+        t.clips()
+            .iter()
+            .filter(|c| c.edit_locked && matches!(c.content, ClipContent::Midi { .. }) && c.start < range.end && c.end() > range.start)
+            .map(|c| (c.id, c.start, c.end()))
+            .collect()
+    });
+    if hosts.is_empty() || !matches!(take.content, ClipContent::Midi { .. }) {
+        let id = take.id;
+        let cut = usize::from(place_take(s, track, take));
+        return (vec![id], cut);
+    }
+    // Cut the take where an edit-locked clip starts or ends inside it.
+    let mut cuts: Vec<Samples> = hosts.iter().flat_map(|h| [h.1, h.2]).filter(|at| *at > range.start && *at < range.end).collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let ids: Vec<ClipId> = cuts.iter().map(|_| s.new_clip_id()).collect();
+    let tempo = s.tempo.clone();
+    let t = TimeCtx { tempo: &tempo, sr: s.sample_rate };
+    // The take as played, cut at the same places.
+    let played = s.midi_originals.remove(&take.id.0).map(|sequence| Clip { content: ClipContent::Midi { sequence }, ..take.clone() });
+    let cut_up = |mut rest: Clip| {
+        let mut pieces = Vec::with_capacity(cuts.len() + 1);
+        for (at, id) in cuts.iter().zip(&ids) {
+            let Some((left, right)) = split_take(&rest, *at, *id, t) else { continue };
+            pieces.push(left);
+            rest = right;
+        }
+        pieces.push(rest);
+        pieces
+    };
+    let mut as_played: std::collections::HashMap<ClipId, soundcraft_midi::Sequence> = played
+        .map(cut_up)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| match c.content {
+            ClipContent::Midi { sequence } => Some((c.id, sequence)),
+            _ => None,
+        })
+        .collect();
+    let pieces = cut_up(take);
+    let (mut into, mut placed, mut cut) = (Vec::new(), Vec::new(), 0);
+    for piece in pieces {
+        let (from, to) = (piece.start, piece.end());
+        let inside: Vec<ClipId> = hosts.iter().filter(|h| h.1 <= from && h.2 >= to).map(|h| h.0).collect();
+        let Some(first) = inside.first().copied() else {
+            placed.push(piece.id);
+            if let Some(sequence) = as_played.remove(&piece.id) {
+                s.midi_originals.insert(piece.id.0, sequence);
+            }
+            cut += usize::from(place_take(s, track, piece));
+            continue;
+        };
+        // Every other clip over the piece (pieces end at each edit-locked clip's edges, so these
+        // hold none) is cut around it, as `place_take` would: set the hosts aside meanwhile.
+        let mut set_aside = Vec::with_capacity(inside.len());
+        if let Some(pl) = s.track_mut(track).and_then(|tr| tr.playlist_mut()) {
+            pl.clips.retain(|c| {
+                let host = inside.contains(&c.id);
+                if host {
+                    set_aside.push(c.clone());
+                }
+                !host
+            });
+        }
+        cut += usize::from(holds_locked(s, track, piece.range()));
+        clear_all_range(s, track, piece.range(), false);
+        if let Some(pl) = s.track_mut(track).and_then(|tr| tr.playlist_mut()) {
+            pl.clips.extend(set_aside);
+            pl.sort();
+        }
+        let ClipContent::Midi { sequence: new } = &piece.content else { continue };
+        let played = as_played.remove(&piece.id);
+        // Clips overlapping one another can both hold the range: each gives way, the first takes the notes.
+        for id in &inside {
+            let mut performance = s.midi_originals.remove(&id.0);
+            if let Some(host) = s.track_mut(track).and_then(|tr| tr.playlist_mut()).and_then(|pl| pl.clip_mut(*id)) {
+                let origin = t.ticks(host.start);
+                let (a, b) = (t.ticks(from) - origin, t.ticks(to) - origin);
+                if let ClipContent::Midi { sequence } = &mut host.content {
+                    if performance.is_none() && played.is_some() && *id == first {
+                        performance = Some(sequence.clone());
+                    }
+                    record_over(sequence, a, b, (*id == first).then_some(new));
+                    if let Some(kept) = &mut performance {
+                        record_over(kept, a, b, (*id == first).then_some(played.as_ref().unwrap_or(new)));
+                    }
+                }
+            }
+            if let Some(kept) = performance {
+                s.midi_originals.insert(id.0, kept);
+            }
+        }
+        if !into.contains(&first) {
+            into.push(first);
+        }
+    }
+    into.extend(placed);
+    (into, cut)
+}
+
+/// Replace what `sequence` holds over the ticks `a..b` with `take`, whose ticks count from `a`. A note
+/// that starts before `a` and still sounds there is ended there.
+fn record_over(sequence: &mut soundcraft_midi::Sequence, a: i64, b: i64, take: Option<&soundcraft_midi::Sequence>) {
+    sequence.notes.retain(|n| n.start < a || n.start >= b);
+    for n in sequence.notes.iter_mut().filter(|n| n.start < a && n.end() > a) {
+        n.length = a - n.start;
+    }
+    sequence.ctrls.retain(|c| c.tick < a || c.tick >= b);
+    sequence.sysex.retain(|e| e.tick < a || e.tick >= b);
+    let Some(take) = take else { return };
+    sequence.notes.extend(take.notes.iter().map(|n| {
+        let mut n = *n;
+        n.start += a;
+        n.length = n.length.min(b - n.start).max(1);
+        n
+    }));
+    sequence.ctrls.extend(take.ctrls.iter().map(|c| {
+        let mut c = *c;
+        c.tick += a;
+        c
+    }));
+    sequence.sysex.extend(take.sysex.iter().map(|e| {
+        let mut e = e.clone();
+        e.tick += a;
+        e
+    }));
+    sequence.sort();
+}
+
+/// [`split_clip`] for a MIDI take: a note sounding across `at` ends there in the left piece and goes
+/// on from `at` to its end in the right one, so what was played is kept on both sides of the cut.
+fn split_take(take: &Clip, at: Samples, new_id: ClipId, t: TimeCtx<'_>) -> Option<(Clip, Clip)> {
+    let (mut left, mut right) = split_clip(take, at, new_id, t)?;
+    if let (ClipContent::Midi { sequence: whole }, ClipContent::Midi { sequence: ls }, ClipContent::Midi { sequence: rs }) =
+        (&take.content, &mut left.content, &mut right.content)
+    {
+        let cut = t.ticks(at) - t.ticks(take.start);
+        for n in ls.notes.iter_mut().filter(|n| n.end() > cut) {
+            n.length = cut - n.start;
+        }
+        rs.notes.extend(whole.notes.iter().filter(|n| n.start < cut && n.end() > cut).map(|n| {
+            let mut tail = *n;
+            tail.length = n.end() - cut;
+            tail.start = 0;
+            tail
+        }));
+        rs.sort();
+    }
+    Some((left, right))
 }
 
 /// Insert silence: shift material at/after `range.start` right by the range length (Insert Time;
@@ -913,7 +1105,7 @@ pub fn trim_to(s: &mut Session, track: TrackId, range: Range) -> usize {
             && i != c.range()
         {
             let old = c.start;
-            c.trim_start_to(i.start);
+            trim_start(c, i.start);
             rebase_midi_start(c, old, tc);
             c.trim_end_to(i.end);
             n += 1;
@@ -935,7 +1127,7 @@ pub fn trim_start_to(s: &mut Session, track: TrackId, at: Samples) -> usize {
         }
         if c.range().contains(at) && at > c.start {
             let old = c.start;
-            c.trim_start_to(at);
+            trim_start(c, at);
             rebase_midi_start(c, old, tc);
             n += 1;
         }
@@ -1797,7 +1989,8 @@ pub fn trimmed_clip(s: &Session, id: ClipId, start: Option<Samples>, end: Option
     let t = TimeCtx::of(s);
     let mut c = old.clone();
     if let Some(at) = start {
-        c.trim_start_to(at.max(file(&c).map_or(lo, |(f, _)| lo.max(f))));
+        let at = at.max(file(&c).map_or(lo, |(f, _)| lo.max(f)));
+        trim_start(&mut c, at);
         rebase_midi_start(&mut c, old.start, t);
         if shuffle {
             c.start = old.start;
@@ -1892,7 +2085,7 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
                 .rev()
                 .find(|&e| {
                     let mut t = b.clone();
-                    t.trim_start_to(b.start - e);
+                    trim_start(&mut t, b.start - e);
                     inside(&t, &b)
                 })
                 .unwrap_or(0);
@@ -1913,7 +2106,7 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
             }
             if let Some(cb) = pl.clips.get_mut(i + 1) {
                 let old = cb.start;
-                cb.trim_start_to(old - ext_b);
+                trim_start(cb, old - ext_b);
                 cb.fade_in = Fade { len: len.min(cb.length), shape, curvature: 0.0 };
             }
             out.made += 1;
@@ -1957,7 +2150,7 @@ pub fn delete_fades(s: &mut Session, track: TrackId, range: Range) -> usize {
                 a.trim_end_to(mid);
             }
             if let Some(b) = pl.clips.get_mut(i + 1) {
-                b.trim_start_to(mid);
+                trim_start(b, mid);
             }
         }
     }

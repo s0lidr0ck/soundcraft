@@ -52,7 +52,8 @@ report.
 `soundcraft_mix::MixEngine::render(session, pos, frames, out)` renders one block: clips (gain,
 fades, clip effects) → trim → inserts → pre-fader sends → fader/mute (automation, VCA, trim
 automation) → post-fader sends → pan → busses → aux inputs → master faders. Independent strips
-process in parallel; plugin delay compensation aligns every path, the master faders' inserts included. The same engine renders
+process in parallel; plugin delay compensation aligns every path, the master faders' inserts included, except a monitored input,
+which is heard without waiting for the slowest track (as Pro Tools suspends compensation on it). The same engine renders
 bounces offline (`RangeRender`, streamed to the file block by block) and realtime playback
 (`soundcraft_playback::Player`, which owns it on the audio thread and receives new session
 snapshots through a channel).
@@ -60,8 +61,9 @@ snapshots through a channel).
 Device I/O today is the system's *default* output and *default* input device, opened as two
 separate cpal streams; the mix renders 512-sample blocks and resamples to the device rate when
 they differ. There is no device or buffer-size selection, no ASIO, and no MIDI device layer yet
-(see [`hardware-parity.md`](hardware-parity.md)). Sources are decoded whole into the `SourcePool`
-while recordings are written to disk as they record, a long take going on in a new file.
+(see [`hardware-parity.md`](hardware-parity.md)). Long PCM WAV and AIFF sources at the session's
+rate play from disk, a few blocks at a time in memory; other sources are decoded whole into the
+`SourcePool`. Recordings are written to disk as they record, a long take going on in a new file.
 
 Files played from disk (`crates/mix/src/stream.rs`) share one memory limit for the whole app, 1 GB
 unless `setup.disk_cache` or *Setup › Playback Engine* says otherwise. When it is full, blocks

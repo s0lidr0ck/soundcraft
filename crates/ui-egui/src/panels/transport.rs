@@ -31,21 +31,32 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                     ("play", "transport.play"),
                     ("ffwd", "transport.fast_forward"),
                     ("end", "transport.go_to_end"),
-                    ("record", "transport.record"),
+                    ("record", "transport.record_ready"),
                 ] {
                     let size = vec2(34.0, 26.0);
                     if cmd == "transport.play" {
                         crate::toolbar::play_button(app, ui, size);
                         continue;
                     }
-                    let resp = crate::widgets::icon_button(ui, size, icon, cmd == "transport.record" && app.engine.transport.recording, cmd);
-                    if cmd == "transport.record"
-                        && let Some(why) = app.record_hint()
-                    {
+                    let record = cmd == "transport.record_ready";
+                    let lit = record && crate::toolbar::record_lit(app, ui.ctx());
+                    let resp = crate::widgets::icon_button(ui, size, icon, lit, cmd);
+                    if record {
+                        // Its state for assistive technology holds while the button flashes.
+                        let on = app.engine.transport.recording || app.record_ready();
+                        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, cmd));
+                    }
+                    if record && let Some(why) = app.record_hint() {
                         egui::Tooltip::for_widget(&resp).show(|ui| ui.label(why));
                     }
-                    if resp.clicked() {
-                        let _ = app.run(cmd, json!({}));
+                    // Rewind and Fast Forward act once when let go, even after a long hold.
+                    let acts = if matches!(cmd, "transport.rewind" | "transport.fast_forward") {
+                        crate::widgets::acts_on_release(&resp)
+                    } else {
+                        resp.clicked()
+                    };
+                    if acts {
+                        let _ = if record { app.record_ready_from_window() } else { app.run(cmd, json!({})) };
                     }
                 }
                 if flags.contains("view.transport.output_meters") {
@@ -94,6 +105,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                     let e = &app.engine.session().edit;
                     (e.click, e.countoff, e.midi_merge, e.loop_record, e.pre_post_roll)
                 };
+                let counting = app.countoff_progress();
                 bar("Transport options").show(ui, |ui, _| {
                     for (label, on, cmd) in [
                         ("Click", click, "options.click"),
@@ -102,7 +114,14 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                         ("Loop Rec", loop_rec, "options.loop_record"),
                         ("Pre/Post", prepost, "options.pre_post_roll"),
                     ] {
-                        if ui.selectable_label(on, crate::localization::text(label)).clicked() {
+                        // While the count-off runs its button counts the bars.
+                        let text = match counting {
+                            Some((bar, bars)) if cmd == "options.countoff" => {
+                                crate::localized_format!("Count Off {bar}/{bars}", bar = bar, bars = bars)
+                            }
+                            _ => crate::localization::text(label).to_string(),
+                        };
+                        if ui.selectable_label(on, text).clicked() {
                             let _ = app.run(cmd, json!({}));
                         }
                     }
@@ -354,7 +373,7 @@ mod tests {
         );
         h.run_steps(4);
         let controls = h.get_by_role_and_label(Role::Toolbar, "Transport controls");
-        for name in ["transport.rtz", "transport.stop", "transport.record"] {
+        for name in ["transport.rtz", "transport.stop", "transport.record_ready"] {
             let name = crate::localization::text(name);
             assert!(controls.query_by_role_and_label(Role::Button, name).is_some(), "{name} is a button of the bar");
         }

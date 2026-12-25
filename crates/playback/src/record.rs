@@ -59,6 +59,8 @@ pub enum Trouble {
     Device(String),
     /// Writing a take failed (a full disk, say).
     Disk(String),
+    /// Writing a take hit a bug.
+    Bug(String),
 }
 
 /// Single-producer single-consumer FIFO of samples (input callback → writer thread). The slots
@@ -114,15 +116,83 @@ struct Shared {
     /// Set from the input stream when it can't go on: `GONE` or `BROKEN`.
     fault: AtomicU8,
     /// The first failure writing a take, until it's reported.
-    failed: Mutex<Option<String>>,
+    failed: Mutex<Option<Trouble>>,
     /// What the input stream's callbacks report (see [`Recorder::input_latency`]).
     input_latency: crate::latency::ReportedLatency,
+    /// When the first sample of the armed take was captured (see [`Recorder::first_capture`]).
+    first_capture: crate::latency::InstantCell,
+    /// The same on the stream clock.
+    first_capture_clock: crate::latency::ClockCell,
+    /// The input latency the take's first sample was latched with, in nanoseconds + 1; 0 when
+    /// the input had reported none (see [`Recorder::first_capture_latency`]).
+    first_capture_latency: AtomicU64,
+    /// Frames the input has delivered into the armed take (see [`Recorder::taken`]).
+    taken: AtomicU64,
+    /// Of those, the frames let go before the take starts (see [`Recorder::arm_after`]).
+    skipped: AtomicU64,
+    /// Frames in the input's latest callback (see [`Recorder::input_period`]).
+    period: AtomicU64,
 }
 
 impl Shared {
     fn new(ring: CaptureRing) -> Shared {
         let (beats, fault, failed) = (AtomicU64::new(0), AtomicU8::new(0), Mutex::new(None));
-        Shared { armed: AtomicBool::new(false), ring, dropped: AtomicUsize::new(0), beats, fault, failed, input_latency: Default::default() }
+        Shared {
+            armed: AtomicBool::new(false),
+            ring,
+            dropped: AtomicUsize::new(0),
+            beats,
+            fault,
+            failed,
+            input_latency: Default::default(),
+            first_capture: crate::latency::InstantCell::new(),
+            first_capture_clock: Default::default(),
+            first_capture_latency: AtomicU64::new(0),
+            taken: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
+            period: AtomicU64::new(0),
+        }
+    }
+
+    /// The input latency the input callback times captured audio by: the last report, even after
+    /// the input was marked lost (see [`crate::latency::ReportedLatency::last_report`]).
+    fn capture_latency(&self) -> Option<std::time::Duration> {
+        self.input_latency.last_report()
+    }
+
+    /// Latch the take's first sample, captured `at` and at `clock` on the stream clock (`None` where
+    /// the input does not share the output's clock), the first time only, with the input latency
+    /// `at` is moved back by (`None`: the input had reported none). Only the input callback latches.
+    fn latch_first_capture(&self, at: std::time::Instant, clock: Option<f64>, latency: Option<std::time::Duration>) {
+        if self.first_capture.get().is_none() {
+            let nanos = latency.map_or(0, |l| u64::try_from(l.as_nanos()).unwrap_or(u64::MAX - 1).saturating_add(1));
+            self.first_capture_latency.store(nanos, Ordering::Relaxed);
+            if let Some(clock) = clock {
+                self.first_capture_clock.set_if_empty(clock);
+            }
+            self.first_capture.set_if_empty(at);
+        }
+    }
+
+    fn clear_first_capture(&self) {
+        self.first_capture.clear();
+        self.first_capture_clock.clear();
+        self.first_capture_latency.store(0, Ordering::Relaxed);
+    }
+
+    /// The latched first sample, when it was latched with the input latency known.
+    fn first_capture(&self) -> Option<crate::latency::Moment> {
+        let at = self.first_capture.get()?;
+        self.first_capture_latency().map(|_| crate::latency::Moment { at, clock: self.first_capture_clock.get() })
+    }
+
+    /// The input latency the latched first sample was moved back by.
+    fn first_capture_latency(&self) -> Option<std::time::Duration> {
+        self.first_capture.get()?;
+        match self.first_capture_latency.load(Ordering::Relaxed) {
+            0 => None,
+            n => Some(std::time::Duration::from_nanos(n - 1)),
+        }
     }
 
     /// Run the input callback's `work`. After a panic in it, the input is broken and does
@@ -132,6 +202,13 @@ impl Shared {
         if self.fault.load(Ordering::Relaxed) != BROKEN && std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
             self.fault.store(BROKEN, Ordering::Relaxed);
         }
+    }
+
+    /// The input callback's work while armed for one block of `frame`-sample frames: capture it
+    /// and count its frames into the take.
+    fn take_in(&self, data: &[f32], frame: usize, owed: &mut usize) {
+        self.capture(data, owed);
+        self.taken.fetch_add((data.len() / frame.max(1)) as u64, Ordering::Release);
     }
 
     /// The input callback's work while armed. Samples that don't fit are owed (`owed`) and queued
@@ -152,6 +229,10 @@ pub struct Recorder {
     pub device_name: String,
     /// The open device's id, as in [`crate::devices::DeviceInfo::id`].
     pub device_id: String,
+    /// True when the chosen input isn't there or the system default would not open, and this is
+    /// another one (another device than the user expects, which the app says, since a take from the wrong
+    /// microphone is only noticed afterwards).
+    pub fell_back: bool,
     pub sample_rate: u32,
     pub channels: usize,
     /// The buffer it was opened with (`None`: the device default), the range its driver reports
@@ -159,8 +240,8 @@ pub struct Recorder {
     buffer: Option<u32>,
     buffer_range: Option<(u32, u32)>,
     buffer_running: Option<u32>,
-    /// The take writer, and what each track's take holds so far.
-    writer: Option<(std::thread::JoinHandle<Takes>, Vec<(TrackId, Arc<Mutex<LiveTake>>)>)>,
+    /// The take writer, and each track's take: its first file and what it holds so far.
+    writer: Option<(std::thread::JoinHandle<Takes>, Vec<(TrackId, PathBuf, Arc<Mutex<LiveTake>>)>)>,
     /// The callback count last seen, and since when.
     seen: (u64, Instant),
 }
@@ -183,22 +264,41 @@ where
     let mon = Arc::clone(monitor);
     let mut scratch = vec![0.0f32; 8192 * usize::from(config.channels).max(1)];
     let chunk = scratch.len();
+    let frame = usize::from(config.channels).max(1);
+    let rate = f64::from(config.sample_rate).max(1.0);
     let mut owed = 0;
-    let (frame, hz) = (usize::from(config.channels).max(1), config.sample_rate);
+    let device_latency = crate::latency::coreaudio_device_latency(device, true, config.sample_rate);
+    let shared_clock = crate::latency::clock_usable(crate::latency::device_shares_stream_clock(device), device_latency);
+    // Set by the error callback when cpal moves the stream to another default device.
+    let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let moved_by = Arc::clone(&moved);
+    let hz = config.sample_rate;
     device.build_input_stream(
         config,
         move |data: &[T], info: &cpal::InputCallbackInfo| {
             crate::mark_audio_thread();
             sh.input_latency.observe(crate::latency::input_report(info), data.len() / frame, hz);
+            sh.period.store((data.len() / frame) as u64, Ordering::Relaxed);
+            let called = std::time::Instant::now();
+            let clock = crate::latency::clock_still_usable(shared_clock, device_latency, moved.load(Ordering::Relaxed));
+            let captured = crate::latency::capture_clock(info, device_latency, clock);
             sh.guarded(|| {
-                for part in data.chunks(chunk) {
+                for (index, part) in data.chunks(chunk).enumerate() {
                     let Some(s) = scratch.get_mut(..part.len()) else { return };
                     for (o, x) in s.iter_mut().zip(part) {
                         *o = f32::from_sample(*x);
                     }
                     mon.push(s);
                     if sh.armed.load(Ordering::Acquire) {
-                        sh.capture(s, &mut owed);
+                        // The take's first sample: this part's first frame, captured the reported
+                        // input latency before the callback, and so on the stream clock.
+                        let latency = sh.capture_latency();
+                        let into = (index * chunk / frame) as f64 / rate;
+                        let back = latency.unwrap_or_default().as_secs_f64();
+                        if let Some(at) = crate::latency::shift(called, into - back) {
+                            sh.latch_first_capture(at, captured.map(|c| c + into), latency);
+                        }
+                        sh.take_in(s, frame, &mut owed);
                     } else {
                         owed = 0;
                     }
@@ -214,6 +314,9 @@ where
             if crate::devices::stream_lost(&e) {
                 let _ = errors.fault.compare_exchange(0, GONE, Ordering::Relaxed, Ordering::Relaxed);
                 errors.input_latency.lose();
+            }
+            if crate::latency::rerouted(&e) {
+                moved_by.store(true, Ordering::Relaxed);
             }
             log::warn!("input stream error: {e}");
         },
@@ -238,7 +341,83 @@ fn pick_input_config(configs: &[cpal::SupportedStreamConfigRange], rate: u32) ->
         .map(|(_, _, config)| config)
 }
 
+/// The input configuration the recorder opens, which the routing menu also uses for its width:
+/// at the chosen rate when the device offers it, so input and output run together (the best
+/// format first, then the most channels); else the device default in a format these callbacks
+/// decode.
+#[cfg(not(target_os = "freebsd"))]
+pub(crate) fn input_config(device: &cpal::Device, audio: &crate::AudioConfig) -> Result<cpal::SupportedStreamConfig, String> {
+    use cpal::traits::DeviceTrait;
+    let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_input_configs().map(|configs| configs.collect()).unwrap_or_default();
+    if let Some(config) = audio.sample_rate.and_then(|rate| pick_input_config(&configs, rate)) {
+        return Ok(config);
+    }
+    let default = device.default_input_config().map_err(|e| e.to_string())?;
+    if crate::devices::format_rank(default.sample_format()).is_some() {
+        return Ok(default);
+    }
+    // cpal 0.18's default can name a format these callbacks do not decode (I24, F64); open the
+    // same rate and channels in a format they do.
+    crate::devices::supported_format_config(&configs, default.sample_rate(), default.channels())
+        .ok_or_else(|| format!("unsupported input sample format {:?}", default.sample_format()))
+}
+
+/// An input stream (not yet started) on `device` with its capture ring and monitor, at the chosen
+/// buffer size first and, if the device refuses it, its default.
+fn open_input(
+    device: &cpal::Device,
+    audio: &crate::AudioConfig,
+    cfg: &cpal::SupportedStreamConfig,
+) -> Result<(cpal::Stream, Arc<Shared>, Arc<InputRing>, cpal::StreamConfig), String> {
+    let format = cfg.sample_format();
+    let mut config = cfg.config();
+    let want = crate::devices::runnable_buffer(device, audio.buffer_size, config.sample_rate);
+    config.buffer_size = crate::devices::buffer_size(want, cfg.buffer_size());
+    let channels = usize::from(config.channels).max(1);
+    let ring = CaptureRing::new((config.sample_rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25));
+    let shared = Arc::new(Shared::new(ring));
+    let monitor = InputRing::new(usize::from(config.channels), config.sample_rate);
+    let build = |config: cpal::StreamConfig| match format {
+        cpal::SampleFormat::I32 => build_input::<i32>(device, config, &shared, &monitor),
+        cpal::SampleFormat::I16 => build_input::<i16>(device, config, &shared, &monitor),
+        _ => build_input::<f32>(device, config, &shared, &monitor),
+    };
+    let stream = match build(config) {
+        Ok(s) => s,
+        Err(e) if config.buffer_size != cpal::BufferSize::Default => {
+            log::warn!("cannot open the input with buffer {:?}: {e}; using the device default", config.buffer_size);
+            config.buffer_size = cpal::BufferSize::Default;
+            build(config).map_err(|e| e.to_string())?
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    Ok((stream, shared, monitor, config))
+}
+
+/// Feeds a [`Recorder::without_device`], as an input device would.
+#[doc(hidden)]
+pub struct TestInput(Arc<Shared>);
+
+impl TestInput {
+    /// One input callback with these interleaved samples: they are recorded while the input is armed.
+    pub fn send(&self, samples: &[f32]) {
+        self.0.guarded(|| {
+            if self.0.armed.load(Ordering::Acquire) {
+                self.0.capture(samples, &mut 0);
+            }
+        });
+    }
+}
+
 impl Recorder {
+    /// A mono input at `sample_rate` that hears what the test sends.
+    #[doc(hidden)]
+    pub fn with_test_input(sample_rate: u32) -> (Recorder, TestInput) {
+        let recorder = Recorder::without_device(sample_rate, 1);
+        let input = TestInput(Arc::clone(&recorder.shared));
+        (recorder, input)
+    }
+
     /// Open the default input device. Errors when there is none (the caller shows a message).
     pub fn open() -> Result<Recorder, String> {
         Recorder::open_with(&crate::AudioConfig::default())
@@ -246,57 +425,36 @@ impl Recorder {
 
     /// Open the input device `audio` chooses (else the default) at its chosen rate and buffer
     /// size when the device offers them, else at the device's defaults. Integer devices (ASIO
-    /// drivers usually are) are converted to f32.
+    /// drivers usually are) are converted to f32. When the system default will not open, the
+    /// fallback inputs are tried as for playback (see [`crate::devices::fallback_devices`]) and
+    /// [`Recorder::fell_back`] is set, as it is when the chosen device isn't there and the default
+    /// opens instead; a chosen device that is there has no fallback. The error is the first device's.
     pub fn open_with(audio: &crate::AudioConfig) -> Result<Recorder, String> {
-        use cpal::traits::{DeviceTrait, StreamTrait};
-        let host = crate::devices::host(audio);
-        let device = crate::devices::device(&host, audio.input.as_deref(), false).ok_or("no audio input device")?;
+        use cpal::traits::StreamTrait;
+        let (candidates, is_default) = crate::devices::candidates(audio, false);
+        let (i, device, ((stream, shared, monitor, config), buffer_range)) = crate::stream::first_open(
+            candidates,
+            |device| {
+                input_config(device, audio).inspect_err(|e| {
+                    log::warn!("cannot open audio input {}: {e}", crate::devices::device_name(device).unwrap_or_default());
+                })
+            },
+            |device, cfg| {
+                let opened = open_input(device, audio, cfg).and_then(|opened| opened.0.play().map(|()| opened).map_err(|e| e.to_string()));
+                opened.map(|opened| (opened, crate::devices::buffer_range(cfg.buffer_size()))).inspect_err(|e| {
+                    log::warn!("cannot start audio input {}: {e}", crate::devices::device_name(device).unwrap_or_default());
+                })
+            },
+            "no audio input device",
+        )?;
         let name = crate::devices::device_name(&device).unwrap_or_else(|| "Input".into());
-        // At the chosen rate when the device offers it, so input and output run together: the
-        // best format first, then the most channels.
-        let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_input_configs().map(|configs| configs.collect()).unwrap_or_default();
-        let at_rate = audio.sample_rate.and_then(|r| pick_input_config(&configs, r));
-        let cfg = match at_rate {
-            Some(c) => c,
-            None => {
-                let d = device.default_input_config().map_err(|e| e.to_string())?;
-                // cpal 0.18's default can name a format these callbacks do not decode (I24, F64);
-                // open the same rate and channels in a format they do.
-                if crate::devices::format_rank(d.sample_format()).is_some() {
-                    d
-                } else {
-                    crate::devices::supported_format_config(&configs, d.sample_rate(), d.channels())
-                        .ok_or_else(|| format!("unsupported input sample format {:?}", d.sample_format()))?
-                }
-            }
-        };
-        let format = cfg.sample_format();
-        if crate::devices::format_rank(format).is_none() {
-            return Err(format!("unsupported input sample format {format:?}"));
+        // With a chosen input, the default is only first when the host doesn't have the chosen one.
+        let fell_back = is_default && (i > 0 || audio.input.is_some());
+        if fell_back {
+            let expected = audio.input.as_deref().unwrap_or("the default audio input");
+            log::warn!("{expected} did not open; recording from {name} instead");
         }
-        let mut config = cfg.config();
-        let want = crate::devices::runnable_buffer(&device, audio.buffer_size, config.sample_rate);
-        config.buffer_size = crate::devices::buffer_size(want, cfg.buffer_size());
         let channels = usize::from(config.channels).max(1);
-        let ring = CaptureRing::new((config.sample_rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25));
-        let shared = Arc::new(Shared::new(ring));
-        let monitor = InputRing::new(usize::from(config.channels), config.sample_rate);
-        let build = |config: cpal::StreamConfig| match format {
-            cpal::SampleFormat::I32 => build_input::<i32>(&device, config, &shared, &monitor),
-            cpal::SampleFormat::I16 => build_input::<i16>(&device, config, &shared, &monitor),
-            _ => build_input::<f32>(&device, config, &shared, &monitor),
-        };
-        // The chosen buffer size first; if the device refuses it, its default.
-        let stream = match build(config) {
-            Ok(s) => s,
-            Err(e) if config.buffer_size != cpal::BufferSize::Default => {
-                log::warn!("cannot open the input with buffer {:?}: {e}; using the device default", config.buffer_size);
-                config.buffer_size = cpal::BufferSize::Default;
-                build(config).map_err(|e| e.to_string())?
-            }
-            Err(e) => return Err(e.to_string()),
-        };
-        stream.play().map_err(|e| e.to_string())?;
         let buffer = match config.buffer_size {
             cpal::BufferSize::Fixed(n) => Some(n),
             cpal::BufferSize::Default => None,
@@ -306,11 +464,12 @@ impl Recorder {
             monitor,
             shared,
             buffer,
-            buffer_range: crate::devices::buffer_range(cfg.buffer_size()),
+            buffer_range,
             buffer_running: crate::stream::running_buffer(&stream),
             _stream: Some(stream),
             device_name: name,
             device_id,
+            fell_back,
             sample_rate: config.sample_rate,
             channels,
             writer: None,
@@ -324,10 +483,30 @@ impl Recorder {
     }
 
     /// The input latency the audio backend reports: from when an input callback's first frame was
-    /// captured to the callback. `None` before the stream reported one, or after it was lost.
-    /// The last callback's report, for timing; the window shows [`Recorder::recent_input_latency`].
+    /// captured to the callback. `None` before the stream reported one. The last callback's
+    /// report, for timing: kept after the input was marked lost, as its capture moments keep it
+    /// (see [`crate::latency::ReportedLatency::last_report`]); the window shows
+    /// [`Recorder::recent_input_latency`].
     pub fn input_latency(&self) -> Option<std::time::Duration> {
-        self.shared.input_latency.get()
+        self.shared.capture_latency()
+    }
+
+    /// When the first sample of the armed take was captured: its input callback's time less the
+    /// reported input latency, and its capture time on the stream clock (none where the input does
+    /// not share the output's clock, see [`crate::latency::shares_stream_clock`]). `None` until
+    /// the first armed input callback, and for a take whose first callback came before the input
+    /// reported its latency (a later report does not tell when that sample was captured).
+    pub fn first_capture(&self) -> Option<crate::latency::Moment> {
+        // The take's first sample is the first one after those let go for a count-off.
+        let skipped = self.shared.skipped.load(Ordering::Acquire) as f64 / f64::from(self.sample_rate.max(1));
+        self.shared.first_capture()?.shifted(skipped)
+    }
+
+    /// The input latency [`Recorder::first_capture`] was moved back by: what the input reported
+    /// when the take's first sample was latched, which a later report, or an input lost since,
+    /// does not change. `None` with no capture moment.
+    pub fn first_capture_latency(&self) -> Option<std::time::Duration> {
+        self.shared.first_capture_latency()
     }
 
     /// The typical full-period input latency reported over the last half to one second of audio,
@@ -339,6 +518,15 @@ impl Recorder {
     /// Create each take's file and start recording into them: a track's take records the given
     /// input channels into a new file, and into further files as `files` says.
     pub fn arm(&mut self, takes: Vec<(TrackId, Vec<usize>, PathBuf)>, files: TakeFiles) -> Result<(), String> {
+        self.arm_after(takes, files, || 0)
+    }
+
+    /// [`Recorder::arm`], with the takes starting `skip` input frames from now: a count-off is
+    /// heard first, and what the input hears meanwhile is not part of the take. The input keeps
+    /// its own clock, so the take starts where it would have had recording begun that much later.
+    /// `skip` is asked once the takes' files are made, right as the input is taken in: a count-off
+    /// that already runs goes on while a slow disk makes them.
+    pub fn arm_after(&mut self, takes: Vec<(TrackId, Vec<usize>, PathBuf)>, files: TakeFiles, skip: impl FnOnce() -> usize) -> Result<(), String> {
         if self.writer.is_some() {
             return Err("already recording".into());
         }
@@ -346,13 +534,19 @@ impl Recorder {
             .into_iter()
             .map(|(id, inputs, path)| TakeWriter::create(id, inputs, path, self.sample_rate, files))
             .collect::<Result<Vec<_>, _>>()?;
-        let live = takes.iter().map(|t| (t.id, Arc::clone(&t.live))).collect();
+        let live = takes.iter().map(|t| (t.id, t.path.clone(), Arc::clone(&t.live))).collect();
         let ring = &self.shared.ring;
         ring.tail.store(ring.head.load(Ordering::Acquire), Ordering::Release);
         *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.shared.clear_first_capture();
+        self.shared.skipped.store(0, Ordering::Release);
+        self.shared.taken.store(0, Ordering::Release);
         self.shared.armed.store(true, Ordering::Release);
         let (shared, channels) = (Arc::clone(&self.shared), self.channels);
-        match std::thread::Builder::new().name("take writer".into()).spawn(move || write_takes(&shared, takes, channels)) {
+        let skip = skip();
+        self.shared.skipped.store(skip as u64, Ordering::Release);
+        let skip = skip.saturating_mul(channels.max(1));
+        match std::thread::Builder::new().name("take writer".into()).spawn(move || write_takes(&shared, takes, channels, skip)) {
             Ok(w) => self.writer = Some((w, live)),
             Err(e) => {
                 self.shared.armed.store(false, Ordering::Release);
@@ -364,19 +558,19 @@ impl Recorder {
 
     /// What the take recording onto `track` holds so far.
     pub fn live_take(&self, track: TrackId) -> Option<MutexGuard<'_, LiveTake>> {
-        let (_, take) = self.writer.as_ref()?.1.iter().find(|(id, _)| *id == track)?;
+        let (_, _, take) = self.writer.as_ref()?.1.iter().find(|(id, ..)| *id == track)?;
         Some(take.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Why the input can't go on, if it can't: the device went away or, while recording, stopped
-    /// sending audio; its callback hit a bug; or writing a take failed (reported once).
+    /// sending audio; its callback hit a bug; or writing a take failed or hit one (reported once).
     pub fn trouble(&mut self) -> Option<Trouble> {
-        if let Some(e) = self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner).take() {
-            return Some(Trouble::Disk(e));
+        if let Some(trouble) = self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            return Some(trouble);
         }
         let name = &self.device_name;
         match self.shared.fault.load(Ordering::Relaxed) {
-            GONE => return Some(Trouble::Device(format!("“{name}” is unavailable"))),
+            GONE => return Some(Trouble::Device(format!("“{name}” is unavailable."))),
             BROKEN => return Some(Trouble::Device("the audio input hit an internal error (see the log)".into())),
             _ => {}
         }
@@ -385,6 +579,55 @@ impl Recorder {
             self.seen = (beats, Instant::now());
         }
         (self.seen.1.elapsed() >= STALL).then(|| Trouble::Device(format!("“{name}” stopped sending audio")))
+    }
+
+    /// Frames the input has delivered into the take since [`Recorder::arm`]: what the take holds
+    /// once [`Recorder::finish`] has written it out. Input still on its way from the device (a
+    /// callback not yet run) is not counted.
+    pub fn taken(&self) -> u64 {
+        self.shared.taken.load(Ordering::Acquire).saturating_sub(self.shared.skipped.load(Ordering::Acquire))
+    }
+
+    /// How long the input's callbacks are, from its latest one; `None` before the first.
+    pub fn input_period(&self) -> Option<std::time::Duration> {
+        let frames = self.shared.period.load(Ordering::Relaxed);
+        (frames > 0).then(|| std::time::Duration::from_secs_f64(frames as f64 / f64::from(self.sample_rate.max(1))))
+    }
+
+    /// A recorder with no input device, at `sample_rate` with `channels`: [`Recorder::feed`] plays
+    /// the part of its input callback. For tests of what records through it.
+    #[doc(hidden)]
+    pub fn without_device(sample_rate: u32, channels: usize) -> Recorder {
+        let channels = channels.max(1);
+        let ring = CaptureRing::new((sample_rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25));
+        Recorder {
+            shared: Arc::new(Shared::new(ring)),
+            monitor: InputRing::new(channels, sample_rate),
+            _stream: None,
+            device_name: "No input device".into(),
+            device_id: String::new(),
+            fell_back: false,
+            buffer: None,
+            buffer_range: None,
+            buffer_running: None,
+            sample_rate,
+            channels,
+            writer: None,
+            seen: (0, Instant::now()),
+        }
+    }
+
+    /// One input callback's interleaved `block`, as the input stream delivers it (see
+    /// [`Recorder::without_device`]). Not for a recorder with a device.
+    #[doc(hidden)]
+    pub fn feed(&self, block: &[f32]) {
+        let frame = self.channels.max(1);
+        self.shared.period.store((block.len() / frame) as u64, Ordering::Relaxed);
+        self.shared.guarded(|| {
+            if self.shared.armed.load(Ordering::Acquire) {
+                self.shared.take_in(block, frame, &mut 0);
+            }
+        });
     }
 
     /// Input the current take has lost to a slow disk so far, in milliseconds.
@@ -401,7 +644,16 @@ impl Recorder {
 
     pub fn finish(&mut self) -> Takes {
         self.stop_capture();
-        let (takes, problem) = self.writer.take().and_then(|(w, _)| w.join().ok()).unwrap_or_default();
+        let (takes, problem) = self.writer.take().map_or_else(Takes::default, |(writer, takes)| {
+            // Without the writer's answer, hand over each take's first file: its header is a second
+            // old at most.
+            writer.join().unwrap_or_else(|_| {
+                let files = takes.into_iter().map(|(id, path, _)| (id, path)).collect();
+                (files, Some("the take writer hit an internal error (see the log)".into()))
+            })
+        });
+        // `problem` says it: a failure in the last moment isn't reported a second time.
+        *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let lost = self.shared.dropped.swap(0, Ordering::Relaxed) / self.channels.max(1);
         let slow =
             (lost > 0).then(|| format!("{} ms of input lost: the disk was too slow", lost.saturating_mul(1000) / self.sample_rate.max(1) as usize));
@@ -415,18 +667,23 @@ impl Drop for Recorder {
     }
 }
 
-fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> Takes {
+/// The take writer's loop: `skip` samples (whole frames) of input are let go before the takes
+/// start (see [`Recorder::arm_after`]).
+fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize, mut skip: usize) -> Takes {
     let (mut block, mut header_written, mut reported) = (Vec::new(), Instant::now(), false);
     loop {
         let stopping = !shared.armed.load(Ordering::Acquire);
         // The ring holds interleaved samples and a pop can end mid-frame: write whole frames and
         // keep the remainder for the next pop, so channels never shift.
         shared.ring.pop_all(&mut block);
+        let gone = skip.min(block.len());
+        block.drain(..gone);
+        skip -= gone;
         let whole = block.len() - block.len() % channels.max(1);
-        takes.iter_mut().for_each(|t| t.write(&block[..whole], channels));
+        takes.iter_mut().for_each(|t| t.guarded(|t| t.write(&block[..whole], channels)));
         block.drain(..whole);
-        if !reported && let Some(e) = takes.iter().find_map(|t| t.error.clone()) {
-            *shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
+        if !reported && let Some(trouble) = takes.iter().find_map(TakeWriter::trouble) {
+            *shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(trouble);
             reported = true;
         }
         if stopping {
@@ -434,13 +691,13 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         }
         if header_written.elapsed() >= Duration::from_secs(1) {
             header_written = Instant::now();
-            takes.iter_mut().for_each(TakeWriter::write_header);
+            takes.iter_mut().for_each(|t| t.guarded(TakeWriter::write_header));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     let (mut done, mut problem) = (Vec::new(), None);
     for mut t in takes {
-        t.write_header();
+        t.guarded(TakeWriter::write_header);
         done.extend(t.full.drain(..).map(|path| (t.id, path)));
         if t.frames == 0 {
             let _ = std::fs::remove_file(&t.path);
@@ -471,6 +728,8 @@ struct TakeWriter {
     limit: u64,
     files: TakeFiles,
     error: Option<String>,
+    /// `error` is a bug, not a failed write.
+    bug: bool,
     live: Arc<Mutex<LiveTake>>,
 }
 
@@ -486,9 +745,24 @@ impl TakeWriter {
         let file = create_take_file(&path, &files)?;
         let live = Arc::new(Mutex::new(vec![Vec::new(); inputs.len()]));
         let limit = (files.samples / inputs.len().max(1) as u64).max(1);
-        let mut take = TakeWriter { id, inputs, path, file, full: Vec::new(), rate, frames: 0, before: 0, limit, files, error: None, live };
+        let mut take =
+            TakeWriter { id, inputs, path, file, full: Vec::new(), rate, frames: 0, before: 0, limit, files, error: None, bug: false, live };
         take.write_header();
         take.error.take().map_or(Ok(take), Err)
+    }
+
+    /// Run one step of the writing. A panic in it ends the take there, as any other error does,
+    /// and leaves the other takes alone.
+    fn guarded(&mut self, step: impl FnOnce(&mut TakeWriter)) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(self))).is_err() && self.error.is_none() {
+            self.bug = true;
+            self.fail("internal error (see the log)");
+        }
+    }
+
+    /// Why the take ended early, if it did.
+    fn trouble(&self) -> Option<Trouble> {
+        self.error.clone().map(if self.bug { Trouble::Bug } else { Trouble::Disk })
     }
 
     /// Append this take's channels of `block` (interleaved, `channels` wide), going on in a new
@@ -508,8 +782,10 @@ impl TakeWriter {
                 .collect();
             match self.file.write_all(&bytes) {
                 Ok(()) => {
-                    self.summarize(now, channels);
+                    // Counted before anything else can go wrong: a file of no frames is removed.
+                    let from = self.frames;
                     self.frames += (now.len() / channels) as u64;
+                    self.summarize(now, channels, from);
                 }
                 Err(e) => self.fail(e),
             }
@@ -538,10 +814,13 @@ impl TakeWriter {
         }
     }
 
-    /// Add this take's channels of `block` to its live take.
-    fn summarize(&self, block: &[f32], channels: usize) {
+    /// Add this take's channels of `block`, which starts at frame `from` of its file, to its live take.
+    fn summarize(&self, block: &[f32], channels: usize, from: u64) {
+        // Tests: a bug here, which panics in a release build too.
+        #[cfg(test)]
+        assert!(self.before < u64::MAX, "a bug in the take writer");
         let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-        for (f, n) in block.chunks_exact(channels).zip(self.before + self.frames..) {
+        for (f, n) in block.chunks_exact(channels).zip(self.before + from..) {
             let at = (n / LIVE_BLOCK as u64) as usize;
             for (blocks, &i) in live.iter_mut().zip(&self.inputs) {
                 let v = f.get(i).copied().unwrap_or(0.0);
@@ -573,6 +852,7 @@ impl TakeWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn decode(path: &PathBuf) -> Vec<Vec<f32>> {
         craft_audio::decode(&std::fs::read(path).unwrap(), None).unwrap().1.channels
@@ -613,6 +893,57 @@ mod tests {
         shared.ring.pop_all(&mut out);
         assert_eq!(out, [vec![1.0; 6], vec![2.0; 2], vec![0.0; 2], vec![3.0; 2]].concat());
         assert_eq!((owed, shared.dropped.load(Ordering::Relaxed)), (0, 2));
+    }
+
+    /// A take whose first sample was latched before the input reported its latency gets no
+    /// capture moment, even once a later callback reports one: the latched moment lacks it.
+    #[test]
+    fn a_first_capture_latched_without_the_input_latency_is_not_a_capture_moment() {
+        let shared = Shared::new(CaptureRing::new(8));
+        let t = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        shared.latch_first_capture(t, Some(10.0), None);
+        shared.latch_first_capture(t + ms(5), Some(10.005), Some(ms(6)));
+        assert_eq!(shared.first_capture(), None);
+        assert_eq!(shared.first_capture_latency(), None);
+        // The next take, latched with the latency known.
+        shared.clear_first_capture();
+        shared.latch_first_capture(t, Some(10.0), Some(ms(6)));
+        shared.latch_first_capture(t + ms(5), Some(10.005), None);
+        let moment = shared.first_capture().unwrap();
+        assert_eq!(moment.clock, Some(10.0));
+        let d = moment.at.max(t) - moment.at.min(t);
+        assert!(d < std::time::Duration::from_micros(1), "{d:?}");
+        assert_eq!(shared.first_capture_latency(), Some(ms(6)));
+    }
+
+    /// The input latency a take's first sample was latched with stays with it: an input lost
+    /// since (its report cleared) or a later report does not change what timed that sample.
+    #[test]
+    fn a_first_capture_keeps_the_input_latency_it_was_latched_with() {
+        let shared = Shared::new(CaptureRing::new(8));
+        let ms = std::time::Duration::from_millis;
+        shared.input_latency.observe(Some(ms(6)), 480, 48_000);
+        shared.latch_first_capture(std::time::Instant::now(), None, shared.input_latency.get());
+        shared.input_latency.lose();
+        assert_eq!(shared.input_latency.get(), None);
+        assert_eq!(shared.first_capture_latency(), Some(ms(6)));
+        assert!(shared.first_capture().is_some());
+        shared.clear_first_capture();
+        assert_eq!(shared.first_capture_latency(), None);
+    }
+
+    /// An input marked lost keeps timing its capture by its last report (an ASIO driver can report
+    /// an error and record on): the take's first sample is still latched with that latency, so
+    /// the take keeps its device timing; only the shown figure goes.
+    #[test]
+    fn an_input_marked_lost_still_times_its_first_capture() {
+        let shared = Shared::new(CaptureRing::new(8));
+        let ms = std::time::Duration::from_millis;
+        shared.input_latency.observe(Some(ms(6)), 480, 48_000);
+        shared.input_latency.lose();
+        assert_eq!(shared.input_latency.get(), None, "not shown");
+        assert_eq!(shared.capture_latency(), Some(ms(6)));
     }
 
     #[test]
@@ -672,6 +1003,7 @@ mod tests {
             _stream: None,
             device_name: "Mic In".into(),
             device_id: "mic".into(),
+            fell_back: false,
             sample_rate: 48_000,
             channels: 1,
             buffer: None,
@@ -680,6 +1012,86 @@ mod tests {
             writer: None,
             seen: (0, Instant::now()),
         }
+    }
+
+    /// A take armed with a count-off to go: the moment of its first sample is that of the first one
+    /// kept, and only those kept are counted.
+    #[test]
+    fn frames_let_go_for_a_count_off_are_not_part_of_the_take() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 16)));
+        let dir = std::env::temp_dir().join(format!("soundcraft-countoff-first-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut r = recorder(&shared);
+        r.arm_after(vec![(TrackId(1), vec![0], dir.join("Vox_01.wav"))], ONE_FILE, || 9_600).unwrap();
+        let t = std::time::Instant::now();
+        shared.latch_first_capture(t, Some(10.0), Some(Duration::from_millis(6)));
+        r.feed(&[0.0; 4_800]);
+        assert_eq!(r.taken(), 0, "still counting off");
+        r.feed(&[0.0; 9_600]);
+        let (first, taken) = (r.first_capture().unwrap(), r.taken());
+        r.finish();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(taken, 4_800);
+        assert_eq!(first.at.duration_since(t), Duration::from_millis(200));
+        assert!(first.clock.is_some_and(|c| (c - 10.2).abs() < 1e-9), "{first:?}");
+    }
+
+    /// The take counts the frames the input delivered while armed, and the callback length is
+    /// the latest one's.
+    #[test]
+    fn the_take_counts_the_frames_the_input_delivered() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
+        let r = recorder(&shared);
+        assert_eq!(r.input_period(), None);
+        r.feed(&[0.0; 480]);
+        assert_eq!(r.taken(), 0, "not armed");
+        assert_eq!(r.input_period(), Some(std::time::Duration::from_millis(10)));
+        shared.armed.store(true, Ordering::Release);
+        r.feed(&[0.0; 480]);
+        r.feed(&[0.0; 240]);
+        assert_eq!(r.taken(), 720);
+        assert_eq!(r.input_period(), Some(std::time::Duration::from_millis(5)));
+    }
+
+    /// Record pressed during the count-off before Play: 9600 frames of it are left. Making the take
+    /// file takes a while (a network drive, many tracks) and the input runs on meanwhile. The take
+    /// starts where the count-off ends all the same.
+    #[test]
+    fn a_take_armed_during_a_count_off_starts_when_it_ends_however_long_its_file_takes() {
+        static INPUT: std::sync::OnceLock<(Arc<Shared>, AtomicUsize)> = std::sync::OnceLock::new();
+        // The input callback for the next `n` frames: each sample is its frame's number.
+        fn play(n: usize) {
+            let (shared, at) = INPUT.get().unwrap();
+            let from = at.fetch_add(n, Ordering::Relaxed);
+            let block: Vec<f32> = (from..from + n).map(|i| i as f32).collect();
+            // (as the input stream does: nothing is captured before the recorder is armed)
+            if shared.armed.load(Ordering::Acquire) {
+                shared.capture(&block, &mut 0);
+            }
+        }
+        // 100 ms go by while the first header is written.
+        fn slow_header(path: &Path, rate: u32, channels: u16, frames: u64) -> std::io::Result<Vec<u8>> {
+            if INPUT.get().unwrap().1.load(Ordering::Relaxed) == 0 {
+                play(4_800);
+            }
+            header(path, rate, channels, frames)
+        }
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 16)));
+        assert!(INPUT.set((Arc::clone(&shared), AtomicUsize::new(0))).is_ok());
+        let dir = std::env::temp_dir().join(format!("soundcraft-countoff-slow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut r = recorder(&shared);
+        let left = 9_600;
+        r.arm_after(vec![(TrackId(1), vec![0], dir.join("Vox_01.wav"))], TakeFiles { header: slow_header, ..ONE_FILE }, || {
+            left - INPUT.get().unwrap().1.load(Ordering::Relaxed)
+        })
+        .unwrap();
+        play(14_400);
+        let (done, problem) = r.finish();
+        let first = done.first().map(|(_, path)| decode(path)[0][0]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(problem, None);
+        assert_eq!(first, Some(left as f32), "the first sample of the take");
     }
 
     /// Stopping the capture disarms the input at once; the take is still finished afterwards.
@@ -716,7 +1128,7 @@ mod tests {
         assert_eq!(r.trouble(), Some(Trouble::Device("the audio input hit an internal error (see the log)".into())));
         let gone = Arc::new(Shared::new(CaptureRing::new(64)));
         gone.fault.store(GONE, Ordering::Relaxed);
-        assert_eq!(recorder(&gone).trouble(), Some(Trouble::Device("“Mic In” is unavailable".into())));
+        assert_eq!(recorder(&gone).trouble(), Some(Trouble::Device("“Mic In” is unavailable.".into())));
     }
 
     #[test]
@@ -729,7 +1141,7 @@ mod tests {
         shared.armed.store(true, Ordering::Release);
         let mut r = recorder(&shared);
         let sh = Arc::clone(&shared);
-        let writer = std::thread::spawn(move || write_takes(&sh, vec![take], 1));
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![take], 1, 0));
         shared.capture(&[0.5; 480], &mut 0);
         let trouble = (0..300).find_map(|_| {
             std::thread::sleep(Duration::from_millis(10));
@@ -757,7 +1169,7 @@ mod tests {
         let shared = Arc::new(Shared::new(CaptureRing::new(1 << 16)));
         shared.armed.store(true, Ordering::Release);
         let sh = Arc::clone(&shared);
-        let writer = std::thread::spawn(move || write_takes(&sh, vec![gtr, vox], 3));
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![gtr, vox], 3, 0));
         let input: Vec<f32> = (0..3 * 4_800).map(|i| i as f32 / 20_000.0).collect();
         let mut owed = 0;
         input.chunks(3 * 480).for_each(|block| shared.capture(block, &mut owed));
@@ -768,6 +1180,106 @@ mod tests {
         assert_eq!(decode(&done[0].1), vec![channel(1), channel(2)]);
         assert_eq!(decode(&done[1].1), vec![[vec![0.5; 100], vec![0.25; 50], channel(0)].concat()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A count-off first: the input heard during it is let go, whole frames, and the take starts
+    /// right after it. Stopped before the count-off ends, the take holds nothing and its file goes.
+    #[test]
+    fn a_take_armed_after_a_count_off_starts_when_it_ends() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-countoff-take-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let take = TakeWriter::create(TrackId(1), vec![0, 1], dir.join("Gtr_01.wav"), 48_000, ONE_FILE).unwrap();
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 16)));
+        shared.armed.store(true, Ordering::Release);
+        let sh = Arc::clone(&shared);
+        // 1000 stereo frames of count-off, fed in blocks that do not line up with it.
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![take], 2, 2 * 1000));
+        let input: Vec<f32> = (0..2 * 4_800).map(|i| (i / 2) as f32 / 10_000.0).collect();
+        let mut owed = 0;
+        input.chunks(2 * 333).for_each(|block| shared.capture(block, &mut owed));
+        shared.armed.store(false, Ordering::Release);
+        let (done, problem) = writer.join().unwrap();
+        assert_eq!((done.len(), problem), (1, None));
+        let left: Vec<f32> = (1000..4_800).map(|i| i as f32 / 10_000.0).collect();
+        assert_eq!(decode(&done[0].1), vec![left.clone(), left], "the take starts with the frame after the count-off");
+
+        let take = TakeWriter::create(TrackId(1), vec![0], dir.join("Gtr_02.wav"), 48_000, ONE_FILE).unwrap();
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 16)));
+        shared.armed.store(true, Ordering::Release);
+        let sh = Arc::clone(&shared);
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![take], 1, 48_000));
+        shared.capture(&[0.5; 4_800], &mut owed);
+        shared.armed.store(false, Ordering::Release);
+        let (done, problem) = writer.join().unwrap();
+        assert_eq!((done.len(), problem), (0, None), "stopped during the count-off: no take");
+        assert!(!dir.join("Gtr_02.wav").exists(), "and no empty file left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every input of a big interface at once, with a sound of its own in each, onto mono and stereo tracks that don't
+    /// follow the order of the inputs: each clip in the session holds exactly what came into the inputs of its track.
+    #[test]
+    fn every_input_lands_on_its_own_track() {
+        use soundcraft_engine::{Engine, io};
+        const FRAMES: usize = 4_800;
+        // The input and the place in time of a sample, both to be read back from it.
+        let sound = |input: usize, frame: usize| (input * FRAMES + frame + 1) as f32 / (1 << 20) as f32;
+        for inputs in [8, 18, 32] {
+            let dir = std::env::temp_dir().join(format!("soundcraft-inputs-{inputs}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut e = Engine::default();
+            e.execute("session.save_as", &json!({"path": dir.join("Song.scraft")})).unwrap();
+            // From the last input down: a mono track, a stereo one that starts on an even input, and so on.
+            let (mut tracks, mut left) = (Vec::new(), inputs);
+            while left > 0 {
+                let width = if tracks.len() % 2 == 1 && left > 1 { 2 } else { 1 };
+                left -= width;
+                let (format, input) =
+                    if width == 2 { ("stereo", format!("In {}-{}", left + 1, left + 2)) } else { ("mono", format!("In {}", left + 1)) };
+                let track = e.execute("track.new", &json!({"format": format})).unwrap()["tracks"][0].as_u64().unwrap();
+                e.execute("track.input", &json!({"tracks": [track], "input": input})).unwrap();
+                e.execute("mix.record_arm", &json!({"tracks": [track], "value": true})).unwrap();
+                tracks.push((TrackId(track), left..left + width));
+            }
+
+            let shared = Arc::new(Shared::new(CaptureRing::new(1 << 18)));
+            let mut recorder = recorder(&shared);
+            recorder.channels = inputs;
+            let plan = io::plan_takes(&e, &dir, inputs).unwrap();
+            let takes = plan.iter().map(|(track, from, path)| io::Take { track: *track, path: path.clone(), channels: from.len() }).collect();
+            let files = TakeFiles { samples: u64::MAX, create_parent: true, part: io::take_part, header: io::take_header };
+            recorder.arm(plan, files).unwrap();
+            let input: Vec<f32> = (0..FRAMES).flat_map(|frame| (0..inputs).map(move |i| sound(i, frame))).collect();
+            let mut owed = 0;
+            // Blocks that end inside a frame, as when the ring is full: each comes once the writer took the one before,
+            // and the last is still waiting at Stop.
+            let ring = &shared.ring;
+            for block in input.chunks(inputs * 441 - 1) {
+                let taken = || ring.tail.load(Ordering::Acquire) == ring.head.load(Ordering::Acquire);
+                assert!(
+                    (0..5_000).any(|_| taken() || {
+                        std::thread::sleep(Duration::from_millis(1));
+                        false
+                    }),
+                    "the writer takes every block"
+                );
+                shared.capture(block, &mut owed);
+            }
+            let (done, problem) = recorder.finish();
+            assert_eq!(problem, None);
+            let recording =
+                io::Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes, new_playlists: false };
+            io::place_recording(&mut e, &recording, done);
+
+            let s = e.session();
+            for (track, from) in tracks {
+                let [clip] = s.track(track).unwrap().clips() else { panic!("one clip on the track of inputs {from:?} of {inputs}") };
+                let audio = soundcraft_mix::whole(s.pool.get(clip.source().unwrap()).unwrap()).unwrap();
+                let expected: Vec<Vec<f32>> = from.clone().map(|i| (0..FRAMES).map(|frame| sound(i, frame)).collect()).collect();
+                assert!(audio.buffer.channels == expected, "the track of inputs {from:?} of {inputs} holds what came into them");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -794,7 +1306,7 @@ mod tests {
         let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
         shared.armed.store(true, Ordering::Release);
         let sh = Arc::clone(&shared);
-        let writer = std::thread::spawn(move || write_takes(&sh, vec![gtr, vox], 3));
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![gtr, vox], 3, 0));
         let input: Vec<f32> = (0..3 * 250).map(|i| i as f32).collect();
         input.chunks(3 * 45).for_each(|block| shared.capture(block, &mut 0));
         shared.armed.store(false, Ordering::Release);
@@ -832,14 +1344,14 @@ mod tests {
         let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
         shared.armed.store(true, Ordering::Release);
         let sh = Arc::clone(&shared);
-        let writer = std::thread::spawn(move || write_takes(&sh, vec![vox], 1));
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![vox], 1, 0));
         [[0.25; 150].as_slice(), &[0.5; 10]].into_iter().for_each(|block| shared.capture(block, &mut 0));
         shared.armed.store(false, Ordering::Release);
         let (done, problem) = writer.join().unwrap();
         // the full first file is placed, the problem names the file that couldn't be made
         assert_eq!(done, [(TrackId(1), dir.join("Vox_01.wav"))]);
         assert!(problem.as_deref().is_some_and(|e| e.contains("Vox_01-2.wav")), "{problem:?}");
-        assert!(shared.failed.lock().unwrap().as_deref().is_some_and(|e| e.contains("Vox_01-2.wav")), "reported while recording");
+        assert!(matches!(&*shared.failed.lock().unwrap(), Some(Trouble::Disk(e)) if e.contains("Vox_01-2.wav")), "reported while recording");
         assert_eq!(decode(&dir.join("Vox_01.wav")), [vec![0.25; 100]]);
         assert_eq!(std::fs::read(dir.join("Vox_01-2.wav")).unwrap(), b"someone else's");
         let _ = std::fs::remove_dir_all(&dir);
@@ -894,6 +1406,96 @@ mod tests {
         let live = take.live.lock().unwrap().clone();
         assert_eq!(live, [[(-127.0, 0.0), (-255.0, -128.0), (-299.0, -256.0)], [(0.0, 127.0), (128.0, 255.0), (256.0, 299.0)]]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// [`part`] and [`header`] with a bug that only the take in `Gtr_01.wav` meets: when it goes on
+    /// in its next file, and when its header is written again.
+    fn part_with_a_bug(first: &Path, n: usize) -> PathBuf {
+        assert!(!first.ends_with("Gtr_01.wav"), "a bug in the take writer");
+        part(first, n)
+    }
+
+    fn header_with_a_bug(path: &Path, rate: u32, channels: u16, frames: u64) -> std::io::Result<Vec<u8>> {
+        assert!(frames == 0 || !path.ends_with("Gtr_01.wav"), "a bug in the take writer");
+        header(path, rate, channels, frames)
+    }
+
+    /// A panic while one take is written ends that take there and keeps it, the take beside it
+    /// records on, and both the running recording and Stop say what happened.
+    #[test]
+    fn a_panic_in_the_take_writer_keeps_the_takes_and_says_so() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
+        let mut r = recorder(&shared);
+        let (gtr, vox) = (dir.join("Gtr_01.wav"), dir.join("Vox_01.wav"));
+        let files = TakeFiles { samples: 100, part: part_with_a_bug, ..ONE_FILE };
+        r.arm(vec![(TrackId(1), vec![0], gtr.clone()), (TrackId(2), vec![0], vox.clone())], files).unwrap();
+        shared.capture(&[0.25; 150], &mut 0);
+        let trouble = (0..300).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            r.trouble()
+        });
+        assert!(matches!(&trouble, Some(Trouble::Bug(e)) if e.contains("Gtr_01.wav")), "{trouble:?}");
+        shared.capture(&[0.5; 50], &mut 0);
+        let (done, problem) = r.finish();
+        assert_eq!(done, [(TrackId(1), gtr.clone()), (TrackId(2), vox.clone()), (TrackId(2), part(&vox, 2))]);
+        assert!(problem.as_deref().is_some_and(|e| e.contains("Gtr_01.wav")), "{problem:?}");
+        assert_eq!(decode(&gtr), [vec![0.25; 100]], "kept up to the panic");
+        assert_eq!(decode(&part(&vox, 2)), [[vec![0.25; 50], vec![0.5; 50]].concat()], "recorded on after it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A panic in a take's last header, at Stop, loses neither that take nor the ones after it.
+    #[test]
+    fn a_panic_at_stop_keeps_every_take() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-stop-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
+        let mut r = recorder(&shared);
+        let takes = [(TrackId(1), dir.join("Gtr_01.wav")), (TrackId(2), dir.join("Vox_01.wav"))];
+        let files = TakeFiles { header: header_with_a_bug, ..ONE_FILE };
+        r.arm(takes.iter().map(|(id, path)| (*id, vec![0], path.clone())).collect(), files).unwrap();
+        shared.capture(&[0.25; 480], &mut 0);
+        let (done, problem) = r.finish();
+        assert_eq!(done, takes);
+        assert!(problem.as_deref().is_some_and(|e| e.contains("Gtr_01.wav")), "{problem:?}");
+        assert!(r.trouble().is_none(), "Stop has said it");
+        done.iter().for_each(|(_, path)| assert_eq!(decode(path), [vec![0.25; 480]], "{}", path.display()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A panic just after a block reached the file, while the live take is brought up to date, loses nothing of it: the
+    /// file is kept, and its header covers the block.
+    #[test]
+    fn a_panic_after_a_block_is_written_keeps_the_block() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-block-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("Gtr_01.wav");
+        let mut take = TakeWriter::create(TrackId(1), vec![0], path.clone(), 48_000, ONE_FILE).unwrap();
+        // What `summarize` panics at in tests.
+        take.before = u64::MAX;
+        let shared = Shared::new(CaptureRing::new(1 << 12));
+        shared.armed.store(true, Ordering::Release);
+        shared.capture(&[0.25; 480], &mut 0);
+        shared.armed.store(false, Ordering::Release);
+        let (done, problem) = write_takes(&shared, vec![take], 1, 0);
+        assert!(problem.as_deref().is_some_and(|e| e.contains("internal error")), "{problem:?}");
+        assert_eq!(done, [(TrackId(1), path.clone())]);
+        assert!(std::fs::read(&path).unwrap().starts_with(&header(&path, 48_000, 1, 480).unwrap()));
+        assert_eq!(decode(&path), [vec![0.25; 480]]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Should the writer thread itself be gone, Stop still hands over the files it left and says so.
+    #[test]
+    fn a_writer_that_is_gone_is_reported_with_its_files() {
+        let mut r = recorder(&Arc::new(Shared::new(CaptureRing::new(64))));
+        let writer = std::thread::spawn(|| std::panic::panic_any("a bug in the take writer"));
+        r.writer = Some((writer, vec![(TrackId(1), "Vox_01.wav".into(), Arc::default())]));
+        let (done, problem) = r.finish();
+        assert_eq!(done, [(TrackId(1), PathBuf::from("Vox_01.wav"))]);
+        assert!(problem.is_some());
     }
 }
 

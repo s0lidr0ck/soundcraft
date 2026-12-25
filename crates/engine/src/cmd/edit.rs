@@ -424,6 +424,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     }
     cb.keep_auto_names(e.session());
     cb.keep_sources(e.session());
+    cb.keep_videos(e.session());
     cb.markers = e
         .session()
         .markers
@@ -491,7 +492,8 @@ fn clear_lanes(s: &mut Session, t: TrackId, r: soundcraft_time::Range) {
 }
 
 /// The clipboard for a paste, with the Auto Rename schemes of its clips put into the session first
-/// ([`Clipboard::adopt_auto_names`]) and their audio sources ([`Clipboard::adopt_sources`]). A paste
+/// ([`Clipboard::adopt_auto_names`]), their audio sources ([`Clipboard::adopt_sources`]) and their
+/// movies ([`Clipboard::adopt_videos`]). A paste
 /// that succeeds stores it back in `e.clipboard`, so later pastes find its schemes and sources under
 /// their session keys; a refused paste leaves the clipboard as it was. `dest` is how many tracks the
 /// paste goes to, and it places the clips that start less than `until` after the paste point: only
@@ -509,6 +511,9 @@ pub(super) fn clipboard_for_paste(e: &mut Engine, id: &str, dest: usize, until: 
     // Set when the clipboard holds audio clips, with or without source entries for them.
     if cb.source_rate.is_some() {
         cb.adopt_sources(e.session_mut(), dest, until);
+    }
+    if cb.tracks.iter().flatten().any(|c| matches!(c.content, ClipContent::Video { .. })) {
+        cb.adopt_videos(e.session_mut(), dest, until);
     }
     Ok(cb)
 }
@@ -1015,7 +1020,7 @@ fn trim_to_file(e: &mut Engine, p: &Value, start: bool, end: bool) -> Result<Val
         {
             let (file_start, file_end) = file_span(c, frames);
             if start {
-                c.trim_start_to(file_start.max(lo));
+                ops::trim_start(c, file_start.max(lo));
             }
             if end {
                 c.trim_end_to(file_end.min(hi));
@@ -1069,7 +1074,7 @@ fn trim_to_fill(e: &mut Engine, p: &Value, cmd: &str, start: bool, end: bool) ->
 fn fill_edges(c: &mut Clip, frames: Samples, (lo, hi): (Samples, Samples), r: soundcraft_time::Range, start: bool, end: bool) {
     let (file_start, file_end) = file_span(c, frames);
     if start {
-        c.trim_start_to(r.start.max(file_start).max(lo));
+        ops::trim_start(c, r.start.max(file_start).max(lo));
     }
     if end {
         c.trim_end_to(r.end.min(file_end).min(hi));

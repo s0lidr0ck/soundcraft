@@ -180,3 +180,52 @@ fn a_panic_in_a_frame_autosaves_and_the_app_carries_on() {
     assert!(next.engine.session().track_by_name("Vocal").is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A take cut off by a crash that is held over an edit-locked clip isn't on the timeline: the user is asked about it.
+#[test]
+fn a_recovered_take_held_over_an_edit_locked_clip_is_mentioned() {
+    use soundcraft_engine::{autosave::Autosaver, io};
+    let _one = one_at_a_time();
+    let dir = folder("recovery-locked-take");
+    let root = dir.join("Autosave");
+    let mut e = soundcraft_engine::Engine::default();
+    let new = e.execute("track.new", &json!({"name": "Vocal", "format": "mono"})).unwrap();
+    let track = soundcraft_model::TrackId(new["tracks"][0].as_u64().unwrap());
+    let folder = root.join(&e.session().name).join("Audio Files");
+    std::fs::create_dir_all(&folder).unwrap();
+    let wav = |name: &str, frames: usize| {
+        let path = folder.join(name);
+        let header = craft_audio::wav_float_header(48_000, 1, frames as u64).unwrap();
+        std::fs::write(&path, [header, 0.25_f32.to_le_bytes().repeat(frames)].concat()).unwrap();
+        path
+    };
+    io::add_recording(&mut e, 0, vec![(track, wav("Vocal_01.wav", 96_000))], None);
+    let clip = e.session().track(track).unwrap().clips()[0].id.0;
+    e.execute("clip.edit_lock", &json!({"clips": [clip]})).unwrap();
+    // The app dies while a take is recorded over the locked clip.
+    let takes = vec![io::Take { track, path: wav("Vocal_02.wav", 24_000), channels: 1 }];
+    let w = Autosaver::new(root.clone());
+    w.write(
+        e.session_arc(),
+        None,
+        Some(io::Recording {
+            start: 48_000,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            new_playlists: false,
+            takes,
+        }),
+    );
+    drop(w);
+    let mut next = launch(&root);
+    let left = next.leftovers[0].clone();
+    next.recover(&left);
+    assert_eq!(next.engine.locked_takes.held.len(), 1, "the take is held");
+    assert!(next.dialogs.open.is_some(), "a question asks whether to place it");
+    assert!(next.ui.status.contains("not placed"), "the status says so too: {}", next.ui.status);
+    drop(next);
+    let _ = std::fs::remove_dir_all(&dir);
+}

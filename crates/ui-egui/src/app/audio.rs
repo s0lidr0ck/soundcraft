@@ -8,6 +8,16 @@ pub(super) fn install_live_plugins(engine: &mut Engine, player: &Player) {
 }
 
 impl SoundApp {
+    /// How many channels the audio input has, for the input menus; 0 when that isn't known.
+    pub(crate) fn available_input_channels(&self) -> usize {
+        if let Some(recorder) = &self.recorder {
+            return recorder.channels;
+        }
+        // Not while the output device has not answered: the audio system may be stuck, and this
+        // asks it on the UI thread (#2222).
+        self.player.as_ref().filter(|player| !player.output_pending()).map_or(0, |player| player.input_channels(&self.ui.audio))
+    }
+
     /// Whether the meters are live: while playing, and while monitored inputs are heard (input-monitored
     /// tracks, and armed ones with Options > Monitor Input on Record-Enabled Tracks).
     pub(crate) fn meters_live(&self) -> bool {
@@ -26,21 +36,35 @@ impl SoundApp {
         if self.engine.transport.recording {
             return Err(crate::localization::text("stop recording before changing the audio device").into());
         }
+        // The take still taking in its tail needs the input it records from.
+        self.settle_take_tail();
         self.ui.audio = cfg;
         let at = self.position();
         // The input reopens on the next record or monitor with the new choice.
         self.recorder = None;
         self.recorder_failed = false;
+        self.lost_output = None;
+        self.lost_input = None;
+        self.record_ready_lost = None;
+        self.countoff_lost = None;
         let player = self.reopen_player();
         player.locate(at);
         self.set_player(Some(player));
         self.output_wait_said = false;
         self.sync_live_audio();
+        self.settle_lost_refusal();
+        // A stall of the device chosen now is a first one.
+        self.stall = None;
         Ok(())
     }
 
     /// Open the input device once (for recording and input monitoring) and feed the player.
     pub(super) fn ensure_input(&mut self) {
+        // A test that stands in for the input opens no real one.
+        #[cfg(test)]
+        if self.arm_in_test.is_some() {
+            return;
+        }
         if self.recorder.is_some() || self.recorder_failed || self.player.is_none() {
             return;
         }
@@ -58,41 +82,139 @@ impl SoundApp {
         }
     }
 
+    /// Says, as a take starts, which input it records from when that isn't the one expected: a take
+    /// from another microphone is only noticed afterwards.
+    pub(super) fn say_fallback_input(&mut self) {
+        let Some(r) = self.recorder.as_ref().filter(|r| r.fell_back) else { return };
+        self.ui.say(match &self.ui.audio.input {
+            Some(chosen) => crate::localized_format!("Recording from “{name}”: “{chosen}” is not connected.", name = r.device_name, chosen = chosen),
+            None => crate::localized_format!("Recording from “{name}”: the default audio input did not open.", name = r.device_name),
+        });
+    }
+
     /// Stop the transport, keeping a take in progress, when the audio output fails.
     pub(super) fn watch_output(&mut self) {
         let Some(p) = &self.player else { return };
         let Some(trouble) = p.trouble() else { return };
         let name = p.device_name.clone();
+        self.output_failed(trouble, &name);
+    }
+
+    /// What [`Self::watch_output`] does once the output, the device `name`, can't go on.
+    pub(super) fn output_failed(&mut self, trouble: OutputTrouble, name: &str) {
         let (cause, then) = match trouble {
             OutputTrouble::Bug => (
                 crate::localization::text("the audio engine hit an internal error (see the log)").to_string(),
                 crate::localization::text("Use Reconnect audio device in Setup › Playback Engine, or restart SoundCraft."),
             ),
             OutputTrouble::Gone => (
-                format!("“{}” {}", name, crate::localization::text("is unavailable")),
+                format!("“{}” {}.", name, crate::localization::text("is unavailable")),
                 crate::localization::text("Check the audio device, then use Reconnect audio device in Setup › Playback Engine."),
             ),
-            OutputTrouble::Stalled => (
-                format!("“{}” {}", name, crate::localization::text("stopped asking for audio")),
-                crate::localization::text("Use Reconnect audio device in Setup › Playback Engine."),
-            ),
+            OutputTrouble::Stalled => {
+                let said = stalled_text(name, self.stall, std::time::Instant::now());
+                self.stall = Some(Stall::Reported);
+                said
+            }
         };
         let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
+        let counting = self.countoff_left() > 0;
         if recording || playing {
             self.stop_play_unasked();
         }
-        self.ui.status = if recording {
+        let status = if let Some(stopped) = self.countoff_loss(counting, &cause, then) {
+            stopped
+        } else if recording && self.take_unread {
+            self.stopped_with_take_unread(&cause, Some(then))
+        } else if recording && self.last_take_kept {
             crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then)
+        } else if recording {
+            crate::localized_format!("Recording stopped: {cause} Nothing was recorded yet. {then}", cause = cause, then = then)
         } else if playing {
             crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then)
         } else {
-            crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then)
+            self.after_take_notice(crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then))
         };
+        if !self.device_gone(true, &cause, then) {
+            self.ui.status = status;
+        }
+        if recording && self.take_unread {
+            self.ui.announce_status();
+        }
     }
 
-    /// Stop recording, keeping the take, when the input device or the disk fails, and say as soon
-    /// as a slow disk loses input.
+    /// The output (`output`) or the input is gone, as `cause` says: passes that need it are refused
+    /// until the devices are reopened. In Record Ready for a pass that needs it (the output, or the
+    /// input for audio tracks), or a moment after a loss cancelled Record Ready (the input and output
+    /// of one device go a few milliseconds apart, in either order, with nothing started or reopened in
+    /// between), the status line says Record Ready was cancelled and names everything lost, and this
+    /// returns true.
+    pub(super) fn device_gone(&mut self, output: bool, cause: &str, then: &str) -> bool {
+        *(if output { &mut self.lost_output } else { &mut self.lost_input }) = Some(cause.to_owned());
+        let earlier = self.record_ready_lost.take().filter(|(at, _)| self.uptime - at < 2.0).map(|(_, lost)| lost);
+        // A pass of MIDI and instrument tracks alone needs no audio input (as `refuse_on_lost_device`).
+        let needed = output || self.records_audio();
+        if !(self.record_ready() && needed) && earlier.is_none() {
+            return false;
+        }
+        // An armed transport would promise a pass that cannot start.
+        self.leave_record_ready();
+        let lost = match earlier {
+            Some(earlier) if earlier != cause => format!("{earlier}; {cause}"),
+            _ => cause.to_owned(),
+        };
+        self.ui.say(crate::localized_format!("Record Ready cancelled: {cause} {then}", cause = lost, then = then));
+        self.record_ready_lost = Some((self.uptime, lost));
+        true
+    }
+
+    /// The message for a device lost during a count-off (`counting`), or a moment after a loss
+    /// stopped one (the input and output of one device go a few milliseconds apart, in either
+    /// order, with nothing started or reopened in between): the transport never rolled, so nothing
+    /// was recorded, and every device lost is named. `None` when no count-off is concerned.
+    pub(super) fn countoff_loss(&mut self, counting: bool, cause: &str, then: &str) -> Option<String> {
+        let earlier = self.countoff_lost.take().filter(|(at, _)| self.uptime - at < 2.0).map(|(_, lost)| lost);
+        if !counting && earlier.is_none() {
+            return None;
+        }
+        let lost = match earlier {
+            Some(earlier) if earlier != cause => format!("{earlier}; {cause}"),
+            Some(earlier) => earlier,
+            None => cause.to_owned(),
+        };
+        let text = crate::localized_format!("Count-off stopped: {cause} Nothing was recorded. {then}", cause = lost, then = then);
+        self.countoff_lost = Some((self.uptime, lost));
+        Some(text)
+    }
+
+    /// When a device the pass needs is gone (the output; the input too for audio tracks), say so
+    /// and return true: Record Ready and the record-now keys are refused until Reconnect.
+    pub(super) fn refuse_on_lost_device(&mut self, audio_tracks: bool) -> bool {
+        let mut lost: Vec<&str> = [self.lost_output.as_deref(), self.lost_input.as_deref().filter(|_| audio_tracks)].into_iter().flatten().collect();
+        // One interface named the same on both sides is said once.
+        lost.dedup();
+        if lost.is_empty() {
+            return false;
+        }
+        let err =
+            format!("{} {}", lost.join("; "), crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine."));
+        self.ui.say(crate::localized_format!("Cannot record: {err}", err = err));
+        true
+    }
+
+    /// Stop recording, keeping the take, when the input device, the disk or the take writer fails,
+    /// and say as soon as a slow disk loses input.
     pub(super) fn watch_input(&mut self) {
+        // What a recording that ended before this check left to report is reported by it; a fault
+        // after that is no longer the recording's, and says what it is.
+        let just_ended = self.take_just_ended;
+        self.check_input();
+        if just_ended {
+            self.take_just_ended = false;
+        }
+    }
+
+    fn check_input(&mut self) {
         let recording = self.engine.transport.recording;
         let Some(r) = &mut self.recorder else { return };
         let Some(trouble) = r.trouble() else {
@@ -103,22 +225,85 @@ impl SoundApp {
             }
             return;
         };
+        self.input_failed(trouble);
+    }
+
+    /// What [`Self::watch_input`] does once the input can't go on.
+    pub(super) fn input_failed(&mut self, trouble: Trouble) {
+        let recording = self.engine.transport.recording;
+        let counting = self.countoff_left() > 0;
         if recording {
             self.stop_play_unasked();
         }
-        let (what, then) = match trouble {
+        // How to get the device back: said after what Stop told about the take when quitting and
+        // opening SoundCraft again, which reopens the devices too, isn't what recovers that take.
+        let mut reconnect = None;
+        let (what, then, device) = match trouble {
             Trouble::Device(what) => {
+                // The input is gone: the take keeps what it took in, with no wait for the rest.
+                self.end_take_tail();
                 self.recorder = None;
                 self.recorder_failed = true;
-                (what, crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine."))
+                let then = crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine.");
+                reconnect = Some(then);
+                (what, then, true)
             }
-            Trouble::Disk(what) => (what, crate::localization::text("Check the disk, then record again.")),
+            Trouble::Disk(what) | Trouble::Bug(what) if !recording && self.take_unread && self.take_just_ended => {
+                // Another fault of the recording that just ended with a take it couldn't read back:
+                // its status says what becomes of the take, and "record again" would be refused.
+                log::warn!("audio input: {what}");
+                return;
+            }
+            Trouble::Disk(what) => (what, crate::localization::text("Check the disk, then record again."), false),
+            Trouble::Bug(what) => (what, crate::localization::text("Save the session, then record again."), false),
         };
-        self.ui.status = if recording {
+        // Only a record pass's count-off stops for the input: playback alone needs none.
+        let counted = if device { self.countoff_loss(counting && recording, &what, then) } else { None };
+        let status = if let Some(stopped) = counted {
+            stopped
+        } else if recording && self.take_unread {
+            self.stopped_with_take_unread(&what, reconnect)
+        } else if recording && self.last_take_kept {
             crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then)
+        } else if recording {
+            crate::localized_format!("Recording stopped: {what} Nothing was recorded yet. {then}", what = what, then = then)
         } else {
-            crate::localized_format!("Audio input: {what} {then}", what = what, then = then)
+            self.after_take_notice(crate::localized_format!("Audio input: {what} {then}", what = what, then = then))
         };
+        if !(device && self.device_gone(false, &what, then)) {
+            self.ui.status = status;
+        }
+        if recording && self.take_unread {
+            self.ui.announce_status();
+        }
+    }
+
+    /// Whether the status still shows what Stop said about the take it couldn't read back.
+    pub(super) fn take_notice_shown(&self) -> bool {
+        self.take_unread && self.ui.status.contains(crate::localization::text("A take couldn't be read from its Media Folder."))
+    }
+
+    /// `said`, after that notice while it still shows. The notice is the one Stop left, not the
+    /// status as it is: that already holds the line of an earlier fault, which `said` replaces.
+    fn after_take_notice(&self, said: String) -> String {
+        match &self.take_notice {
+            Some(notice) if self.take_notice_shown() => format!("{notice} {said}"),
+            _ => said,
+        }
+    }
+
+    /// Why a recording stopped, in front of what Stop said about the take it couldn't read back,
+    /// which becomes the notice later faults follow. When the take isn't waiting in a saved plan (the
+    /// session has no autosave folder, or the autosave couldn't be written), quitting and opening
+    /// SoundCraft again isn't the way back for the device either: `reconnect`, how to get it back,
+    /// follows then.
+    fn stopped_with_take_unread(&mut self, cause: &str, reconnect: Option<&str>) -> String {
+        let notice = format!("{} {}", crate::localized_format!("Recording stopped: {cause}.", cause = cause), self.ui.status);
+        self.take_notice = Some(notice.clone());
+        match reconnect {
+            Some(how) if self.take_plan.is_none() || self.take_unsaved => format!("{notice} {how}"),
+            _ => notice,
+        }
     }
 
     /// Reopen the audio devices, keeping a take in progress.
@@ -126,12 +311,21 @@ impl SoundApp {
         if self.is_playing() || self.engine.transport.recording {
             self.stop_play_unasked();
         }
+        self.settle_take_tail();
         self.recorder = None;
         self.recorder_failed = false;
+        self.lost_output = None;
+        self.lost_input = None;
+        self.record_ready_lost = None;
+        self.countoff_lost = None;
         let player = self.reopen_player();
         self.set_player(Some(player));
         self.output_wait_said = false;
         self.sync_live_audio();
+        self.settle_lost_refusal();
+        // Reconnecting an output that stopped asking for audio: if it stops again soon, the
+        // status says Reconnect is not enough (see `stalled_text`).
+        self.stall = reconnected(self.stall, std::time::Instant::now());
     }
 
     /// A player on the device of `ui.audio`, for [`Self::set_player`]. The old one is retired first:
@@ -158,7 +352,7 @@ impl SoundApp {
 
     /// While the output device has not answered (the player then runs its silent clock instead of
     /// holding the window up, #2222), say so once; when it answers, take it up. A take in progress
-    /// is finished first: the player it runs on goes away with its clock.
+    /// is finished first, a punch's tail included: the player it runs on goes away with its clock.
     pub(super) fn await_output(&mut self) {
         // Every frame comes here, so this is true on the first one only.
         let first_frame = std::mem::take(&mut self.before_first_frame);
@@ -176,7 +370,7 @@ impl SoundApp {
             let said = if first_frame && !self.ui.status.is_empty() { format!("{} {notice}", self.ui.status) } else { notice.to_owned() };
             self.ui.say(said);
         }
-        if self.engine.transport.recording {
+        if self.engine.transport.recording || self.take_tail.is_some() {
             return;
         }
         if !p.output_answered() {
@@ -212,6 +406,9 @@ impl SoundApp {
         // The input feeds the player it was opened for; it reopens on the next record or monitor.
         self.recorder = None;
         self.recorder_failed = false;
+        self.lost_output = None;
+        self.lost_input = None;
+        self.record_ready_lost = None;
         self.attach_midi(&player);
         player.locate(at);
         let mut said = crate::localized_format!("Audio output: “{name}” has answered and is in use.", name = player.device_name);
@@ -429,6 +626,89 @@ mod tests {
 /// arming one does not open an audio device or complain that there is none.
 pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
     s.tracks.iter().any(|t| !t.kind.is_midi() && (t.mixer.input_monitor || t.mixer.record_arm))
+}
+
+/// An output that stopped asking for audio, until a device choice: reported, then reopened by
+/// the latest Reconnect at the instant held.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Stall {
+    Reported,
+    Reconnected(std::time::Instant),
+}
+
+/// The stall state after a Reconnect at `now`: no stall stays none; a stall, reported or
+/// already reconnected, is reconnected at `now`, so "soon after Reconnect" counts from the latest.
+fn reconnected(stall: Option<Stall>, now: std::time::Instant) -> Option<Stall> {
+    stall.map(|_| Stall::Reconnected(now))
+}
+
+/// How soon after a Reconnect a stall counts as the same one coming back. Seen on Windows after
+/// sleep and wake (Model 12, WASAPI): the reopened output stopped again within 2 s, twice; only
+/// unplugging and replugging the interface brought it back, and a fresh SoundCraft stalled on it
+/// too, so it was the driver's state, which Reconnect cannot reset.
+const STALLED_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What to say about the output `name` that stopped asking for audio at `now`, after `stall`:
+/// first, use Reconnect; when it stops again soon after a Reconnect, that the interface itself
+/// needs unplugging and plugging back in (or switching off and on) before Reconnect. Wording
+/// only: Reconnect is offered either way. All audio systems.
+fn stalled_text(name: &str, stall: Option<Stall>, now: std::time::Instant) -> (String, &'static str) {
+    let again = matches!(stall, Some(Stall::Reconnected(at)) if now.saturating_duration_since(at) < STALLED_AGAIN);
+    if again {
+        (
+            crate::localized_format!("“{name}” stopped asking for audio again after Reconnect.", name = name),
+            crate::localization::text(
+                "Unplug the interface and plug it back in (or switch it off and on), then use Reconnect audio device in Setup › Playback Engine.",
+            ),
+        )
+    } else {
+        (
+            crate::localized_format!("“{name}” stopped asking for audio.", name = name),
+            crate::localization::text("Use Reconnect audio device in Setup › Playback Engine."),
+        )
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::{Stall, reconnected, stalled_text};
+    use std::time::{Duration, Instant};
+
+    /// Reconnect at 0 s, again at 55 s, stall at 65 s: the stall comes 10 s after the last
+    /// Reconnect, so it is the same one coming back, not a new one.
+    #[test]
+    fn a_stall_soon_after_the_latest_of_two_reconnects_is_said_to_need_a_replug() {
+        let name = "喇叭 (Model 12)";
+        let t0 = Instant::now();
+        assert_eq!(reconnected(None, t0), None);
+        let first = reconnected(Some(Stall::Reported), t0);
+        assert_eq!(first, Some(Stall::Reconnected(t0)));
+        let second = reconnected(first, t0 + Duration::from_secs(55));
+        assert_eq!(second, Some(Stall::Reconnected(t0 + Duration::from_secs(55))));
+        let said = stalled_text(name, second, t0 + Duration::from_secs(65));
+        assert_eq!(said.0, "“喇叭 (Model 12)” stopped asking for audio again after Reconnect.");
+    }
+
+    /// Seen on Windows after sleep and wake: a Model 12 that stopped asking for audio stopped
+    /// again within 2 s of each Reconnect; only unplugging and replugging it brought it back.
+    #[test]
+    fn an_output_that_stalls_again_soon_after_reconnect_is_said_to_need_a_replug() {
+        let name = "喇叭 (Model 12)";
+        let t0 = Instant::now();
+        let first = stalled_text(name, None, t0);
+        assert_eq!(first.0, "“喇叭 (Model 12)” stopped asking for audio.");
+        assert_eq!(first.1, "Use Reconnect audio device in Setup › Playback Engine.");
+        // Stalled before, not reconnected since: Reconnect has not been tried yet.
+        assert_eq!(stalled_text(name, Some(Stall::Reported), t0 + Duration::from_secs(5)), first);
+        let again = stalled_text(name, Some(Stall::Reconnected(t0)), t0 + Duration::from_secs(5));
+        assert_eq!(again.0, "“喇叭 (Model 12)” stopped asking for audio again after Reconnect.");
+        assert_eq!(
+            again.1,
+            "Unplug the interface and plug it back in (or switch it off and on), then use Reconnect audio device in Setup › Playback Engine."
+        );
+        // Long after a Reconnect that worked, a stall is a new one.
+        assert_eq!(stalled_text(name, Some(Stall::Reconnected(t0)), t0 + Duration::from_secs(600)), first);
+    }
 }
 
 #[cfg(test)]

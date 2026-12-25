@@ -30,6 +30,7 @@ pub mod framework;
 pub mod icons;
 pub mod import;
 pub mod keymap;
+mod knob;
 pub mod localization;
 pub mod look;
 #[cfg(any(unix, windows))]
@@ -37,6 +38,7 @@ pub mod media_catalog;
 pub mod menus;
 pub mod mix_window;
 mod name_fit;
+pub mod opening;
 pub mod os_window;
 pub mod palette;
 pub mod panels;
@@ -90,6 +92,8 @@ pub use channel_titles::{os_title, os_title_with_section};
 pub use services::Services;
 pub use state::{DragSource, InsertDrag, InstrumentDrag, MainWindow, SendDrag};
 pub use track_reorder::DROP_MARKER_WIDTH;
+
+pub(crate) use soundcraft_engine::RECORD_OFFSET_LIMIT;
 
 /// The version line this build reports: the app binary sets the compiled identity once at start-up
 /// (a Nightly build's exact feed version), so About and diagnostics never guess it.
@@ -216,11 +220,19 @@ pub struct UiState {
     pub undo_levels: usize,
     /// The level a send made in the Mix window starts at (Preferences › Mixing).
     pub sends_default: preferences::SendsDefault,
+    /// Loop Record also copies each take to a new playlist (Preferences › Operation › Create New
+    /// Playlists when Loop Recording). Off by default: the takes stay in the Clip List, with only
+    /// the last on the track.
+    pub loop_record_new_playlists: bool,
     /// This computer's Media Folders (Preferences › Operation).
     #[cfg(any(unix, windows))]
     pub media_catalog: soundcraft_engine::managed::Settings,
     /// The audio device choice (Setup › Playback Engine), kept with the preferences: per machine.
     pub audio: soundcraft_playback::AudioConfig,
+    /// Record offset in session samples (Setup › Playback Engine): added to where every audio take
+    /// is placed, for a driver whose reported latency is off. Positive places takes later.
+    /// Within ±[`RECORD_OFFSET_LIMIT`].
+    pub record_offset: i64,
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
     /// window then always shows Edit.
     pub mix_separate: bool,
@@ -339,9 +351,11 @@ impl Default for UiState {
             reduce_visual_effects: preferences::ReduceVisualEffects::default(),
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
+            loop_record_new_playlists: false,
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),
+            record_offset: 0,
             mix_separate: false,
             show_io_setup: false,
             show_shortcuts: false,
@@ -579,6 +593,42 @@ pub(crate) struct DeferredOpen {
     generation: u64,
 }
 
+/// A punch whose transport stopped while its input still takes in what the output played up to the
+/// punch-out: the take is finished at `until` (app clock), as it would have been after waiting.
+struct TakeTail {
+    until: web_time::Instant,
+    /// The input frames the take must hold to cover the punch as it is placed, and how long past
+    /// `until` the tail waits for them at most (see `SoundApp::poll_take_tail`).
+    frames: Option<u64>,
+    bound: web_time::Instant,
+    end: TakeEnd,
+}
+
+/// How a record pass ended, as it was at that moment: a punch in its tail is finished on a later
+/// frame, when the transport may be elsewhere.
+struct TakeEnd {
+    /// The MIDI pass the stop ended, and the loop the transport was playing round.
+    midi_pass: Option<u64>,
+    play_loop: Option<Range>,
+    /// The record offset at the punch-out, which sized the tail: the take is placed by it, so a
+    /// record offset changed during the tail cannot place the take earlier than its input covers.
+    record_offset: Samples,
+    /// A jump ended the pass: the takes of a pass in a line are trimmed at `stopped_at` too.
+    cut: bool,
+    /// Nothing the user asked for ended it (the device went, the disk failed, the session closes).
+    unasked: bool,
+    /// The pass got to the start of its punch or loop range (see `SoundApp::punch_reached`).
+    reached: bool,
+    /// The pass's choice over edit-locked clips.
+    over: soundcraft_engine::io::OverEditLocked,
+    /// Where the transport was.
+    stopped_at: Samples,
+}
+
+/// What a test puts in place of making the audio input ready for a record pass.
+#[cfg(test)]
+type ArmInTest = Box<dyn FnOnce() -> Result<Vec<soundcraft_engine::io::Take>, String>>;
+
 pub struct SoundApp {
     pub engine: Engine,
     /// The Plugin Manager.s table, search and settings.
@@ -600,10 +650,40 @@ pub struct SoundApp {
     /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
     /// MIDI take starts that much earlier: MIDI is placed where it was heard.
     record_heard_lag: Samples,
+    /// Whether a Stop the user asked for kept `take_plan` (a take Stop couldn't read), so recovery
+    /// places it by the Stop's rule; false for a plan a stop nobody asked for kept.
+    take_plan_stopped: bool,
+    /// Whether the pass that ended last left anything: a clip, a take waiting to be placed, or a
+    /// file that couldn't be read. Read by the status of a stop nobody asked for.
+    last_take_kept: bool,
     /// Punch range to trim the take to (pre/post-roll recordings), or the loop range the passes
     /// start at when loop recording.
     punch: Option<Range>,
+    /// The edit selection was moved during the record pass (a marker recall, Tab): Stop leaves
+    /// the insertion there instead of where the transport stopped.
+    selection_cued: bool,
+    /// The edit selection when the record pass started. One changed by the end of the pass (a
+    /// drag in the track area) counts as moved: Stop leaves it there too.
+    record_selection: Option<Range>,
+    /// The punch range as it was before a Stop inside it ended `punch` there, for the MIDI take.
+    midi_punch: Option<Range>,
+    /// The transport jumped (PlayFrom, Locate) or started again (Play Edit, Half-Speed Playback)
+    /// while the pass recorded: its position no longer tells where in the take a punch-out falls.
+    pass_moved: bool,
+    /// The recording pass played to its end and stopped by itself: no punch-out ends its range.
+    pass_ended: bool,
+    /// Where the playing pass stops by itself: the end of its play range, `None` without one.
+    play_end: Option<Samples>,
+    /// The record pass got to the start of `punch` at some time, also when the playhead was moved
+    /// back before it later: the pass ran through its range, so a take it couldn't read waits.
+    punch_reached: bool,
     recorder_failed: bool,
+    /// The refusal of Play or Record on a lost output last shown, and whether a Record was refused
+    /// since the last Stop (a Play then is the same record attempt, as in Pro Tools' Record, Play).
+    lost_refusal: Option<(String, bool)>,
+    /// The output stopped asking for audio, and whether Reconnect reopened it since, and when
+    /// (see `app::Stall`).
+    stall: Option<app::Stall>,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
     /// Key presses of this pass that wait for the panels (`shortcuts::run_after_panels`).
@@ -628,6 +708,22 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// A punch stopped but still taking in its tail (see `punch_tail`): finished on a later frame.
+    take_tail: Option<TakeTail>,
+    /// Stands in for opening the audio input and making the take files at the next Record.
+    #[cfg(test)]
+    arm_in_test: Option<ArmInTest>,
+    /// The last Stop couldn't read a take back, and its status says what becomes of it.
+    take_unread: bool,
+    /// The status Stop (or the failure that ended the recording) left about that take: a later fault
+    /// is said after it, replacing what an earlier one said there. Cleared with `take_unread`.
+    take_notice: Option<String>,
+    /// The recording that ended with `take_unread` ended since the input was last checked: a fault of
+    /// its disk that the recorder reports now is that recording's, and its status already says what
+    /// becomes of the take. Cleared by the first check of the input after that.
+    take_just_ended: bool,
+    /// The plan in `take_plan` isn't known to be in an autosave: the last write of it failed.
+    take_unsaved: bool,
     pub ui: UiState,
     /// The status text of the last invalid-parameter error from a document edit command, which
     /// a session replacement should clear. A later command error, an explicit status or a
@@ -810,9 +906,29 @@ pub struct SoundApp {
     pub(crate) framework_host: std::sync::Arc<craft_host::Host>,
     /// Transport simulation when there is no player (tests, offscreen renders).
     sim: Option<(Samples, Option<Samples>, Option<Range>)>,
+    /// The count-off the simulated transport still waits (frames) before it moves.
+    sim_countoff: Samples,
+    /// The count-off running before the transport moves (Options › Count Off), and the status
+    /// line message it shows.
+    countoff_run: Option<(soundcraft_playback::CountOff, String)>,
     /// When Record last found nothing to record on, and why: the Record buttons show it for a moment.
     record_hint: Option<(f64, &'static str)>,
+    /// When a lost device last cancelled Record Ready (uptime), and what was lost: the other side of
+    /// the same device, lost a moment later, adds itself to that message instead of replacing it.
+    /// Cleared when the transport starts or the devices reopen.
+    record_ready_lost: Option<(f64, String)>,
+    /// When a lost device stopped a count-off (uptime) and what was lost: the other side of the
+    /// same device, lost a moment later, adds to that message instead of replacing it. Cleared
+    /// when the transport starts or the devices reopen.
+    countoff_lost: Option<(f64, String)>,
+    /// The output and input lost since the devices were last opened (what the status line said of
+    /// each): a pass that needs one is refused until Reconnect or a device change.
+    lost_output: Option<String>,
+    lost_input: Option<String>,
     pub quit_requested: bool,
+    /// A take was still recording, or in its punch tail, when Quit was asked for: it stays in the
+    /// autosave also when its tail ends, and the take is placed, before the window closes.
+    take_at_quit: bool,
     pub(crate) bounce_close_pending: bool,
     /// The held close was answered in Save Changes (Don't Save): it quits without asking again.
     pub(crate) bounce_close_decided: bool,
@@ -833,6 +949,9 @@ pub struct SoundApp {
     write_pass: WritePass,
     /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).
     editor_states: Vec<(TrackId, usize)>,
+    /// Plugins whose edit left their editor but whose state the session doesn't hold: the plugin gave
+    /// none, or the session couldn't store it. Opening another session asks about them (see `opening`).
+    editor_states_unread: Vec<(TrackId, usize)>,
     /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
     linked_echoes: app::LinkEchoes,
     /// Source controls updated by the panel since the last editor poll.
@@ -870,6 +989,8 @@ pub struct SoundApp {
     pub bounce: Option<soundcraft_engine::io::Bounce>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
+    /// The session being read in the background, to open next.
+    pub opening: opening::Opening,
     #[cfg(any(unix, windows))]
     pub media: media_catalog::MediaCatalog,
     /// Test-only: owns the process-wide palette lock while this app exists, so frames painted
@@ -883,6 +1004,9 @@ pub struct SoundApp {
     /// Test-only count of synthetic batches acknowledged by a pass that received their events.
     #[cfg(test)]
     synthetic_applied_batches: u32,
+    /// The playback speed when the last take was finished (tests only, with a player).
+    #[cfg(test)]
+    take_finished_at_speed: Option<f32>,
 }
 
 #[cfg(test)]

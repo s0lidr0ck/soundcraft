@@ -777,17 +777,23 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
                 tr.playlists.len() - 1
             }
         };
+        if dest == Dest::Duplicate {
+            // It has everything already; pasting the selection would only cut the clips at its edges.
+            if mv {
+                ops::clear_range(s, *t, r, sh);
+            }
+            out.push(json!({"track": t, "playlist": idx}));
+            continue;
+        }
         // A move carries only what it clears from the main playlist; locked clips stay there.
         let clips = if mv { ops::take_range(s, *t, r) } else { ops::copy_range(s, *t, r) };
         let main = s.track(*t).map_or(0, |tr| tr.active_playlist);
         if let Some(tr) = s.track_mut(*t) {
             tr.active_playlist = idx;
         }
-        for mut c in clips {
-            c.id = crate::clip_effects::id_for_copy(s, c.id);
-            c.start = c.start.saturating_add(r.start);
-            ops::place_clip(s, *t, c);
-        }
+        // All at once, so clips that overlap (crossfades) don't cut each other. Without Shuffle nothing refuses.
+        let placed = ops::paste(s, *t, r.start, &clips, r.len(), false).unwrap_or_default();
+        crate::clip_effects::share(s, clips.iter().map(|c| c.id).zip(placed));
         if let Some(tr) = s.track_mut(*t) {
             tr.active_playlist = main;
         }
@@ -890,7 +896,8 @@ fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
         for c in &clips {
             times.push(c.start);
             times.push(c.end() - 1);
-            times.extend(c.gain_env.iter().map(|x| c.start + x.0));
+            // Not the points a start trim has hidden: they lie before the clip.
+            times.extend(c.gain_env.iter().filter(|x| x.0 >= 0).map(|x| c.start + x.0));
         }
         times.sort_unstable();
         times.dedup();

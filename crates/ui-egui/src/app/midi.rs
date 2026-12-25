@@ -27,8 +27,9 @@ impl SoundApp {
         self.midi_inputs.as_ref().is_some_and(|m| m.feed().pass_owed())
     }
 
-    /// A record pass starts: whatever was played before is not part of it.
-    pub(crate) fn begin_midi_take(&mut self) {
+    /// A record pass starts: whatever was played before is not part of it. `start` is where the
+    /// transport starts for it, `None` when it is running already.
+    pub(crate) fn begin_midi_take(&mut self, start: Option<Samples>) {
         if let Some(m) = &self.midi_inputs {
             m.feed().take_recorded(&mut self.midi_take);
             m.feed().take_recorded_lost();
@@ -36,10 +37,20 @@ impl SoundApp {
         self.midi_take.clear();
         self.midi_take_lost = 0;
         self.midi_take_inputs = soundcraft_engine::io::midi_record_inputs(&self.engine);
-        // From here on what is played belongs to the pass (punching in while playing: also what
-        // the audio engine takes in before it hears of the pass).
+        // From here on what is played belongs to the pass, also what the audio engine takes in
+        // before it hears of the pass or has started the transport for it.
         if let Some(m) = &self.midi_inputs {
-            m.feed().begin_pass();
+            match start {
+                Some(at) => m.feed().begin_pass_from(at),
+                None => m.feed().begin_pass(),
+            }
+        }
+    }
+
+    /// The record pass whose MIDI take was just begun from stop does not start after all.
+    pub(crate) fn cancel_midi_take(&self) {
+        if let Some(m) = &self.midi_inputs {
+            m.feed().cancel_pass();
         }
     }
 
@@ -87,6 +98,18 @@ impl SoundApp {
         Some(PassStop { heard: feed.stopped_at(pass)?, rendered: feed.stopped_rendered_at(pass)? })
     }
 
+    /// Throw away the MIDI of the pass that ended: what the audio engine wrote down for it, and
+    /// the inputs it listened to, so that none of it reaches the next pass.
+    pub(crate) fn discard_midi_take(&mut self) {
+        if let Some(m) = &self.midi_inputs {
+            m.feed().take_recorded(&mut self.midi_take);
+            m.feed().take_recorded_lost();
+        }
+        self.midi_take.clear();
+        self.midi_take_lost = 0;
+        self.midi_take_inputs.clear();
+    }
+
     /// Turn the MIDI played during the pass into clips on the MIDI and instrument tracks that
     /// were record-enabled when it started, and on those only: the same tracks the end of the
     /// pass waited for ([`Self::end_midi_pass`]). `with_audio`: audio takes of this pass already
@@ -130,6 +153,9 @@ impl SoundApp {
             .map(|i| u8::try_from(i).ok().and_then(|i| feed.ports().name(i)).unwrap_or_default().to_string())
             .collect();
         let pass = pass_with_known_stop(pass, uncollected);
+        // Stopped before the audio engine had started the transport: there is no take, and the
+        // keys pressed meanwhile make no clip over what the range holds.
+        let events = if feed.stopped_before_it_ran() { Vec::new() } else { events };
         let range = span_keeping_captured(range, pass, limit, &events);
         let inputs = std::mem::take(&mut self.midi_take_inputs);
         let take = soundcraft_engine::io::add_midi_recording_from(&mut self.engine, range, pass, &events, &devices, &inputs, with_audio);

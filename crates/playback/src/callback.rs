@@ -6,7 +6,7 @@ use super::{
 #[cfg(test)]
 use super::{OLD_SESSIONS, SyncSender, sync_channel};
 use soundcraft_dsp::offline::LiveKernel;
-use soundcraft_mix::{LiveMidi, Parts, PartsMaker, midi_port_bit, midi_thru};
+use soundcraft_mix::{CountOff, LiveMidi, Parts, PartsMaker, main_first_channel, midi_port_bit, midi_thru};
 use soundcraft_model::TrackKind;
 use std::sync::{Mutex, MutexGuard, TryLockError, Weak};
 
@@ -17,6 +17,13 @@ pub(crate) struct Fault {
     pub(crate) failed: AtomicBool,
     /// The device went away or the stream was invalidated: only a reconnect can restore audio.
     pub(crate) gone: AtomicBool,
+    /// The device stopped asking for audio while playing (reported as `Stalled`): only a
+    /// reconnect can restore audio, as for a lost stream. Kept on every audio system, from one
+    /// observation: on Windows (WASAPI, a Model 12 just replugged) Play was accepted after the
+    /// stall with the position stuck at 0. Also seen after a Windows sleep and wake (Model 12):
+    /// the output stalled, and again after each Reconnect until the interface was replugged (see
+    /// the UI's `STALLED_AGAIN`).
+    stalled: AtomicBool,
     /// Blocks so far, to tell a device that stopped asking for audio.
     pub(crate) beats: std::sync::atomic::AtomicU64,
     /// The UI has been told.
@@ -47,13 +54,22 @@ pub struct AudioHealth {
 }
 
 impl Fault {
+    /// True while the output cannot play: a block panicked, the stream was lost, or the device
+    /// stopped asking for audio. Unlike [`Fault::trouble`], it keeps answering after the UI has
+    /// been told.
+    pub(crate) fn lost(&self) -> bool {
+        self.failed.load(Ordering::Relaxed) || self.gone.load(Ordering::Relaxed) || self.stalled.load(Ordering::Relaxed)
+    }
+
     /// What stopped the output, once.
     pub(crate) fn trouble(&self, stalled: bool) -> Option<OutputTrouble> {
         let trouble = if self.failed.load(Ordering::Relaxed) {
             OutputTrouble::Bug
         } else if self.gone.load(Ordering::Relaxed) {
             OutputTrouble::Gone
-        } else if stalled {
+        } else if stalled || self.stalled.load(Ordering::Relaxed) {
+            // Kept: the stall is measured only while playing, and the transport stops on it.
+            self.stalled.store(true, Ordering::Relaxed);
             OutputTrouble::Stalled
         } else {
             return None;
@@ -223,6 +239,23 @@ pub(crate) struct AudioState {
     playing: bool,
     end: Option<Samples>,
     looped: Option<Range>,
+    /// A count-off before the transport starts at `pos`, and how far it has got (frames). The
+    /// transport counts as playing meanwhile (the UI sees it started) but stands still: only the
+    /// count-off's clicks and the monitored inputs sound, and nothing is recorded.
+    countoff: Option<(CountOff, Samples)>,
+    /// Where the transport starts after a count-off (`Samples::MIN`: no count-off, or a locate
+    /// since it ended). MIDI played before it, during the count-off, is written down just before
+    /// it, outside the take: the UI keeps a note that is still held when the transport starts,
+    /// from that point on, and drops the rest, the same way it treats notes from before a
+    /// punch-in.
+    record_floor: Samples,
+    /// Frames the transport has rendered since it started, after the count-off if there was one.
+    /// While it runs, some of them still wait to be played ([`AudioState::played`]); once it has
+    /// stopped, those the player heard. Counted rather than read from the playhead, which a loop
+    /// takes back round, maybe before the player has heard the transport start.
+    rolled: Samples,
+    /// The whole of this fill is count-off: the transport's first frame goes out in a later one.
+    counting_on: bool,
     /// The block just rendered (planar, main channels), before it joins `line`.
     pending: Vec<Vec<f32>>,
     /// Stereo fold-down gains per main channel (used when the device has fewer channels).
@@ -230,9 +263,41 @@ pub(crate) struct AudioState {
     /// The rendered frames that wait to be played: how many, the position in them (fractional) of
     /// the next frame out, and the frames. The last one is the frame before `next`.
     pub(crate) pending_len: usize,
-    read: f64,
+    /// The main mix's delay compensation ([`MixEngine::latency`]) the last block that waits to be
+    /// played was rendered with: a stamp of one of its frames counts with it, not with that of a
+    /// block rendered after it.
+    pending_latency: usize,
+    /// How many of the waiting frames come from blocks rendered with another compensation, and
+    /// that one.
+    former_latency: (usize, usize),
+    pub(crate) read: f64,
     line: line::Line,
     pub(crate) device_rate: f64,
+    /// When the device callback that is filling now was called (set by the output stream; `None`
+    /// for the silent clock).
+    pub(crate) callback_at: Option<std::time::Instant>,
+    /// When that callback's first frame is heard, on the stream clock (see
+    /// [`super::latency::clock_seconds`]); `None` where the output does not share its clock with
+    /// the input (see [`super::latency::shares_stream_clock`]).
+    pub(crate) playback_clock: Option<f64>,
+    /// The frame of that callback's buffer this fill starts at.
+    pub(crate) chunk_offset: usize,
+    /// A Play was read since the last fill: this fill starts the pass.
+    pass_started: bool,
+    /// The stamp of the pass's first sample, until the UI's lock lets it be published.
+    pending_pass: Option<super::latency::Heard>,
+    /// A record pass began (its number, see [`super::latency::HeardStamps::begin_record`]): the
+    /// next fill that plays latches the first sample it outputs as the pass's record stamp.
+    record_begun: Option<u64>,
+    /// That record stamp, until the UI's lock lets it be published.
+    pending_record: Option<(u64, super::latency::Heard)>,
+    /// The stamp of the last fill, while the next one goes on from it (see `stamp_heard`).
+    last_heard: Option<super::latency::Heard>,
+    /// A record stamp was latched by the last fill: this fill notes the one after it.
+    record_after: Option<u64>,
+    /// The stamps of the fills just before and just after the record stamp, until the UI's lock
+    /// lets them be published (see [`super::latency::HeardStamps::record_beside`]).
+    pending_beside: Option<super::latency::Beside>,
     input: Option<Arc<record::InputRing>>,
     /// The monitor input went unread (stopped, nothing monitored) since it was last read: what it
     /// holds may be older than the device period, so the first callback that reads it again keeps
@@ -293,6 +358,12 @@ pub(crate) struct AudioState {
     /// running: should the pass also end in this callback, its last read of the queue still
     /// counts from when it began.
     midi_started: bool,
+    /// Where the transport will start for a pass begun from stop whose start command was read
+    /// and whose Play was not: what is played until then goes there.
+    midi_waiting: Option<Samples>,
+    /// The same for a pass whose start command this callback read, also after its Play: should
+    /// the pass end in this callback too, its last read of the queue still needs it.
+    midi_started_at: Option<Samples>,
     /// Where the transport last started (Play), was moved to (Locate) or went round the loop to:
     /// the first position the player heard since. A recorded event heard before it (in the first
     /// output latency) goes there.
@@ -381,11 +452,27 @@ impl AudioState {
             playing: false,
             end: None,
             looped: None,
+            countoff: None,
+            record_floor: Samples::MIN,
+            rolled: 0,
+            counting_on: false,
             pending: vec![vec![0.0; BLOCK]; nch],
             pending_len: 0,
+            pending_latency: 0,
+            former_latency: (0, 0),
             read: 0.0,
             line: line::Line::new(nch),
             device_rate,
+            callback_at: None,
+            playback_clock: None,
+            chunk_offset: 0,
+            pass_started: false,
+            pending_pass: None,
+            record_begun: None,
+            pending_record: None,
+            last_heard: None,
+            record_after: None,
+            pending_beside: None,
             input: None,
             input_unread: false,
             recording: false,
@@ -405,6 +492,8 @@ impl AudioState {
             midi_stopped: None,
             midi_stopped_loop: None,
             midi_started: false,
+            midi_waiting: None,
+            midi_started_at: None,
             heard_from: 0,
             #[cfg(test)]
             before_commands: None,
@@ -417,9 +506,13 @@ impl AudioState {
         }
     }
 
-    fn drain(&mut self) {
+    /// Apply the commands sent since the last fill; `speed` is the one this fill renders at.
+    fn drain(&mut self, speed: f64) {
         #[cfg(test)]
         let mut changed = false;
+        // Whether the transport was rendering before these commands: a punch on the fly. A Play
+        // read here starts rendering only with this fill.
+        let mut rolling = self.playing;
         let mut answered = 0;
         while self.install_pending_publication() {
             let Ok(c) = self.rx.try_recv() else { break };
@@ -472,6 +565,9 @@ impl AudioState {
                     self.recording = r;
                     // A new pass, or none: the last pass's punch range no longer applies.
                     self.punch = None;
+                    // The heard moment of the record start is latched as the pass begins: once
+                    // the loop has gone round, the record start is heard again in later rounds.
+                    self.record_begun = r.then(|| self.shared.heard.latest_record());
                     // Rounds a pass that ends here owes the take (rendered, not heard yet), and
                     // how far its take reached, are still settled by the capture that ends it
                     // (`fill` kept them). A pass begun while the transport runs may have written
@@ -482,8 +578,13 @@ impl AudioState {
                         self.midi_reach = Samples::MIN;
                     }
                     self.midi_stopped = None;
+                    self.midi_waiting = None;
                     // The pass has begun here: its start is no longer waited for.
                     if r && let Some(feed) = &self.midi {
+                        if feed.begin_pending() {
+                            self.midi_waiting = feed.pass_start();
+                            self.midi_started_at = self.midi_waiting;
+                        }
                         self.midi_started = self.playing && feed.begin_pending();
                         feed.pass_begun();
                     }
@@ -529,7 +630,11 @@ impl AudioState {
                 #[cfg(test)]
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
                 Cmd::Taken(count) => self.taken = Some(count),
-                Cmd::Play { from, end, looped } => {
+                Cmd::Play { from, end, looped, countoff } => {
+                    if rolling {
+                        self.latch_record_before_jump(speed);
+                    }
+                    self.break_heard();
                     self.pos = from;
                     self.heard_from = from;
                     self.end = end;
@@ -537,29 +642,48 @@ impl AudioState {
                     self.midi_wraps = 0;
                     self.midi_reach = Samples::MIN;
                     self.midi_stopped = None;
+                    self.midi_waiting = None;
                     self.playing = true;
                     self.drop_waiting();
+                    self.countoff = countoff.filter(|c| c.length() > 0).map(|c| (c, 0));
+                    self.record_floor = if self.countoff.is_some() { from } else { Samples::MIN };
+                    self.rolled = 0;
                     self.mix.reset();
+                    self.pass_started = true;
                 }
                 Cmd::Auditions(a) => self.mix.set_auditions(a),
                 Cmd::Stop => {
+                    rolling = false;
+                    self.break_heard();
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = self.looped;
+                    self.midi_waiting = None;
+                    let played = self.played();
                     self.playing = false;
+                    self.countoff = None;
                     self.end = None;
                     self.looped = None;
                     self.drop_waiting();
+                    self.rolled = played;
                     self.mix.reset();
                 }
                 Cmd::Locate(at) => {
+                    if rolling {
+                        self.latch_record_before_jump(speed);
+                    }
                     self.midi_stopped = None;
+                    // During a count-off the transport is to start at the new place; after it, the
+                    // count-off's start no longer bounds what is played.
+                    self.record_floor = if self.countoff.is_some() { at } else { Samples::MIN };
                     // Rounds the render went before the move are not the player's any more: what
                     // is played next is heard from the new place (`heard_from`).
                     self.midi_wraps = 0;
                     self.midi_reach = Samples::MIN;
+                    self.break_heard();
                     self.pos = at;
                     self.heard_from = at;
                     self.drop_waiting();
+                    self.rolled = 0;
                     self.mix.reset();
                 }
             }
@@ -575,6 +699,7 @@ impl AudioState {
         self.shared.playing.store(self.playing, Ordering::Relaxed);
         if answered > 0 {
             self.shared.position.store(self.pos, Ordering::Relaxed);
+            self.publish_countoff();
             if let Some(taken) = &self.taken {
                 // Last: once the app sees this count, it goes by what is stored above.
                 taken.fetch_add(answered, Ordering::Release);
@@ -617,6 +742,7 @@ impl AudioState {
         if rate_changed {
             publication.old_mix = Some(std::mem::replace(&mut self.mix, new_engine(self.session.sample_rate.as_f64() as f32)));
             if let Some(old) = &mut publication.old_mix {
+                self.mix.set_hardware_channels(old.hardware_channels());
                 self.mix.set_auditions(old.auditions());
                 self.mix.audition.append(&mut old.audition);
                 self.mix.audition_lost = old.audition_lost;
@@ -635,7 +761,11 @@ impl AudioState {
         let nch = main_channels(&self.session);
         if self.pending.len() != nch || layout_changed {
             publication.old_pending = Some(std::mem::replace(&mut self.pending, vec![vec![0.0; BLOCK]; nch]));
-            publication.old_line = Some(std::mem::replace(&mut self.line, line::Line::new(nch)));
+            let line = self.new_line(nch);
+            publication.old_line = Some(std::mem::replace(&mut self.line, line));
+            self.drop_waiting();
+        } else if publication.old_session.as_ref().is_some_and(|old| old.outputs != self.session.outputs) {
+            // What waits was rendered for the old channels.
             self.drop_waiting();
         }
         self.fold = fold_gains(&self.session);
@@ -668,6 +798,20 @@ impl AudioState {
         }
     }
 
+    /// Tell the UI how much of the count-off is left before the transport's first frame goes out
+    /// (0: none is running).
+    fn publish_countoff(&self) {
+        self.shared.countoff_left.store(self.countoff_unplayed(), Ordering::Relaxed);
+    }
+
+    /// Session frames of the count-off still to be played (0: none runs).
+    fn countoff_unplayed(&self) -> i64 {
+        // The count-off's rendered frames that wait to be played are still to go too.
+        let left =
+            self.countoff.map_or(0, |(c, elapsed)| c.length().saturating_sub(elapsed)).saturating_add(self.waiting()).saturating_sub(self.rolled);
+        if self.playing { left.max(0) } else { 0 }
+    }
+
     #[cfg(test)]
     fn send_garbage(&mut self) {
         if self.sync_publication.is_some() {
@@ -694,7 +838,8 @@ impl AudioState {
 
     /// The transport speed now, as a factor.
     fn speed(&self) -> f64 {
-        (f64::from(self.shared.speed.load(Ordering::Relaxed)) / 1000.0).clamp(0.1, 4.0)
+        // Acquire: a speed the UI set after sending a command finds that command in the queue.
+        (f64::from(self.shared.speed.load(Ordering::Acquire)) / 1000.0).clamp(0.1, 4.0)
     }
 
     /// Where the buffers the callback renders and meters with are and how much room they have, for
@@ -788,8 +933,9 @@ impl AudioState {
         // A flag for a loss that was already met at its mark in the queue is not a new loss.
         // Losses are followed whenever a pass runs or may begin while the queue is read (the
         // transport is running): whether one is written to the take is decided for each, like
-        // for an event, by when it happened (`TakeWriter::within`).
-        let record = pass.record || pass.playing;
+        // for an event, by when it happened (`TakeWriter::within`). A pass may also be begun from
+        // stop while the queue is read, so that is asked again below.
+        let record = pass.record || pass.playing || pass.start.is_some();
         // When each flagged port lost its input, by the place of its bit.
         let mut lost_time = [i64::MIN; 64];
         let flagged = input_lost;
@@ -839,13 +985,18 @@ impl AudioState {
             running: pass.running,
             playing: pass.playing,
             begun: pass.begun,
+            start: pass.start,
             until: pass.until,
             stopped: pass.stopped,
+            record_floor: pass.record_floor,
+            rolled: pass.rolled,
+            counting: pass.counting,
         };
         // The lost ports whose mark is not in the take yet. Each goes in where its loss was.
-        let mut marks = if record { input_lost } else { 0 };
+        let mut marks = input_lost;
         let mut unplayed = 0u64;
         while let Some((stamp, e)) = feed.next() {
+            let record = record || take.waiting().is_some();
             let age = frames(stamp);
             let take_age = take_frames(stamp);
             if e.status == midi::RecordedMidi::LOST {
@@ -913,7 +1064,7 @@ impl AudioState {
                 unplayed |= midi_port_bit(e.port);
             }
         }
-        if record {
+        if record || take.waiting().is_some() {
             // Nothing arrived after these losses: their marks close the callback's events.
             while let Some((bit, at)) = next_mark(&lost_time, marks, i64::MAX) {
                 take.lost(at, take_frames(at).min(callback), bit);
@@ -991,7 +1142,7 @@ impl AudioState {
     /// Whether what is rendered now is played after the end of playback: the transport stops with
     /// the next block.
     fn at_end(&self) -> bool {
-        self.playing && self.looped.is_none() && self.end.is_some_and(|e| self.next >= e)
+        self.playing && self.countoff.is_none() && self.looped.is_none() && self.end.is_some_and(|e| self.next >= e)
     }
 
     /// Render until the frame at `read` can be played: it waits, and so do the `ahead` frames after
@@ -1014,24 +1165,62 @@ impl AudioState {
     /// Add the first `n` frames of `pending` to those that wait, in place of those played.
     fn queue(&mut self, n: usize) {
         let played = (self.read as usize).min(self.pending_len);
-        self.line.push(&self.pending, n, self.pending_len, played);
+        self.line.push(self.pending.iter().chain(self.mix.hardware_output()), n, self.pending_len, played);
         self.read -= played as f64;
-        self.pending_len = self.pending_len - played + n;
+        let waiting = self.pending_len - played;
+        self.former_latency.0 = self.former_latency.0.saturating_sub(played);
+        if self.mix.latency != self.pending_latency {
+            self.former_latency = (waiting, self.pending_latency);
+            self.pending_latency = self.mix.latency;
+        }
+        self.pending_len = waiting + n;
     }
 
-    /// Let go of what was rendered and not played: the render goes on from the playhead.
+    /// An empty line for a main mix of `main` channels and, behind them, the device's channels as the
+    /// output paths play on them.
+    fn new_line(&self, main: usize) -> line::Line {
+        line::Line::new(main + self.mix.hardware_output().len())
+    }
+
+    /// Tell the mix how many output channels the device has, before it plays or when it changes.
+    pub(crate) fn set_hardware_channels(&mut self, channels: usize) {
+        self.mix.set_hardware_channels(channels);
+        self.line = self.new_line(self.pending.len());
+        self.drop_waiting();
+    }
+
+    /// Rendered frames that wait to be played. Halfway between two frames the later one is next out,
+    /// since the one before was played.
+    fn waiting(&self) -> i64 {
+        (self.pending_len as f64 - self.read - 0.5).ceil().max(0.0) as i64
+    }
+
+    /// Frames of the transport's own that were played since it started. Less than 0: that many of
+    /// the count-off's frames still wait to be played.
+    fn played(&self) -> i64 {
+        if self.playing { self.rolled.saturating_sub(self.waiting()) } else { self.rolled }
+    }
+
+    /// Let go of what was rendered and not played: the render goes on from the playhead, and a
+    /// count-off from the last frame of it that was played.
     fn drop_waiting(&mut self) {
+        let unplayed = self.waiting().saturating_sub(self.rolled).max(0);
+        if let Some((_, elapsed)) = &mut self.countoff {
+            *elapsed = elapsed.saturating_sub(unplayed).max(0);
+        }
+        self.rolled = self.played().max(0);
         self.pending_len = 0;
+        self.former_latency = (0, 0);
         self.read = 0.0;
         self.next = self.pos;
         self.rounds_ahead = 0;
     }
 
-    /// Move the playhead to the next frame out: `next`, less the frames that wait. Halfway between two
-    /// frames it is at the later one, since the one before was played. It stands at the end of the loop
-    /// until a frame of the next round was played.
+    /// Move the playhead to the next frame out: `next`, less the frames that wait. It stands at the start
+    /// while frames of a count-off wait, and at the end of the loop until a frame of the next round
+    /// was played.
     fn move_playhead(&mut self) {
-        self.pos = self.next - (self.pending_len as f64 - self.read - 0.5).ceil().max(0.0) as i64;
+        self.pos = self.next - self.waiting().min(self.rolled);
         if let Some(l) = self.looped {
             let mut ahead = 0;
             while ahead < self.rounds_ahead && self.pos <= l.start {
@@ -1054,6 +1243,16 @@ impl AudioState {
     /// Render the next block at the session rate, of `quantum` frames at most, for `line`.
     fn render_next(&mut self, quantum: usize) {
         let mut n = quantum.clamp(1, BLOCK);
+        if let Some((c, elapsed)) = self.countoff {
+            // The count-off: the transport stands at `next`. It ends exactly after its length,
+            // so the block is cut there and the next one starts the transport.
+            let left = c.length().saturating_sub(elapsed).max(1);
+            n = n.min(usize::try_from(left).unwrap_or(BLOCK));
+            self.render_block(n, Some((c, elapsed)));
+            let elapsed = elapsed.saturating_add(n as i64);
+            self.countoff = (elapsed < c.length()).then_some((c, elapsed));
+            return;
+        }
         if let Some(l) = self.looped
             && self.next >= l.end
         {
@@ -1071,6 +1270,7 @@ impl AudioState {
                     self.midi_stopped_loop = None;
                 }
                 self.move_playhead();
+                self.rolled = self.played();
                 self.playing = false;
                 self.end = None;
                 self.shared.playing.store(false, Ordering::Relaxed);
@@ -1083,9 +1283,21 @@ impl AudioState {
             for c in &mut self.pending {
                 c.iter_mut().for_each(|x| *x = 0.0);
             }
+            self.mix.clear_hardware_output(BLOCK);
             self.queue(BLOCK);
             return;
         }
+        self.render_block(n, None);
+        if self.playing {
+            self.next += n as i64;
+            self.rolled = self.rolled.saturating_add(n as i64);
+        }
+    }
+
+    /// Render `n` frames at `next` for `line`: the session while the transport runs,
+    /// only the monitored inputs while it is stopped or counting off (`countoff`: the count-off
+    /// and how far into it the block starts).
+    fn render_block(&mut self, n: usize, countoff: Option<(CountOff, Samples)>) {
         if let Some(ring) = &self.input {
             let ch = ring.channels.load(Ordering::Relaxed).max(1);
             if self.mix.input.len() != ch {
@@ -1100,20 +1312,19 @@ impl AudioState {
             }
         }
         self.due_midi(n);
-        self.mix.monitor_only = !self.playing;
+        self.mix.monitor_only = !self.playing || countoff.is_some();
         self.mix.recording = self.recording;
+        self.mix.countoff = countoff;
         self.mix.punch = self.punch;
         self.mix.render(&self.session, self.next, n, &mut self.pending);
         // The block played the auditions.
         self.mix.audition.clear();
         self.mix.audition_lost = false;
+        self.mix.countoff = None;
         #[cfg(test)]
         self.send_garbage();
         self.queue(n);
         self.publish_meters();
-        if self.playing {
-            self.next += n as i64;
-        }
     }
 
     /// Drop deleted tracks' meters from the shared snapshot and put the new tracks' in, unless the UI holds it right now.
@@ -1158,6 +1369,119 @@ impl AudioState {
         }
     }
 
+    /// Note when `next`, the first sample this fill outputs (see `next_heard`, taken before the
+    /// fill renders), is heard, and publish it: moved later by `latency`, the delay compensation
+    /// of the main mix that sample's block was rendered with (`compensated`): one rendered by an
+    /// earlier fill, or the first this fill rendered, as for a pass's first block.
+    fn stamp_heard(&mut self, next: Option<super::latency::Heard>, latency: usize) {
+        if self.counting_on {
+            // Nothing of the transport's own goes out in this fill: the pass and the record start
+            // are stamped by the one that plays their first frame.
+            self.break_heard();
+            return;
+        }
+        let pass_started = std::mem::take(&mut self.pass_started);
+        let Some(heard) = next.and_then(|h| self.compensated(h, latency)) else {
+            self.break_heard();
+            return;
+        };
+        self.shared.heard.note_compensation(latency);
+        self.shared.heard.record(heard, pass_started, &mut self.pending_pass);
+        // The fills just before and after the record stamp's are noted with it: the take's first
+        // capture can be from the device cycle of either (see `HeardStamps::take_start_heard`).
+        if let Some(n) = self.record_after.take() {
+            super::latency::Beside::note_after(&mut self.pending_beside, n, heard);
+        }
+        if let Some(n) = self.record_begun.take() {
+            self.pending_record = Some((n, heard));
+            self.pending_beside = Some(super::latency::Beside { record: n, before: self.last_heard, after: None });
+            self.record_after = Some(n);
+        }
+        self.shared.heard.record_begun(&mut self.pending_record);
+        self.shared.heard.record_beside(&mut self.pending_beside);
+        self.last_heard = Some(heard);
+    }
+
+    /// The next fill does not go on from the last one (a jump, a stop, an untimed fill): neither
+    /// stands beside a record stamp of the other.
+    fn break_heard(&mut self) {
+        self.last_heard = None;
+        self.record_after = None;
+    }
+
+    /// When the next output frame of this fill leaves the mix, and which session sample it is:
+    /// the device callback's time, plus the output latency the stream reports, plus where in the
+    /// device buffer this fill starts; and the same on the stream clock where the output has one
+    /// (see [`super::latency::playback_clock`]). `None` while stopped or untimed. What is heard
+    /// then is that sample less the delay compensation: see `compensated`.
+    fn next_heard(&self, speed: f64) -> Option<super::latency::Heard> {
+        let called = self.callback_at.filter(|_| self.playing)?;
+        let into = self.chunk_offset as f64 / self.device_rate.max(1.0);
+        // Without a report yet the stamp is the callback's time alone, and says so: a take it
+        // times is placed without the device timing, whatever the stream reports later. A stream
+        // marked lost that plays on keeps its last report, as the audio it times does.
+        let output_latency = self.shared.output_latency.last_report();
+        let lead = output_latency.unwrap_or_default().as_secs_f64() + into;
+        let at = super::latency::shift(called, lead)?;
+        let mut when = super::latency::Moment { at, clock: self.playback_clock.map(|p| p + into) };
+        // The next output frame: `read` frames into the waiting ones, which end at `next`. That may be
+        // in a later round of the loop than the frame.
+        let mut sample = self.next as f64 - (self.pending_len as f64 - self.read).max(0.0);
+        if let Some(l) = self.looped {
+            for _ in 0..self.rounds_ahead {
+                if sample < l.start as f64 {
+                    sample += l.len() as f64;
+                }
+            }
+        }
+        if self.countoff_unplayed() > 0 {
+            // The count-off plays first, with the transport standing at `heard_from`: that sample
+            // is heard once the rest of it has gone out.
+            let from = self.heard_from as f64;
+            let unrendered = self.countoff.map_or(0, |(c, elapsed)| c.length().saturating_sub(elapsed));
+            let left = (from - sample).max(0.0) + unrendered as f64;
+            when = when.shifted(left / (self.session.sample_rate.as_f64() * speed).max(1.0))?;
+            sample = from;
+        }
+        let round = self.looped.map(|l| l.len() as f64);
+        Some(super::latency::Heard { sample, when, speed, output_latency, round, compensation: 0 })
+    }
+
+    /// The delay compensation the next output frame was rendered with.
+    fn waiting_latency(&self) -> usize {
+        let (frames, latency) = self.former_latency;
+        if (self.read as usize) < frames { latency } else { self.pending_latency }
+    }
+
+    /// `heard` moved later by `latency`, the main mix's delay compensation its block was rendered
+    /// with ([`MixEngine::latency`], session samples; 0 with compensation off): the mix delays
+    /// every track to the slowest one, the aux returns to the slowest return, and adds the master
+    /// faders' inserts, so the sample at `heard.sample` reaches the output that much after the
+    /// frame `next_heard` timed. At the speed the callback renders, session samples go by at the
+    /// session rate times that speed.
+    fn compensated(&self, heard: super::latency::Heard, latency: usize) -> Option<super::latency::Heard> {
+        let seconds = latency as f64 / (self.session.sample_rate.as_f64() * heard.speed).max(1.0);
+        Some(super::latency::Heard { when: heard.when.shifted(seconds)?, compensation: latency, ..heard })
+    }
+
+    /// A record pass punched in while the transport was rendering, read by this callback together
+    /// with a jump (PlayFrom, Locate) that follows it: its record start was the frame due before
+    /// the jump, so that frame latches it now. After the jump `stamp_heard` would latch the first
+    /// frame of the new position. A pass started from stop keeps the first frame its pass renders
+    /// (the caller, `drain`, latches here only while rendering).
+    fn latch_record_before_jump(&mut self, speed: f64) {
+        // During a count-off the transport has not started: the take starts at the new place.
+        if self.record_begun.is_some()
+            && self.countoff_unplayed() == 0
+            && let Some(heard) = self.next_heard(speed).and_then(|h| self.compensated(h, self.waiting_latency()))
+            && let Some(n) = self.record_begun.take()
+        {
+            self.pending_record = Some((n, heard));
+            // The frame due before the jump goes on from the last fill; nothing after it does.
+            self.pending_beside = Some(super::latency::Beside { record: n, before: self.last_heard, after: None });
+        }
+    }
+
     /// Fill an interleaved device buffer.
     pub(crate) fn fill(&mut self, out: &mut [f32], channels: usize) {
         let channels = channels.max(1);
@@ -1177,7 +1501,12 @@ impl AudioState {
             record: running || (self.playing && begun),
             running,
             playing: self.playing,
+            counting: self.countoff.is_some(),
+            record_floor: self.record_floor,
+            rolled: self.played(),
             begun,
+            // Read after `begun`: a pass seen as begun has its own start.
+            start: if begun { self.midi.as_ref().and_then(|f| f.pass_start()) } else { self.midi_waiting },
             until: self.midi_stopped.unwrap_or(i64::MAX),
             stopped: self.midi_stopped.is_some(),
             pos: self.pos,
@@ -1204,7 +1533,7 @@ impl AudioState {
         // Loss is read before the end and retained while a publication waits.
         self.deferred_audition_loss |= self.shared.audition.take_lost();
         let audition_end = self.shared.audition.end();
-        self.drain();
+        self.drain(speed);
         if self.pending_publication.is_none() {
             let lost = std::mem::take(&mut self.deferred_audition_loss);
             self.take_auditions(audition_end, lost);
@@ -1224,10 +1553,18 @@ impl AudioState {
             // The rounds it still owes are those the first read of the queue left owed: a Play
             // or a new pass read with the end forgets them for what comes next, not for this, and
             // so for how far the take reached.
-            let pass = Pass { begun: pass.begun || std::mem::take(&mut self.midi_started), wraps: owed, reach, ..pass };
+            let pass = Pass {
+                begun: pass.begun || std::mem::take(&mut self.midi_started),
+                start: pass.start.or(self.midi_started_at),
+                wraps: owed,
+                reach,
+                ..pass
+            };
             let heard = self.capture_midi(callback, age_speed, pass);
             if let Some(feed) = &feed {
-                feed.capture_done(ended, heard, pass.pos);
+                // A pass whose transport had not started got no further than its start: the
+                // playhead still stands where an earlier playback left it.
+                feed.capture_done(ended, heard, pass.start.unwrap_or(pass.pos), pass.start.is_some());
             }
             // The pass is over: rounds it rendered but nobody heard are not in its take.
             self.midi_wraps = 0;
@@ -1235,10 +1572,17 @@ impl AudioState {
             drop(quiet);
         }
         self.midi_started = false;
+        // A pass read together with its Stop has not started: that still holds when its end is read
+        // by a later callback.
+        if self.playing || !self.recording {
+            self.midi_started_at = None;
+        }
         self.finish_publication_sync();
+        let next = self.next_heard(speed);
         // A command may have installed a session at another sample rate: the audio is rendered
         // at the rate that is there now, at the same speed.
         let step = self.step(speed);
+        self.counting_on = self.countoff_unplayed() as f64 >= (callback_frames as f64 * step).max(1.0);
         // At the session's own rate and normal speed frames go out as they were rendered. Else a
         // filter reads between them, up to `ahead` frames past the one that is played; also when another
         // speed has left the playhead between two frames.
@@ -1290,23 +1634,32 @@ impl AudioState {
                 m.loudness = self.unsent.loudness;
                 m.loudness_resets_done = self.unsent.loudness_resets_done;
             }
+            self.stamp_heard(next, self.waiting_latency());
             return;
         }
+        let first = main_first_channel(&self.session, channels);
         if !midi_live {
             self.drop_midi();
         }
+        // The compensation of the block this fill's first frame comes from.
+        let mut first_latency = None;
         for (i, frame) in out.chunks_mut(channels).enumerate() {
             self.render_ahead(step, ahead, callback_frames.saturating_sub(i + 1), monitoring);
+            first_latency.get_or_insert(self.waiting_latency());
             let sounding = self.playing || monitoring;
             if sounding {
                 self.line.aim(self.read, step, ahead);
                 self.read += step;
             }
-            write_frame(frame, channels, self.pending.len(), sounding, &self.fold, |c| self.line.sample(c));
+            // The output paths' channels wait behind the main mix's in the same line.
+            let nch = self.pending.len();
+            write_frame(frame, first..channels, nch, sounding, &self.fold, |c| self.line.sample(c), |c| self.line.sample(nch + c));
         }
         if self.playing {
             self.move_playhead();
+            self.publish_countoff();
         }
+        self.stamp_heard(next, first_latency.unwrap_or(self.pending_latency));
     }
 }
 
@@ -1351,10 +1704,21 @@ struct Pass {
     /// A pass was begun for the running transport when the callback started, or by one of its
     /// commands.
     begun: bool,
+    /// Where the transport will start for a pass begun from stop, while it has not started: when
+    /// the callback started, or for a pass that one of its commands began.
+    start: Option<Samples>,
     /// Entries stamped later than this are from after the transport stopped by itself.
     until: i64,
     /// The transport has stopped: the playhead stands where the pass ends.
     stopped: bool,
+    /// The transport is counting off: it stands at the start and nothing played is inside the pass.
+    counting: bool,
+    /// Where the transport starts after the count-off (`AudioState::record_floor`) at the start
+    /// of the callback: a counted Play read in it belongs to the next pass.
+    record_floor: Samples,
+    /// Frames played since the transport started after the count-off, at the start of the
+    /// callback ([`AudioState::played`]).
+    rolled: Samples,
     /// The playhead at the start of the callback.
     pos: Samples,
     looped: Option<Range>,
@@ -1399,19 +1763,39 @@ struct TakeWriter<'a> {
     playing: bool,
     /// A pass was begun for the running transport, as far as the callback saw.
     begun: bool,
+    /// A pass was begun from stop and the transport has not started for it yet, as far as the
+    /// callback saw: where it will start.
+    start: Option<Samples>,
     /// Entries stamped later than this are not part of it either (the transport stopped then).
     until: i64,
     /// The playhead stands where the pass ends.
     stopped: bool,
+    /// Where the transport starts after a count-off (`Samples::MIN`: none): what was played
+    /// before it, during the count-off, is written down just before it.
+    record_floor: Samples,
+    /// Frames played since the transport started after the count-off, at the
+    /// start of this callback.
+    rolled: Samples,
+    /// The count-off is still running.
+    counting: bool,
 }
 
 impl TakeWriter<'_> {
+    /// Where the transport will start for a pass begun from stop, while it has not started yet.
+    /// Asked for every entry, as the pass may be begun while the queue is being read.
+    fn waiting(&self) -> Option<Samples> {
+        self.start.or_else(|| if self.feed.begin_pending() { self.feed.pass_start() } else { None })
+    }
+
     /// Whether an entry stamped `stamp` is part of the take: not from before the pass began, nor
     /// from after it was ended. The end is asked for every entry: a Stop may come while the
     /// queue is being read.
     fn within(&self, stamp: i64) -> bool {
         // Whether a pass was begun first, then when: the time is stored before the pass counts
         // as begun, so a pass seen as begun here has its own start time.
+        if self.waiting().is_some() {
+            return stamp >= self.feed.record_from() && stamp <= self.feed.record_until();
+        }
         let on = self.running || (self.playing && (self.begun || self.feed.begin_pending()));
         on && stamp >= self.feed.record_from() && stamp <= self.until.min(self.feed.record_until())
     }
@@ -1419,7 +1803,7 @@ impl TakeWriter<'_> {
     /// Write down the event `e`, stamped `stamp`, that arrived `age` session frames ago.
     fn event(&mut self, stamp: i64, age: i64, e: &LiveMidi) {
         if self.within(stamp) {
-            let at = self.at(age);
+            let at = self.placed(age);
             self.feed.record(at, e);
         }
     }
@@ -1428,9 +1812,40 @@ impl TakeWriter<'_> {
     /// ago.
     fn lost(&mut self, stamp: i64, age: i64, bits: u64) {
         if self.within(stamp) {
-            let at = self.at(age);
+            let at = self.placed(age);
             self.feed.record_lost(at, bits);
         }
+    }
+
+    /// [`Self::at`] for an entry played during a count-off, or heard before the transport
+    /// started after one: such an entry goes just before where the transport starts, outside
+    /// the pass and in arrival order, so the take keeps only a note still held at the start.
+    /// Whether it was heard before the start is told by the frames played since (`rolled`),
+    /// not by the playhead: once the loop has gone round, what is heard before the loop start is
+    /// the end of the round before, unless the loop went round before the player heard the
+    /// transport start at all.
+    ///
+    /// Only while nothing is written at or after the start yet: a callback that runs late finds
+    /// its events older than they are, and a release heard after its key would otherwise go
+    /// before it. Once the take has an entry from the start on, [`Self::at`] keeps the order.
+    fn placed(&mut self, age: i64) -> Samples {
+        if self.counting || (self.reach < self.record_floor && self.heard_before_roll(age)) {
+            return self.record_floor.saturating_sub(1);
+        }
+        self.at(age)
+    }
+
+    /// Whether the player, `age` session frames ago, still heard the count-off: longer ago than
+    /// the transport has rolled, less the output latency, short of the playhead itself (as
+    /// [`Self::heard_at`] counts it).
+    fn heard_before_roll(&self, age: i64) -> bool {
+        self.rolled.saturating_sub(age.max(0)).saturating_sub(self.lag).min(self.rolled.saturating_sub(1)) < 0
+    }
+
+    /// The position the player was hearing `age` session frames ago, before any clamping: the
+    /// playhead less the age and less the output latency, short of the playhead itself.
+    fn heard_at(&self, age: i64) -> Samples {
+        self.pos.saturating_sub(age.max(0)).saturating_sub(self.lag).min(self.pos.saturating_sub(1))
     }
 
     /// The timeline position the player was hearing `age` session frames ago: the playhead less
@@ -1460,8 +1875,14 @@ impl TakeWriter<'_> {
     /// would place them all that much early, before what the callback ahead of it placed last.
     /// An entry is never placed before the one written ahead of it, in the same round of the
     /// pass, so the take keeps the order things were played in.
+    ///
+    /// What is played after Record and before the audio thread has started the transport goes to
+    /// where it will start.
     fn at(&mut self, age: i64) -> Samples {
-        let at = self.pos.saturating_sub(age.max(0)).saturating_sub(self.lag).min(self.pos.saturating_sub(1));
+        if let Some(start) = self.waiting() {
+            return start;
+        }
+        let at = self.heard_at(age);
         let Some(l) = self.looped else {
             let at = at.max(self.floor).max(self.reach);
             // A pass that is being ended stops at the playhead, and its range ends there: what
@@ -1509,6 +1930,9 @@ impl TakeWriter<'_> {
     /// read, when the output latency was shorter (it grows when the transport speed goes back
     /// up from half speed), may be later than the heard playhead now.
     fn heard(&self) -> Samples {
+        if let Some(start) = self.waiting() {
+            return start;
+        }
         let at = self.pos.saturating_sub(self.lag);
         let heard = match self.looped.map(|l| (l, self.rounds_back(at, l))) {
             Some((l, back)) if back > 0 => at.saturating_add(i64::from(back).saturating_mul(l.len().max(1))).max(l.start),
@@ -1529,6 +1953,10 @@ impl TakeWriter<'_> {
     /// written in. Returns the rounds still owed: the render went round, the player has not
     /// heard it yet, and what arrives meanwhile still belongs to the round before.
     fn flush(&mut self) -> u8 {
+        // Rounds from before a pass whose transport has not started are not its own.
+        if self.waiting().is_some() {
+            return 0;
+        }
         let owed = self.looped.map_or(0, |l| self.rounds_back(self.pos.saturating_sub(self.lag), l));
         if self.wraps > owed {
             self.reach = Samples::MIN;
@@ -1539,34 +1967,51 @@ impl TakeWriter<'_> {
     }
 }
 
-/// Write one device frame from `nch` rendered channels: fold surround to stereo (a mono device
-/// averages the two sides), or copy the channels straight through. `sample(c)` is channel `c`.
-fn write_frame(frame: &mut [f32], channels: usize, nch: usize, sounding: bool, fold: &[(f32, f32)], sample: impl Fn(usize) -> f32) {
-    if channels < nch {
+/// Write one device frame from `nch` rendered main-mix channels placed from device channel
+/// `main_range.start`: fold surround to stereo when `main_range` is narrower (a mono device
+/// averages the two sides), or copy the channels straight through. `sample(c)` is main channel
+/// `c`; `physical(c)`, the named output paths' signal on device channel `c`, is added to every
+/// channel.
+fn write_frame(
+    frame: &mut [f32],
+    main_range: std::ops::Range<usize>,
+    nch: usize,
+    sounding: bool,
+    fold: &[(f32, f32)],
+    sample: impl Fn(usize) -> f32,
+    physical: impl Fn(usize) -> f32,
+) {
+    if !sounding {
+        frame.fill(0.0);
+        return;
+    }
+    let first = main_range.start;
+    let channels = main_range.len();
+    if channels > 0 && channels < nch {
         // Fold surround to stereo first; a mono device averages the two sides.
         let (mut l, mut r) = (0.0f32, 0.0f32);
-        if sounding {
-            if nch == 2 {
-                (l, r) = (sample(0), sample(1));
-            } else {
-                for (c, (gl, gr)) in fold.iter().enumerate().take(nch) {
-                    let v = sample(c);
-                    l += v * gl;
-                    r += v * gr;
-                }
+        if nch == 2 {
+            (l, r) = (sample(0), sample(1));
+        } else {
+            for (c, (gl, gr)) in fold.iter().enumerate().take(nch) {
+                let v = sample(c);
+                l += v * gl;
+                r += v * gr;
             }
         }
         for (c, o) in frame.iter_mut().enumerate() {
-            *o = match c {
-                0 if channels == 1 => out_sample(0.5 * l + 0.5 * r),
-                0 => out_sample(l),
-                1 => out_sample(r),
+            let main = match c.checked_sub(first) {
+                Some(0) if channels == 1 => 0.5 * l + 0.5 * r,
+                Some(0) => l,
+                Some(1) => r,
                 _ => 0.0,
             };
+            *o = out_sample(main + physical(c));
         }
     } else {
         for (c, o) in frame.iter_mut().enumerate() {
-            *o = if c < nch.max(1) && sounding { out_sample(sample(c)) } else { 0.0 };
+            let main = c.checked_sub(first).filter(|&index| channels > 0 && index < nch).map_or(0.0, &sample);
+            *o = out_sample(main + physical(c));
         }
     }
 }

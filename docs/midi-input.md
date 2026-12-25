@@ -70,8 +70,24 @@ the track's instrument, with the transport stopped or running.
 
 ## 4. Record
 
-Record-enable one or more MIDI or instrument tracks and record as usual (**Record**, then
-**Play**). No audio input is needed for a pass that records MIDI only.
+Record-enable one or more MIDI or instrument tracks and record as usual: **Record** arms the
+transport (Record Ready: the button flashes and nothing moves), then **Play** or Space starts the
+pass; Record again or Stop disarms. F12 or Cmd+Space (Ctrl+Space on Windows and Linux) record at
+once. No audio input is needed for a pass that records MIDI only.
+
+With **Count Off** on (Transport window MIDI controls, or Options › Count Off), the pass counts off
+first: it waits the bars Setup › Click/Countoff sets (`countoff_bars`, 2 by default) in the meter
+and at the tempo where the pass starts, with the counter standing at the start point. You hear the
+count-off when Options › Click is on; with the click off it still waits, silently, and the status
+line says so. The transport starts on the sample the count-off ends: recording starts there, or,
+with a selected punch range and pre-roll on, the pre-roll plays first and recording starts at the
+punch-in point. What you play during the count-off is heard but not recorded, except a key still
+held when recording starts: it is recorded from the start point, as after a pre-roll. Stop during
+the count-off records nothing. Record pressed again during the count-off punches out of the pass
+before it starts: it records nothing either, but the count-off and playback go on, out of record.
+A new session counts off only for record passes, so Play starts at once; turn
+`countoff_only_record` off in Setup › Click/Countoff to count off Play too. A session saved
+without that setting keeps counting off Play.
 
 When the pass stops, each track that was record-enabled and active when it started gets a MIDI
 clip with what its input received: notes with their velocities, controllers, pitch bend, aftertouch and
@@ -82,13 +98,17 @@ stopped before its end (Stop, or Record pressed again) replaces only up to the s
 it stay, and a key held at the stop ends there. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
 from the start of the range.
-One **Undo** removes the take.
+One **Undo** removes the take. To throw a take away while it records, press **Cmd+.** (**Ctrl+.**
+on Windows and Linux): the transport stops and nothing is kept, in loop record every pass of it.
+With **Options › Destructive Record** on, the key is refused: recording goes on, the status bar
+says why, and the take is kept when you stop.
 
 Each event goes where the player heard the music when it arrived. The audio engine renders ahead of
 what comes out of the speakers by the output latency the audio driver reports with each buffer (the
 buffer plus the device's own output delay), and that is taken off, so a take played in time with
 the click lands on the beat at any buffer size. A key played before the first sound of a pass from
-stop goes to the start of the pass; in loop recording, a key heard just before the loop went round
+stop goes to the start of the pass, also when it is pressed after **Record** while the audio engine is
+still starting or the audio input is still being opened; in loop recording, a key heard just before the loop went round
 belongs to that round. Without a reported output latency, the position the engine was rendering is
 used. That includes WASAPI on Windows: the figure it gives (through cpal) counts the stream latency
 twice and was not the same from one launch to the next, so it is not taken, and MIDI recorded over

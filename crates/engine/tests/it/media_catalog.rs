@@ -6,6 +6,7 @@ use craft_media::mxf::{OpAtomPcm, PackageIds, write_opatom_pcm};
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use soundcraft_engine::autosave::{self, Autosaver, PlanKept};
+use soundcraft_engine::file_access::{AutomationRoots, confine};
 use soundcraft_engine::io::{self, Recording, Take};
 use soundcraft_engine::managed::Refresh;
 use soundcraft_model::{Source, TrackId};
@@ -370,7 +371,19 @@ fn recorded(e: &Engine, dir: &Path, rate: u32, parts: &[&[f32]]) -> (Recording, 
         (track, path)
     });
     let files = files.collect();
-    (Recording { start: 120, pass: None, punch: None, rate, takes: vec![Take { track, path: first, channels: 1 }] }, files)
+    (
+        Recording {
+            start: 120,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate,
+            takes: vec![Take { track, path: first, channels: 1 }],
+            new_playlists: false,
+        },
+        files,
+    )
 }
 
 fn ramp(from: usize, frames: usize) -> Vec<f32> {
@@ -435,6 +448,87 @@ fn a_take_its_media_folder_refuses_is_kept_with_the_session() {
     let mut e = engine(&dir, &[]);
     assert_eq!(run(&mut e, "session.open", json!({"path": session}))["missing"], json!([]));
     assert_eq!(render(&e), expected);
+}
+
+/// A take whose only header is the one it started with, of 0 frames, because the take writer hit a bug within its first
+/// second: Stop brings it up to date, and the take plays from its Media Folder like any other.
+#[test]
+fn a_take_with_only_its_first_header_is_published_at_stop() {
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, "Stage");
+    let (mut e, _) = recording_into(&dir, &media);
+    let (plan, files) = recorded(&e, &dir, 48_000, &[&ramp(0, 1000)]);
+    let mut bytes = fs::read(&files[0].1).unwrap();
+    let first = io::take_header(&files[0].1, 48_000, 1, 0).unwrap();
+    bytes[..first.len()].copy_from_slice(&first);
+    fs::write(&files[0].1, bytes).unwrap();
+    assert_eq!(io::finish_recording(&mut e, &plan, files).clips.len(), 1);
+    let src = &e.session().sources[0];
+    assert_eq!((location(src).unwrap().parent(), src.frames), (Some(media.as_path()), 1000));
+    assert!(recordings(&media).iter().all(|name| !name.starts_with('.')), "{:?}", recordings(&media));
+}
+
+/// A take that can't be read back, here because an agent may read another folder only, is reported once, though it has
+/// another name in its Media Folder by the time it is placed.
+#[test]
+fn a_take_that_cant_be_read_in_its_media_folder_is_reported_once() {
+    let (_tmp, dir) = scratch();
+    let (media, readable) = (folder(&dir, "Stage"), folder(&dir, "Agent"));
+    let (mut e, _) = recording_into(&dir, &media);
+    let (plan, files) = recorded(&e, &dir, 48_000, &[&ramp(0, 1000)]);
+    let roots = AutomationRoots::new(&[&readable], &[]).unwrap();
+    let placed = confine(roots.as_ref(), || io::finish_recording(&mut e, &plan, files));
+    assert_eq!((placed.clips.len(), placed.load_errors.len()), (0, 1), "{placed:?}");
+    assert!(recordings(&media).iter().all(|name| !name.starts_with('.')), "{:?}", recordings(&media));
+}
+
+/// The numbered takes of a loop recorded into a Media Folder are recordings of their own there: the
+/// session never copies them, and finds them again after they move. Where the folder refuses the
+/// take, they are kept with the session instead.
+#[test]
+fn loop_takes_recorded_into_a_media_folder_stay_there() {
+    for refused in [false, true] {
+        let (_tmp, dir) = scratch();
+        let (media, archive) = (folder(&dir, "Stage"), folder(&dir, "Archive"));
+        let (mut e, track) = recording_into(&dir, &media);
+        // Two passes and most of a third, the second one across both of the take's files.
+        let (plan, files) = recorded(&e, &dir, 48_000, &[&ramp(0, 1000), &ramp(1000, 1200)]);
+        let plan = Recording { pass: Some(800), new_playlists: true, ..plan };
+        if refused {
+            for (_, path) in &files {
+                let mut bytes = fs::read(path).unwrap();
+                bytes.push(0);
+                fs::write(path, bytes).unwrap();
+            }
+        }
+        let placed = io::place_recording(&mut e, &plan, files);
+        assert_eq!((placed.loop_takes, placed.load_errors.len(), placed.write_errors.len()), (3, 0, 0));
+        let sources = e.session().sources.clone();
+        assert_eq!(sources.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["Boom 1.5_01-01", "Boom 1.5_01-02", "Boom 1.5_01-03"]);
+        let playlists: Vec<_> = e.session().track(track).unwrap().playlists.iter().map(|p| p.clips[0].name.clone()).collect();
+        assert_eq!(playlists, ["Boom 1.5_01-03", "Boom 1.5_01-01", "Boom 1.5_01-02"]);
+        for (src, audio) in sources.iter().zip([ramp(0, 800), ramp(800, 800), ramp(1600, 600)]) {
+            assert_eq!(e.session().pool.get(src.id).unwrap().buffer.channels[0], audio, "{}", src.name);
+            assert_eq!((Path::new(&src.path).parent() == Some(media.as_path()), src.media_identity.is_some()), (!refused, !refused));
+        }
+        let expected = render(&e);
+        let session = dir.join("mix.scraft");
+        run(&mut e, "session.save", json!({"path": session}));
+        assert_eq!(dir.join("Audio Files").exists(), refused, "the session holds the takes only when the folder doesn't");
+        if refused {
+            fs::remove_dir_all(&media).unwrap();
+        } else {
+            for src in &sources {
+                fs::rename(&src.path, archive.join(Path::new(&src.path).file_name().unwrap())).unwrap();
+            }
+        }
+        let mut e = engine(&dir, &if refused { vec![] } else { vec![&media, &archive] });
+        if !refused {
+            run(&mut e, "media.refresh", json!({}));
+        }
+        assert_eq!(run(&mut e, "session.open", json!({"path": session}))["missing"], json!([]), "refused: {refused}");
+        assert_eq!(render(&e), expected, "refused: {refused}");
+    }
 }
 
 /// A crash while recording into a Media Folder, or as the take was being placed.

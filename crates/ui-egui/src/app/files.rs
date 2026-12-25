@@ -27,6 +27,10 @@ impl SoundApp {
         self.ops.forget_offset_drag();
         // A plan kept from a Stop that couldn't read a take is the old session's.
         self.take_plan = None;
+        self.take_unread = false;
+        self.take_notice = None;
+        self.take_just_ended = false;
+        self.take_unsaved = false;
         self.file_drops.forget_times();
         #[cfg(any(unix, windows))]
         {
@@ -46,12 +50,14 @@ impl SoundApp {
         self.engine.is_dirty() || !self.editor_states.is_empty() || !self.editor_instrument_params.is_empty()
     }
 
-    /// Every two minutes, copy a modified session to the autosave folder (not while recording).
+    /// Every two minutes, copy a modified session, or one with a take waiting to be placed, to the
+    /// autosave folder (not while recording).
     /// Timed by the wall clock: egui's stands still while the window is hidden.
     pub(crate) fn autosave(&mut self) {
         let Some(dir) = self.autosave_dir.clone() else { return };
         let last = *self.last_autosave.get_or_insert_with(std::time::Instant::now);
-        if last.elapsed().as_secs() < 120 || !self.has_unsaved_changes() || self.engine.transport.recording {
+        // A take plan waiting for recovery is written again too, in case its last write failed.
+        if last.elapsed().as_secs() < 120 || (!self.has_unsaved_changes() && self.take_plan.is_none()) || self.engine.transport.recording {
             return;
         }
         self.last_autosave = Some(std::time::Instant::now());
@@ -61,11 +67,18 @@ impl SoundApp {
         self.queue_autosave(dir);
     }
 
+    /// The status, while it shows Stop's notice of a take it couldn't read and that the autosave
+    /// failed: another failure has nothing to add to it.
+    fn failed_autosave_said(&self) -> Option<String> {
+        (self.take_unsaved && self.take_notice_shown()).then(|| self.ui.status.clone())
+    }
+
     /// Autosave a modified session within a second of every change, also while recording. The
     /// plugins' own state reaches the session every two minutes (`autosave`).
     pub(super) fn autosave_changes(&mut self) {
         if let Some(e) = self.autosaver.as_ref().and_then(soundcraft_engine::autosave::Autosaver::failure) {
-            self.ui.status = crate::localized_format!("Autosave failed: {e}", e = e);
+            self.ui.status = self.failed_autosave_said().unwrap_or_else(|| self.autosave_failure_status(e));
+            self.take_unsaved |= self.take_plan.is_some();
         }
         if self.autosave_dir.is_none() || self.engine.revision == self.autosaved_rev {
             return;
@@ -79,27 +92,71 @@ impl SoundApp {
         }
     }
 
+    /// Write what a Stop the user asked for left, and wait for it: the autosave of the pass holds
+    /// its plan with no Stop's mark, and a crash before the next write would recover the take as
+    /// one cut off. With nothing to keep, the folder goes. A disk that stalls is waited on only so
+    /// long, as for a take waiting to be placed (`save_waiting_take_plan`), which is written there.
+    pub(super) fn autosave_after_stop(&mut self) {
+        let Some(root) = self.autosave_dir.clone() else { return };
+        if self.engine.is_dirty() || self.take_plan.is_some() {
+            self.queue_autosave(root);
+        } else {
+            self.autosaved_rev = self.engine.revision;
+            self.release_autosave(false);
+        }
+        let limit = super::playback::WAITING_TAKE_SAVE_LIMIT;
+        if let Some(Err(e)) = self.autosaver.as_ref().map(|w| w.flush_within(limit)) {
+            self.ui.status = crate::localized_format!("{status} Autosave failed: {e}", status = self.ui.status, e = e);
+        }
+    }
+
     /// Hand the session to the autosaver for its folder under `root`.
     pub(super) fn queue_autosave(&mut self, root: std::path::PathBuf) {
         self.autosaved_rev = self.engine.revision;
         let w = self.autosaver.get_or_insert_with(|| soundcraft_engine::autosave::Autosaver::new(root));
-        w.write(self.engine.session_arc(), self.engine.path.clone(), self.take_plan.clone());
+        let stopped = self.take_plan_stopped && !self.engine.transport.recording;
+        w.write_plan(self.engine.session_arc(), self.engine.path.clone(), self.take_plan.clone(), stopped);
     }
 
-    /// Write the session to its own folder under `root` and wait for it; false when that failed.
-    fn autosave_to(&mut self, root: &std::path::Path) -> bool {
+    /// Write the session to its own folder under `root` and wait for it, for ever without a `limit`;
+    /// false when that failed, or took longer than the limit (the write goes on in the background,
+    /// and the take plan counts as not saved until a later write says it is).
+    /// A failed write leaves the revision unwritten, so the next frame's autosave tries it again.
+    fn autosave_to(&mut self, root: &std::path::Path, limit: Option<std::time::Duration>) -> bool {
         self.queue_autosave(root.to_path_buf());
         let Some(w) = &self.autosaver else { return false };
-        let written = w.flush();
+        let written = limit.map_or_else(|| w.flush(), |limit| w.flush_within(limit));
+        self.take_unsaved = written.is_err() && self.take_plan.is_some();
         if let Err(e) = &written {
-            self.ui.status = crate::localized_format!("Autosave failed: {e}", e = e);
+            self.autosaved_rev = 0;
+            self.ui.status = self.autosave_failure_status(e);
         }
         written.is_ok()
     }
 
+    /// The status for an autosave that failed with `e`. While a take waits to be placed, its plan is
+    /// what the autosave holds: the status says to fix it before quitting, as Stop did.
+    fn autosave_failure_status(&self, e: impl std::fmt::Display) -> String {
+        let failed = crate::localized_format!("Autosave failed: {e}", e = e);
+        // (while it still records, Stop places the take without the autosave)
+        if self.take_plan.is_none() || self.engine.transport.recording {
+            return failed;
+        }
+        let fix = crate::localization::text(
+            "Its place in the session couldn't be autosaved: fix that before you quit SoundCraft, or the take can't be recovered.",
+        );
+        format!("{fix} {failed}")
+    }
+
     /// Autosave now, if the app has an autosave folder.
-    fn write_autosave(&mut self) -> bool {
-        self.autosave_dir.clone().is_some_and(|root| self.autosave_to(&root))
+    pub(super) fn write_autosave(&mut self) -> bool {
+        self.autosave_dir.clone().is_some_and(|root| self.autosave_to(&root, None))
+    }
+
+    /// [`Self::write_autosave`], giving up after `limit`: for a window that must keep answering
+    /// while a disk that stalls instead of failing is waited on.
+    pub(super) fn write_autosave_within(&mut self, limit: std::time::Duration) -> bool {
+        self.autosave_dir.clone().is_some_and(|root| self.autosave_to(&root, Some(limit)))
     }
 
     /// With no autosave folder nothing can keep the plan of a take waiting to be placed, and no
@@ -147,16 +204,26 @@ impl SoundApp {
         }
     }
 
+    /// SoundCraft's Quit, from the command or the control channel: the window closes without
+    /// asking. A take still recording or in its punch tail then is noted, so it stays (see
+    /// `close_autosave`) even when its tail ends before the window closes.
+    pub(crate) fn request_quit(&mut self) {
+        self.take_at_quit |= self.engine.transport.recording || self.take_tail.is_some();
+        self.quit_requested = true;
+    }
+
     /// Done with the open session. Unsaved changes stay in its autosave folder for the next
-    /// launch, unless the user quit with SoundCraft's Quit; a take still recording is finished
-    /// and always stays. The plan of a take Stop couldn't read always stays too, Quit or not:
-    /// without it nothing knows where to place the take. (With no autosave folder nothing stays:
-    /// Stop and a session switch drop that plan, [`Self::drop_plan_without_autosave`].)
+    /// launch, unless the user quit with SoundCraft's Quit; a take still recording, or still
+    /// taking in its punch tail (when Quit was asked for, or now), is finished and always stays.
+    /// The plan of a take Stop couldn't read always stays too, Quit or not: without it nothing
+    /// knows where to place the take. (With no autosave folder nothing stays: Stop and a session
+    /// switch drop that plan, [`Self::drop_plan_without_autosave`].)
     pub fn close_autosave(&mut self) {
-        let recording = self.engine.transport.recording;
-        if recording {
+        let recording = self.take_at_quit || self.engine.transport.recording || self.take_tail.is_some();
+        if self.engine.transport.recording {
             self.stop_play_unasked();
         }
+        self.settle_take_tail();
         let keep = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !self.quit_requested));
         if keep {
             self.capture_plugin_states();
@@ -194,6 +261,7 @@ impl SoundApp {
             self.offer_again(left);
             return;
         }
+        self.settle_take_tail();
         let Ok((mut keep_current, take_note)) = self.preserve_unplaced_take() else {
             self.offer_again(left);
             return;
@@ -260,6 +328,10 @@ impl SoundApp {
                     status = format!("{status} {note}");
                 }
                 self.ui.status = status;
+                // A take of the recording that was cut off may be held over an edit-locked clip.
+                if self.dialogs.open_place_takes(&self.engine) {
+                    self.ui.status = format!("{} {}", self.ui.status, super::playback::held_takes_status(&self.engine.locked_takes));
+                }
             }
             Err(e) => {
                 let mut status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e);
@@ -340,7 +412,16 @@ mod tests {
         std::fs::write(&blocked, b"x").unwrap();
         let mut app = edited(&blocked);
         let take = io::Take { track: app.engine.session().tracks[0].id, path: "Vox_01.wav".into(), channels: 1 };
-        app.take_plan = Some(io::Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![take] });
+        app.take_plan = Some(io::Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![take],
+            new_playlists: false,
+        });
         app.recover(&left[0]);
         assert!(app.take_plan.is_some(), "{}", app.ui.status);
         assert_eq!(app.leftovers, left);

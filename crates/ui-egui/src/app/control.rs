@@ -134,8 +134,15 @@ impl SoundApp {
             "ui": self.ui,
             "window_size": [size.x, size.y],
             "playing": self.is_playing(),
+            "recording": self.engine.transport.recording,
+            "record_ready": self.record_ready(),
+            // The Record buttons: lit while recording, flashing in Record Ready.
+            "record_button": if self.engine.transport.recording { "lit" } else if self.record_ready() { "flashing" } else { "off" },
             "position": self.position(),
+            // Count Off: the bar being counted and how many, while the transport waits for them.
+            "countoff": self.countoff_progress().map(|(bar, bars)| json!({"bar": bar, "bars": bars, "left": self.countoff_left()})),
             "dialog": self.dialogs.open_name(),
+            "opening": self.opening.inspect(),
             "frame_ms": self.frame_ms,
             "audio_device": self.player.as_ref().map(|p| p.device_name.clone()),
             "midi_inputs": self.midi_inputs.as_ref().map(|m| m.ports().iter().map(|p| json!({"name": p.name, "enabled": p.enabled, "open": p.open})).collect::<Vec<_>>()),
