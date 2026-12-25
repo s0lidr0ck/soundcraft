@@ -115,6 +115,7 @@ impl SoundApp {
         // A manual value entered while stopped is the static fader level. Once playback starts,
         // Read automation takes control again.
         self.stopped_volume_overrides.clear();
+        self.stopped_send_overrides.clear();
         // Started over while playing (Play Edit, Half-Speed): the pass leaves the playhead's place
         // as at a locate.
         if self.engine.transport.playing {
@@ -138,6 +139,8 @@ impl SoundApp {
         // The loop as the audio engine takes it: a range too short to loop is played once.
         self.play_loop = looped.filter(|l| soundcraft_playback::loops(*l));
         self.engine.transport.playing = true;
+        // Playing is acting on what the status line said about the audio devices: MIDI news may replace it again.
+        self.audio_problem = None;
         self.engine.transport.position = from;
         self.last_write_at = i64::MIN;
         self.write_start = from;
@@ -311,6 +314,9 @@ impl SoundApp {
         }
         let already_playing = self.is_playing();
         self.engine.transport.recording = true;
+        // A pass started: an audio device problem said before it no longer holds the status line,
+        // so a MIDI device lost during this pass is said.
+        self.audio_problem = None;
         self.record_selection = Some(self.engine.session().edit.selection);
         // A selection kept from an earlier pass that was punched out on the fly is not this one's.
         self.selection_cued = false;
@@ -853,6 +859,17 @@ impl SoundApp {
             Some(Gesture::SendFader { track, slot }) => Some((*track, *slot)),
             _ => None,
         };
+        // A group rides as one: the members the held control's moves carry along are held with it.
+        let members = |t: Option<TrackId>, send| {
+            t.map_or_else(Vec::new, |t| crate::mix_window::carried_members(self, t, send).map(|m| m.id).collect::<Vec<_>>())
+        };
+        let fader_group = members(fader_track, None);
+        let send_group = members(send_fader.map(|(t, _)| t), send_fader.map(|(_, slot)| slot));
+        // One that stopped following (left the group, set to Read, its send replaced) needs a new move to follow again.
+        if fader_track.is_some() || send_fader.is_some() {
+            let send_lead = send_fader.map(|(t, _)| t);
+            self.carried.retain(|t, _| fader_group.contains(t) || send_group.contains(t) || send_lead == Some(*t));
+        }
         let writes = |m: M, touched_now: bool, touched: bool| match m {
             M::Write => true,
             M::Touch => touched_now,
@@ -862,13 +879,14 @@ impl SoundApp {
         let mut points = Vec::new();
         for t in &self.engine.session().tracks {
             let m = t.mixer.automation_mode;
-            if writes(m, dragging && fader_track == Some(t.id), self.touched.contains(&t.id)) {
+            if writes(m, dragging && (fader_track == Some(t.id) || fader_group.contains(&t.id)), self.touched.contains(&t.id)) {
                 points.push((t.id, "volume".to_string(), t.mixer.volume_db, m));
                 self.touched.insert(t.id);
             }
             for (slot, s) in t.mixer.sends.iter().enumerate() {
                 let Some(s) = s else { continue };
-                if writes(m, dragging && send_fader == Some((t.id, slot)), self.touched_sends.contains(&(t.id, slot))) {
+                let held = send_fader.is_some_and(|(track, held)| held == slot && (track == t.id || send_group.contains(&t.id)));
+                if writes(m, dragging && held, self.touched_sends.contains(&(t.id, slot))) {
                     points.push((t.id, send_lane(slot), s.level_db, m));
                     self.touched_sends.insert((t.id, slot));
                 }
@@ -1649,6 +1667,20 @@ fn send_lane(slot: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Play and a record pass that starts act on what the status line said about the audio
+    /// devices: neither writes a line of its own, and the hold on MIDI news ends with them.
+    #[test]
+    fn play_and_record_end_the_hold_of_an_audio_device_problem() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.say_audio_problem("Audio input: the input is unavailable".into(), false);
+        app.start_play(0, None, None);
+        assert!(app.audio_problem.is_none(), "Play");
+        app.stop_play();
+        app.say_audio_problem("Audio input: the input is unavailable".into(), false);
+        app.begin_recording(Vec::new(), None);
+        assert!(app.audio_problem.is_none(), "Record");
+    }
 
     /// The Model 12 at 1 kHz, 100 frames a block, 12 channels: In 1 exact zeros (unused, as the
     /// Model 12 delivers them), In 3 a noise floor, In 5 `in5`.

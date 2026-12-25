@@ -56,6 +56,7 @@ impl SoundApp {
             recorder_failed: false,
             stop_note: Vec::new(),
             output_wait_said: false,
+            audio_problem: None,
             presses_after_panels: Vec::new(),
             before_first_frame: true,
             signal: Default::default(),
@@ -100,7 +101,9 @@ impl SoundApp {
             main_meter: MeterDisplay::default(),
             meter_snapshot: soundcraft_playback::MeterSnapshot::default(),
             gesture: None,
-            stopped_volume_overrides: HashSet::new(),
+            stopped_volume_overrides: Default::default(),
+            stopped_send_overrides: Default::default(),
+            carried: std::collections::HashMap::new(),
             edit_layout: edit_window::EditLayout::default(),
             midi: midi_editor::MidiEditorState::default(),
             ops: ops_windows::OpsState::default(),
@@ -180,7 +183,7 @@ impl SoundApp {
             bounce_close_decided: false,
             arrange_request: false,
             write_start: 0,
-            touched: std::collections::HashSet::new(),
+            touched: HashSet::new(),
             keep_merge: false,
             touched_sends: std::collections::HashSet::new(),
             last_write_at: i64::MIN,
@@ -262,6 +265,7 @@ impl SoundApp {
     /// in the session it is given.
     pub fn set_player(&mut self, player: Option<Player>) {
         self.retire_player();
+        self.audio_problem = None;
         self.player = None;
         if let Some(player) = player {
             audio::install_live_plugins(&mut self.engine, &player);
