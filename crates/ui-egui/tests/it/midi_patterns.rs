@@ -427,3 +427,19 @@ fn switching_while_playing_leaves_playback_alone() {
         }
     }
 }
+
+/// Alt+Up and Alt+Down follow the shortcuts the person set: moved to other keys, or given to another command, they no
+/// longer switch the pattern from a focused step or fret.
+#[test]
+fn pattern_keys_follow_the_shortcuts_the_person_set() {
+    for (command, keys) in [("midi.pattern_next", json!("Cmd+K")), ("midi.pattern_next", json!(null)), ("window.shortcuts", json!("Alt+Down"))] {
+        for (view, cell) in [("step_grid", STEP), ("fretboard", FRET)] {
+            let (mut h, ids) = harness(view);
+            grid_cell(&h, cell).click();
+            h.run_steps(3);
+            h.state_mut().run("ui.shortcut", json!({"command": command, "shortcut": keys})).unwrap();
+            press_with(&mut h, Key::ArrowDown, Modifiers::ALT);
+            assert_eq!(edited(&h), Some(ids[0]), "{command} on {keys}, {view}");
+        }
+    }
+}

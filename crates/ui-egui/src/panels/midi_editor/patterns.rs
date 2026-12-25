@@ -641,23 +641,28 @@ pub(super) fn keys(app: &mut SoundApp, ui: &Ui, editor: Rect) {
     if !here || !crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused() {
         return;
     }
-    let mut step = None;
-    ui.input_mut(|i| {
-        i.events.retain(|e| match e {
-            Event::Key { key: key @ (Key::ArrowUp | Key::ArrowDown), pressed: true, repeat, modifiers, .. } if *modifiers == egui::Modifiers::ALT => {
-                if !repeat {
-                    step = Some(*key);
+    let mac = ctx.os().is_mac();
+    let mut id = None;
+    for (key, command) in [(Key::ArrowUp, "midi.pattern_previous"), (Key::ArrowDown, "midi.pattern_next")] {
+        // Keys the person moved or gave to another command are not these any more.
+        if !crate::keymap::keeps_default(command)
+            || ui.input(|i| crate::shortcuts::pressed_for_itself(i, key, mac, |m| m == egui::Modifiers::ALT)).is_none()
+        {
+            continue;
+        }
+        ui.input_mut(|i| {
+            i.events.retain(|e| match e {
+                Event::Key { key: pressed, pressed: true, repeat, modifiers, .. } if *pressed == key && *modifiers == egui::Modifiers::ALT => {
+                    if !repeat {
+                        id = Some(command);
+                    }
+                    false
                 }
-                false
-            }
-            _ => true,
+                _ => true,
+            });
         });
-    });
-    let id = match step {
-        Some(Key::ArrowUp) => "midi.pattern_previous",
-        Some(_) => "midi.pattern_next",
-        None => return,
-    };
+    }
+    let Some(id) = id else { return };
     if let Err(e) = app.run_quietly(id, json!({})) {
         announce(app, crate::localization::error_text(&e));
     }

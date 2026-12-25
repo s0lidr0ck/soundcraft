@@ -10,6 +10,7 @@ pub(crate) use fretboard::has_keyboard as fret_has_keyboard;
 pub(crate) use roll_focus::has_keyboard as roll_has_keyboard;
 
 use crate::SoundApp;
+use crate::shortcuts::{Press, deletes_notes, pressed_for_itself};
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Color32, CursorIcon, Key, Modifiers, PointerButton, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::{Value, json};
@@ -1627,30 +1628,23 @@ fn piano_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, track: TrackId) {
     }
 }
 
-/// Whether Cmd+A was pressed.
+/// Whether Cmd+A was pressed, while it is Select All's shortcut.
 fn select_all_pressed(ui: &Ui) -> bool {
-    ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A))
+    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+    crate::keymap::keeps_default("edit.select_all") && ui.input(|i| pressed_for_itself(i, Key::A, mac, |m| m.command).is_some())
 }
 
 /// What the plain arrows ask for, as ticks and semitones: they transpose (Shift = octave) and move by the grid.
 fn nudge_pressed(ui: &Ui, grid_ticks: i64) -> Option<(i64, i64)> {
+    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
     ui.input(|i| {
-        if i.modifiers.alt || i.modifiers.command || i.modifiers.ctrl {
-            return None;
-        }
-        let octave = if i.modifiers.shift { 12 } else { 1 };
-        let semitones = if i.key_pressed(egui::Key::ArrowUp) {
-            octave
-        } else if i.key_pressed(egui::Key::ArrowDown) {
-            -octave
-        } else {
-            0
-        };
-        let ticks = if i.modifiers.shift {
-            0
-        } else if i.key_pressed(egui::Key::ArrowRight) {
+        let press = |key, fits: fn(Modifiers) -> bool| pressed_for_itself(i, key, mac, fits);
+        let arrow = |m: Modifiers| !m.alt && !m.command && !m.ctrl;
+        let step = |m: Modifiers| if m.shift { 12 } else { 1 };
+        let semitones = press(Key::ArrowUp, arrow).map(step).or_else(|| press(Key::ArrowDown, arrow).map(|m| -step(m))).unwrap_or(0);
+        let ticks = if press(Key::ArrowRight, |m| m.is_none()).is_some() {
             grid_ticks
-        } else if i.key_pressed(egui::Key::ArrowLeft) {
+        } else if press(Key::ArrowLeft, |m| m.is_none()).is_some() {
             -grid_ticks
         } else {
             0
@@ -1659,14 +1653,11 @@ fn nudge_pressed(ui: &Ui, grid_ticks: i64) -> Option<(i64, i64)> {
     })
 }
 
-/// Whether plain Delete or Backspace was pressed: Shift+Delete is Windows' Cut chord (#1473). A held one counts once, or
-/// it would go on through the notes after the one it was pressed for.
+/// Whether a key that deletes notes was pressed. A held one counts once, or it would go on through the notes after the one
+/// it was pressed for.
 fn delete_pressed(ui: &Ui) -> bool {
-    ui.input(|i| {
-        i.events.iter().any(
-            |e| matches!(e, egui::Event::Key { key: egui::Key::Delete | egui::Key::Backspace, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none()),
-        )
-    })
+    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+    ui.input(|i| i.events.iter().filter_map(Press::of).any(|(press, repeat)| !repeat && deletes_notes(press, mac)))
 }
 
 /// Move the notes at `indices` and select them where they went: the engine re-sorts the notes, so the selection never
@@ -2840,6 +2831,32 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The same with keys the person gave to the commands: Delete given to Clear, and a moved Duplicate.
+    #[test]
+    fn keys_given_to_commands_reach_the_audio_clip_selected_after_the_notes() {
+        for (command, keys, key, mods) in
+            [("edit.clear", "Backspace", egui::Key::Backspace, Modifiers::NONE), ("edit.duplicate", "Cmd+K", egui::Key::K, Modifiers::COMMAND)]
+        {
+            let (mut rig, open) = second_clip_in("piano_roll", &[60, 64]);
+            rig.app.run("ui.shortcut", json!({"command": command, "shortcut": keys})).unwrap();
+            rig.app.run("midi.follow_track", json!({"on": false})).unwrap();
+            rig.app.run("track.new", json!({"name": "Take", "format": "mono"})).unwrap();
+            let tone = json!({"process": "signal_generator", "tracks": ["Take"], "params": {"freq": 440.0}, "start": 0, "end": 48_000});
+            rig.app.run("audiosuite.process", tone).unwrap();
+            let takes = |rig: &NoteRig| rig.app.engine.session().track_by_name("Take").unwrap().clips().len();
+            let audio = rig.app.engine.session().track_by_name("Take").unwrap().clips()[0].id;
+            rig.app.midi.selected = vec![0, 1];
+            rig.app.run("edit.select", json!({"clips": [audio]})).unwrap();
+            let [x0, y0, x1, _] = rig.app.edit_layout.timeline;
+            rig.at = pos2((x0 + x1) / 2.0, y0 + 30.0);
+            rig.frame(vec![egui::Event::PointerMoved(rig.at)]);
+            let (notes, was) = (clip_notes(rig.app.engine.session(), open).unwrap().to_vec(), takes(&rig));
+            press(&mut rig, key, mods);
+            assert_ne!(takes(&rig), was, "{command} works on the audio clip");
+            assert_eq!(clip_notes(rig.app.engine.session(), open), Some(&notes[..]), "{command} leaves the notes");
+        }
     }
 
     /// The Score Editor shows the selected track's clip too: keys over it are not for the notes selected in the roll.
