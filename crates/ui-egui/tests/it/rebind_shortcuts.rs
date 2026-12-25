@@ -5,7 +5,7 @@ use egui::accesskit::Role;
 use egui::os::OperatingSystem;
 use egui::{Key, Modifiers, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable as _;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use serde_json::json;
 use soundcraft_engine::file_access::AutomationRoots;
 use soundcraft_ui_egui::control::AgentScope;
@@ -862,21 +862,28 @@ fn space_plays_and_stops_while_a_command_that_has_it_is_left() {
     }
 }
 
+/// The keys the button called `name` gives to assistive technology, which are also the ones in its tooltip.
+fn keys_told(h: &Harness<'_, SoundApp>, name: &str) -> Option<String> {
+    let mut buttons = h.query_all_by_role_and_label(Role::Button, name).peekable();
+    assert!(buttons.peek().is_some(), "{name}");
+    buttons.find_map(|n| n.accesskit_node().data().keyboard_shortcut().map(str::to_owned))
+}
+
 #[test]
-fn tooltips_name_the_keys_a_command_has_now() {
-    let has = |h: &Harness<'_, SoundApp>, name: &str| h.query_by_label(name).is_some();
+fn buttons_name_the_keys_a_command_has_now() {
     let mut h = harness(demo());
     h.ctx.set_os(OperatingSystem::Mac);
     h.run_steps(3);
-    for name in [
-        "New Tracks… (Cmd+Shift+N)",
-        "New Group… (Cmd+G)",
-        "Zoom in (Cmd+])",
-        "Zoom Toggle (E)",
-        "Loop Playback (Cmd+Shift+L)",
-        "Return to Zero (Home)",
+    for (name, keys) in [
+        ("New Tracks…", "Cmd+Shift+N"),
+        ("New Group…", "Cmd+G"),
+        ("Zoom In", "Cmd+]"),
+        ("Zoom Toggle", "E"),
+        ("Loop Playback", "Cmd+Shift+L"),
+        ("Return to Zero", "Home"),
+        ("Play", "Space"),
     ] {
-        assert!(has(&h, name), "{name}");
+        assert_eq!(keys_told(&h, name).as_deref(), Some(keys), "{name}");
     }
 
     // Given other keys, New Tracks takes them from New Group, which is left without any.
@@ -890,29 +897,35 @@ fn tooltips_name_the_keys_a_command_has_now() {
         h.state_mut().run("ui.shortcut", json!({"command": command, "shortcut": shortcut})).unwrap();
     }
     h.run_steps(3);
-    for name in
-        ["New Tracks… (Cmd+G)", "New Group…", "Zoom in (Cmd+Alt+K)", "Zoom Toggle (Cmd+Alt+J)", "Loop Playback", "Return to Zero (Shift+Home)"]
-    {
-        assert!(has(&h, name), "{name}");
+    for (name, keys) in [
+        ("New Tracks…", Some("Cmd+G")),
+        ("New Group…", None),
+        ("Zoom In", Some("Cmd+Alt+K")),
+        ("Zoom Toggle", Some("Cmd+Alt+J")),
+        ("Loop Playback", None),
+        ("Return to Zero", Some("Shift+Home")),
+    ] {
+        assert_eq!(keys_told(&h, name).as_deref(), keys, "{name}");
     }
     h.ctx.set_os(OperatingSystem::Windows);
     h.run_steps(3);
-    assert!(has(&h, "New Tracks… (Ctrl+G)"), "with the keys as this system calls them");
+    assert_eq!(keys_told(&h, "New Tracks…").as_deref(), Some("Ctrl+G"), "with the keys as this system calls them");
 }
 
 #[test]
-fn the_tooltip_of_a_tool_does_not_name_a_key_that_was_given_away() {
+fn a_tool_does_not_name_a_key_that_was_given_away() {
     let mut h = harness(demo());
     h.ctx.set_os(OperatingSystem::Mac);
     h.run_steps(3);
-    let has = |h: &Harness<'_, SoundApp>, name: &str| h.query_by_label(name).is_some();
-    assert!(has(&h, "Grabber (F8)") && has(&h, "Waveform zoom in (Cmd+Alt+])"));
+    for (name, keys) in [("Grabber", "F8"), ("Waveform Zoom In", "Cmd+Alt+]"), ("Smart Tool", "F6+F7 / F7+F8"), ("Pencil", "Cmd+6")] {
+        assert_eq!(keys_told(&h, name).as_deref(), Some(keys), "{name}");
+    }
     for (command, key) in [("window.shortcuts", "F8"), ("window.about", "Cmd+Alt+]")] {
         h.state_mut().run("ui.shortcut", json!({"command": command, "shortcut": key})).unwrap();
     }
     h.run_steps(3);
-    for name in ["Grabber", "Selector (F7)", "Smart Tool", "Waveform zoom in"] {
-        assert!(has(&h, name), "{name}");
+    for (name, keys) in [("Grabber", None), ("Selector", Some("F7")), ("Smart Tool", None), ("Waveform Zoom In", None)] {
+        assert_eq!(keys_told(&h, name).as_deref(), keys, "{name}");
     }
 }
 

@@ -4,7 +4,7 @@ use super::{
     Align2, Color32, GridValue, NoteValue, Range, Rect, Samples, Sense, Session, Shape, SoundApp, Stroke, TimeFormat, Tokens, Ui, bold,
     format_position, json, pos2, regular, rgb, vec2,
 };
-use soundcraft_model::{MarkerKind, MemoryLocation};
+use soundcraft_model::{MarkerId, MarkerKind, MemoryLocation};
 
 // ---- rulers ----------------------------------------------------------------------------------
 
@@ -36,8 +36,8 @@ pub fn ruler_height(id: &str) -> f32 {
 
 /// The tempo editor: a graph of tempo over time. Click adds a change, Alt-click removes the nearest.
 fn tempo_editor(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Session, tl: Rect, row: Rect) {
-    let sr = s.sample_rate;
-    painter.rect_filled(row, 0.0, Color32::from_rgb(24, 40, 32));
+    let (colours, sr) = (Tokens::current().rulers, s.sample_rate);
+    painter.rect_filled(row, 0.0, colours.tempo_graph);
     let (lo, hi) = s.tempo.tempos().iter().fold((f64::MAX, f64::MIN), |(a, b), e| (a.min(e.bpm), b.max(e.bpm)));
     let (lo, hi) = ((lo - 20.0).max(20.0), (hi + 20.0).min(400.0));
     let y_of = |bpm: f64| row.max.y - 4.0 - ((bpm - lo) / (hi - lo).max(1.0)) as f32 * (row.height() - 8.0);
@@ -48,12 +48,12 @@ fn tempo_editor(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
         let x_next = evs.get(k + 1).map_or(tl.max.x, |n| x_of(s, tl, s.tempo.tick_to_samples(n.tick, sr)));
         pts.push(pos2(x, y_of(e.bpm)));
         pts.push(pos2(x_next.min(tl.max.x), y_of(e.bpm)));
-        painter.circle_filled(pos2(x, y_of(e.bpm)), 3.0, Color32::from_rgb(140, 230, 160));
+        painter.circle_filled(pos2(x, y_of(e.bpm)), 3.0, colours.tempo_graph_line);
     }
-    painter.add(Shape::line(pts, Stroke::new(1.5, Color32::from_rgb(140, 230, 160))));
-    painter.text(pos2(tl.min.x + 4.0, row.min.y + 8.0), Align2::LEFT_CENTER, format!("{hi:.0}"), regular(9.0), Color32::from_rgb(120, 160, 130));
-    painter.text(pos2(tl.min.x + 4.0, row.max.y - 8.0), Align2::LEFT_CENTER, format!("{lo:.0}"), regular(9.0), Color32::from_rgb(120, 160, 130));
-    let resp = ui.interact(row, ui.scope_id().with("tempo_editor"), Sense::click());
+    painter.add(Shape::line(pts, Stroke::new(1.5, colours.tempo_graph_line)));
+    painter.text(pos2(tl.min.x + 4.0, row.min.y + 8.0), Align2::LEFT_CENTER, format!("{hi:.0}"), regular(9.0), colours.tempo_graph_text);
+    painter.text(pos2(tl.min.x + 4.0, row.max.y - 8.0), Align2::LEFT_CENTER, format!("{lo:.0}"), regular(9.0), colours.tempo_graph_text);
+    let resp = ui.interact(row, ui.scope_id().with("tempo_editor"), Sense::CLICK);
     if resp.clicked()
         && let Some(p) = resp.interact_pointer_pos()
     {
@@ -77,6 +77,7 @@ fn tempo_editor(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
 /// The tempo ruler: a flag and its tempo at each change. Double-click opens the Tempo Change
 /// dialog, dragging a flag moves its change, Alt-click removes it.
 fn tempo_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Session, tl: Rect, row: Rect) {
+    let t = Tokens::current();
     let sr = s.sample_rate;
     let mut last_label = f32::MIN;
     // Where each change after the first can be grabbed: its flag and its tempo.
@@ -86,7 +87,7 @@ fn tempo_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Ses
         let x = x_of(s, tl, at);
         painter.add(Shape::convex_polygon(
             vec![pos2(x, row.min.y + 3.0), pos2(x + 7.0, row.center().y), pos2(x, row.max.y - 3.0)],
-            Color32::from_rgb(220, 60, 50),
+            t.rulers.tempo_flag,
             Stroke::NONE,
         ));
         let mut right = x + 9.0;
@@ -97,7 +98,7 @@ fn tempo_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Ses
                 Align2::LEFT_CENTER,
                 format!("{}", (ev.bpm * 100.0).round() / 100.0),
                 bold(11.0),
-                Color32::from_rgb(230, 240, 230),
+                t.marker_text,
             );
             right = label.max.x;
         }
@@ -579,6 +580,14 @@ fn pin(x: f32, top: f32, bottom: f32) -> Vec<egui::Pos2> {
     ]
 }
 
+/// A timebase or key ruler, for the pointer only: a key did nothing on it, so it is no Tab stop. Screen readers get the name
+/// drawn beside it.
+fn named_ruler(ui: &Ui, row: Rect, at: egui::Id, id: &str) -> egui::Response {
+    let resp = ui.interact(row, at, Sense::CLICK | Sense::DRAG);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, crate::localization::text(ruler_label(id))));
+    resp
+}
+
 /// Draw each enabled ruler and handle its clicks and double-clicks against the visible sample range.
 pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect, rulers: &[String]) {
     let t = Tokens::current();
@@ -619,7 +628,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                         Align2::LEFT_CENTER,
                         format!("{}/{}", ev.numerator, ev.denominator),
                         bold(11.0),
-                        Color32::from_rgb(230, 236, 240),
+                        t.marker_text,
                     );
                 }
             }
@@ -642,7 +651,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                     painter.line_segment([pos2(x, row.min.y + 2.0), pos2(x, row.max.y - 2.0)], Stroke::new(2.0, Color32::from_rgb(200, 180, 240)));
                     painter.text(pos2(x + 5.0, row.center().y), Align2::LEFT_CENTER, k, bold(11.0), Color32::from_rgb(236, 230, 250));
                 }
-                let resp = ui.interact(row, ui.scope_id().with("key_ruler"), Sense::click());
+                let resp = named_ruler(ui, row, ui.scope_id().with("key_ruler"), id);
                 if resp.double_clicked()
                     && let Some(p) = resp.interact_pointer_pos()
                 {
@@ -658,7 +667,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                     soundcraft_time::FrameRate::Fps25
                 };
                 timebase_ruler(&painter, &s, &RulerRow { tl, row, view, bottom: i + 1 == rulers.len() }, TimeFormat::Timecode, alt);
-                let resp = ui.interact(row, ui.scope_id().with(("ruler", id.as_str())), Sense::click_and_drag());
+                let resp = named_ruler(ui, row, ui.scope_id().with(("ruler", id.as_str())), id);
                 locate_or_select(app, ui, &s, tl, &resp);
             }
             "markers" | "markers2" | "markers3" | "markers4" | "markers5" | "chords" => {
@@ -667,7 +676,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
             _ => {
                 if let Some(f) = fmt {
                     timebase_ruler(&painter, &s, &RulerRow { tl, row, view, bottom: i + 1 == rulers.len() }, f, s.frame_rate);
-                    let resp = ui.interact(row, ui.scope_id().with(("ruler", id.as_str())), Sense::click_and_drag());
+                    let resp = named_ruler(ui, row, ui.scope_id().with(("ruler", id.as_str())), id);
                     locate_or_select(app, ui, &s, tl, &resp);
                 }
             }
@@ -781,8 +790,10 @@ fn stop_name(stop: &MarkerStop) -> String {
 
 /// Recall marker `m`, and pick it for the Color Palette. The sample it went to, as the engine
 /// resolved the marker's id (it may have moved since `m` was read); `None` when the recall was refused.
-fn go_to(app: &mut SoundApp, m: &MemoryLocation) -> Option<Samples> {
-    let went = app.run("markers.recall", json!({"id": m.id.0})).ok()?;
+/// A marker `clicked` in the ruler keeps the view, see [`SoundApp::recall_clicked_marker`].
+fn go_to(app: &mut SoundApp, m: &MemoryLocation, clicked: bool) -> Option<Samples> {
+    let marker = json!({"id": m.id.0});
+    let went = if clicked { app.recall_clicked_marker(marker) } else { app.run("markers.recall", marker) }.ok()?;
     crate::panels::palette_retarget(app, crate::panels::PaletteTarget::Markers, m.id.0);
     Some(went["at"].as_i64().unwrap_or(m.start))
 }
@@ -793,7 +804,7 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     let RulerRow { tl, row, .. } = *place;
     let t = Tokens::current();
     let lane = marker_lane(id).unwrap_or(1);
-    painter.rect_filled(row, 0.0, if id == "chords" { Color32::from_rgb(40, 56, 60) } else { t.marker_ruler });
+    painter.rect_filled(row, 0.0, if id == "chords" { t.rulers.chords } else { t.marker_ruler });
     let session_end = super::universe::content_end(app, ui.ctx());
     let stops = marker_stops(&s.markers, lane, session_end);
     let xs: Vec<f32> = stops.iter().map(|stop| x_of(s, tl, stop.markers[0].start)).collect();
@@ -938,7 +949,7 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
                 Some(m) => {
                     let _ = app.dialogs.open_edit_marker(&app.engine, m.id);
                 }
-                None => app.dialogs.open_new_marker(&app.engine, MarkerKind::Marker, Some(sample_at(s, tl, p.x).max(0)), lane),
+                None => app.dialogs.open_new_marker(&app.engine, MarkerKind::Marker, Some(snap(s, sample_at(s, tl, p.x).max(0))), lane),
             }
         } else if resp.clicked()
             && let Some(m) = hit
@@ -947,7 +958,7 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
                 let _ = app.run("markers.delete", json!({"id": m.id.0}));
             } else {
                 // Only a recall picks the marker for the palette; a deleted one is nothing to colour.
-                go_to(app, m);
+                go_to(app, m, true);
             }
         }
     }
@@ -965,16 +976,85 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
 /// went (where the engine recalled it, not where `m` was painted), or, when the recall was refused
 /// (the marker is gone), the refusal the command put on the status line.
 pub(super) fn go_to_and_say(app: &mut SoundApp, s: &Session, m: &MemoryLocation) {
-    if let Some(at) = go_to(app, m) {
+    if let Some(at) = go_to(app, m, false) {
         app.ui.status = super::track_markers::position_line(s, &MemoryLocation { start: at, ..m.clone() });
     }
     app.ui.announce_status();
 }
 
+/// Where the marker that last had the keyboard is kept.
+fn marker_with_keyboard() -> egui::Id {
+    egui::Id::unique("marker_with_keyboard")
+}
+
+/// Whether a marker has the keyboard: it runs Undo and Redo itself (see [`MarkerKey::History`]).
+pub(crate) fn marker_has_keyboard(ctx: &egui::Context) -> bool {
+    let last = ctx.data(|d| d.get_temp::<egui::Id>(marker_with_keyboard()));
+    last.is_some() && last == ctx.memory(|m| m.focused())
+}
+
+/// What a key asks of the focused marker.
+enum MarkerKey {
+    /// One Nudge step: 1 later, -1 earlier.
+    Nudge(i64),
+    /// Undo or Redo, by command id: a nudge can be taken back from where it was made.
+    History(&'static str),
+}
+
+/// What this pass's keys ask of the focused marker, in order: a Nudge step for a press of plus or
+/// minus, and Undo and Redo. Shift doesn't matter for a step (on many layouts plus is Shift and
+/// equals), and a held key counts once, as it does when it nudges the edit selection.
+fn marker_keys(ui: &Ui) -> Vec<MarkerKey> {
+    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+    ui.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::Key { key, pressed: true, repeat: false, modifiers: m, .. } if !m.command && !m.ctrl && !m.alt => match key {
+                    egui::Key::Plus | egui::Key::Equals => Some(MarkerKey::Nudge(1)),
+                    egui::Key::Minus => Some(MarkerKey::Nudge(-1)),
+                    _ => None,
+                },
+                egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers, .. } => {
+                    crate::shortcuts::history_command(*key, *physical_key, *modifiers, mac).map(MarkerKey::History)
+                }
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+/// Moves a marker one Nudge value later, or earlier when `dir` is -1, and says where it is now. The
+/// timeline `tl` follows it out of view, so it keeps the keyboard focus.
+fn nudge_marker(app: &mut SoundApp, tl: Rect, id: MarkerId, dir: i64) {
+    let s = app.engine.session_arc();
+    let Some(m) = s.markers.iter().find(|m| m.id == id) else { return };
+    let step = s.edit.nudge.step_samples(m.start, s.sample_rate, &s.tempo, s.frame_rate);
+    // A selection marker's end moves along, so it has to stay in range too.
+    let latest = soundcraft_time::MAX_POSITION.saturating_sub(m.end.saturating_sub(m.start).max(0)).max(0);
+    let at = m.start.saturating_add(step.saturating_mul(dir)).clamp(0, latest);
+    // At the session's start there is no earlier to go: it says where it is and leaves no undo step.
+    // A refused move leaves its own message on the status line.
+    if at == m.start || app.run("markers.edit", json!({"id": id.0, "at": at})).is_ok() {
+        keep_in_view(app, tl, at);
+        app.ui.status = super::track_markers::position_line(&s, &MemoryLocation { start: at, ..m.clone() });
+    }
+    app.ui.announce_status();
+}
+
+/// Centres `at` in the timeline `tl` when it is out of view.
+fn keep_in_view(app: &mut SoundApp, tl: Rect, at: Samples) {
+    let x = x_of(app.engine.session(), tl, at);
+    if !tl.x_range().contains(x) {
+        let _ = app.engine.execute("view.scroll", &json!({"by_px": x - tl.center().x}));
+    }
+}
+
 /// The markers `row` shows as controls for the keyboard and screen readers, in time order, in a
 /// group named like the ruler's visible label whose description lists them. Each takes the focus
 /// at its flag and name: Enter or Space goes to it, and Shift+F10 opens the menu that a right-click
-/// anywhere on the marker opens. `ruler` is the ruler's own response, which takes the pointer.
+/// anywhere on the marker opens. Plus and minus nudge it. `ruler` is the ruler's own response, which
+/// takes the pointer.
 fn marker_controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, label: &str, row: &MarkerRow, area: Rect, ruler: &egui::Response) {
     if !ui.is_visible() || !area.is_positive() {
         return;
@@ -1032,11 +1112,30 @@ fn marker_controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, label: &str, ro
         let control = group.interact(bounds, control_id(m), Sense::FOCUSABLE);
         control.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, super::track_markers::position_line(s, m)));
         group.ctx().accesskit_node_builder(control.id, |node| node.add_action(egui::accesskit::Action::Click));
-        let keyed = focused == Some(control.id)
-            && !crate::widgets::context_menu_by_key(&control)
-            && group.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+        // The key that opens the menu leaves the other keys of its pass to the menu.
+        let takes_keys = focused == Some(control.id) && !crate::widgets::context_menu_by_key(&control);
+        let keyed = takes_keys && group.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
         if keyed || group.input(|i| i.has_accesskit_action_request(control.id, egui::accesskit::Action::Click)) {
             go_to_and_say(app, s, m);
+        }
+        if takes_keys {
+            for key in marker_keys(&group) {
+                match key {
+                    MarkerKey::Nudge(dir) => nudge_marker(app, area, m.id, dir),
+                    MarkerKey::History(id) => {
+                        let ran = app.run(id, json!({})).is_ok();
+                        let start = app.engine.session().markers.iter().find(|x| x.id == m.id).map(|x| x.start);
+                        // Undo keeps the view, and the marker may be back out of it: it keeps the focus too.
+                        if let Some(at) = start.filter(|_| ran) {
+                            keep_in_view(app, area, at);
+                        }
+                    }
+                }
+            }
+        }
+        // (`Response::has_focus` is false while the app's window isn't in front)
+        if group.memory(|m| m.has_focus(control.id)) {
+            group.data_mut(|d| d.insert_temp(marker_with_keyboard(), control.id));
         }
         if control.has_focus() {
             // Inside the marker's edges, as the rows above and below leave no room outside them.
@@ -1061,7 +1160,7 @@ fn marker_menu(app: &mut SoundApp, ui: &mut Ui, s: &Session, m: &MemoryLocation,
         if by_key(&go) {
             go_to_and_say(app, s, m);
         } else {
-            go_to(app, m);
+            go_to(app, m, false);
         }
         ui.close();
     }
@@ -1225,7 +1324,7 @@ pub(super) fn column_titles(ui: &Ui, s: &Session, rulers: Rect, cols: &[Column])
 
 /// The Edit window view selector: which columns sit beside the track headers.
 pub(super) fn views_button(app: &mut SoundApp, ui: &mut Ui, rulers: Rect) {
-    let r = Rect::from_min_size(rulers.min + vec2(6.0, 5.0), vec2(50.0, 18.0));
+    let r = Rect::from_min_size(rulers.min + vec2(2.0, 5.0), vec2(54.0, 18.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
     let resp = crate::widgets::selector_box(&mut child, r.width(), r.height(), crate::localization::text("Views"), Tokens::current().text);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, child.is_enabled(), crate::localization::text("Views")));

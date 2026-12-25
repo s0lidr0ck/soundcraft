@@ -10,7 +10,8 @@ use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, p
 use serde_json::json;
 use soundcraft_model::{AutoParam, ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
-mod drop_notice;
+pub(crate) mod drop_notice;
+mod find;
 mod insert_drag;
 mod instrument_drag;
 mod modifiers;
@@ -22,6 +23,7 @@ mod send_drag;
 mod sends;
 mod slots;
 
+pub(crate) use find::{MixFind, command as find_command, heading as find_heading};
 pub(crate) use output::{output_window, toggle_output_window};
 pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, pick_instrument, scanning_text};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
@@ -82,7 +84,7 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         if ui.ctx().viewport_id() == id {
             finish_bypass_gesture(app, &ui.ctx().clone());
         }
-        crate::app::status_live_region(ui, &app.ui, true);
+        crate::app::status_live_region(ui, &mut app.ui, true);
         if ui.ctx().input(|i| i.viewport().close_requested()) {
             separate_closed(app);
         }
@@ -121,7 +123,7 @@ pub(crate) fn in_mix(s: &Session, t: &Track) -> bool {
 }
 
 /// How much lighter a strip's body is at its top than at its foot: it is a gradient between the two.
-const BODY_SHADE: f32 = 0.06;
+pub(crate) const BODY_SHADE: f32 = 0.06;
 /// The least height of a strip's body before its controls are measured.
 const MIN_STRIP_H: f32 = 560.0;
 /// How far in from the strips' edges the outermost frame's line runs, and how much further in each nested frame's
@@ -173,12 +175,12 @@ fn enclosing_folders(s: &Session, id: TrackId) -> Vec<TrackId> {
     chain
 }
 
-/// Draw the horizontal Mix window strips for visible non-video tracks, with a frame round each folder's own strip
+/// Draw the horizontal Mix window strips for visible non-video tracks, or those of them it keeps, with a frame round each folder's own strip
 /// and its members (a closed or empty folder's frame holds only its strip), scroll one requested strip into view and open New Tracks when the space past the last strip is
 /// double-clicked.
 pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
+    let ids = find::update(app, ui.ctx());
     let s = app.engine.session();
-    let ids: Vec<TrackId> = s.tracks.iter().filter(|x| in_mix(s, x)).map(|x| x.id).collect();
     let chains: Vec<Vec<TrackId>> = ids.iter().map(|id| enclosing_folders(s, *id)).collect();
     let folders: Vec<bool> = ids.iter().map(|id| s.track(*id).is_some_and(Track::is_folder)).collect();
     // A cyclic chain is cut at 64 links by `enclosing_folders`, so a hostile file can't make this unbounded. A
@@ -234,7 +236,7 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
                 }
             }
             let rest = Rect::from_min_max(pos2(ui.cursor().min.x, ui.clip_rect().min.y), ui.clip_rect().max);
-            if rest.width() > 4.0 && ui.interact(rest, ui.scope_id().with("past_strips"), Sense::click()).double_clicked() {
+            if rest.width() > 4.0 && ui.interact(rest, ui.scope_id().with("past_strips"), Sense::CLICK).double_clicked() {
                 let _ = crate::dialogs::open_or_refuse(app, "track.new");
             }
             drawn
@@ -1208,11 +1210,10 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(kr));
             let mut v = track.mixer.pan.get(i).copied().unwrap_or(0.0);
             let before = v;
-            let resp = pan_knob(&mut c, ks, &mut v, "Pan (drag; double-click centres)");
+            pan_knob(&mut c, ks, &mut v, &crate::localized_format!("{} pan {} (drag; double-click centres)", track.name, i + 1));
             if (v - before).abs() > f32::EPSILON {
                 let _ = app.engine.execute_merged("mix.pan", &json!({"track": id.0, "pan": v, "index": i}), &format!("pan:{}:{i}", id.0));
             }
-            let _ = resp;
             // Two readouts side by side stay inside the controls' width, clear of the margin folder frames run in.
             let pr = Rect::from_center_size(pos2(cx, y + 42.0), vec2((ks + 8.0).min(inner_w / n as f32 - 2.0), 13.0));
             inset(ui.painter(), pr, t.counter_bg);
@@ -1481,12 +1482,19 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         ui.painter().rect_stroke(nr, CornerRadius::same(2), Stroke::new(FOCUS_RING_W, ring), StrokeKind::Inside);
     }
     if nresp.clicked() {
-        crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), in_mix);
+        // Shift adds only strips on screen, not ones Find or Spill left out between them.
+        let shown = find::shown(app.engine.session(), &app.mix_find);
+        crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), |_, t| shown.contains(&t.id));
     }
     if nresp.double_clicked() {
         app.dialogs.open_rename_track(id, &track.name);
     }
-    nresp.context_menu(|ui| crate::edit_window::track_context_menu(app, ui, id, nresp.id));
+    nresp.context_menu(|ui| {
+        find::spill_item(app, ui, id);
+        let session = app.engine.session();
+        let selected = find::in_reach(session, &app.mix_find, session.edit.selected_tracks.clone());
+        crate::edit_window::track_context_menu_among(app, ui, id, nresp.id, &selected);
+    });
     // A plugin dropped on the name goes to the track as a whole, as on an Edit window track header.
     crate::plugin_browser::drop_target(app, ui, &nresp, crate::plugin_browser::DropTarget::Track(id));
     ui.painter().line_segment([pos2(column.max.x, column.min.y), column.max], Stroke::new(1.0, t.border));

@@ -131,7 +131,8 @@ fn edit_window_insert_slots_open_change_and_add_plugins() {
     assert!(h.state().ui.plugin_windows.is_empty());
 
     press(&mut h, slot(1), PointerButton::Secondary, Modifiers::NONE);
-    let remove = h.get_by_label("no insert").rect().center();
+    assert!(h.query_by_label("Replace").is_some());
+    let remove = h.get_by_label("Remove Insert").rect().center();
     click(&mut h, remove);
     assert_eq!(insert(&h, 1), None);
 
@@ -205,11 +206,12 @@ fn picking_an_instrument_from_a_filled_insert_slot_keeps_the_insert() {
     let slot = h.get_by_label("Insert A for VI").rect();
     assert!(h.ctx.content_rect().contains(slot.center()), "the named insert slot is visible after scrolling");
     press(&mut h, slot.center(), PointerButton::Secondary, Modifiers::NONE);
-    assert!(h.query_by_label("Instruments").is_some(), "right-clicking the filled insert slot opened its menu");
-    let instruments = h.get_by_label("Instruments").rect().center();
-    h.state_mut().synthetic.push(Event::PointerMoved(instruments));
-    for _ in 0..10 {
-        step(&mut h);
+    for submenu in ["Replace", "Instruments"] {
+        let at = h.get_by_label(submenu).rect().center();
+        h.state_mut().synthetic.push(Event::PointerMoved(at));
+        for _ in 0..10 {
+            step(&mut h);
+        }
     }
     let pick = h.get_by_label("Drum Synth").rect().center();
     click(&mut h, pick);

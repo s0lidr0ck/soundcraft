@@ -514,7 +514,11 @@ pub(crate) fn release_dropped() {
         // One whose own nested event loop got here goes the next time, once its call returned.
         let (busy, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(|inst| inst.gui.busy());
         dropped().extend(busy);
-        drop(gone);
+        for inst in gone {
+            // From inside a capture of its own editor's window, the editor's link lets go of it after that.
+            let link = Arc::clone(&inst.gui);
+            drop(link.keep_while_capturing(inst));
+        }
     }
 }
 
@@ -541,10 +545,14 @@ impl Drop for Hosted {
     fn drop(&mut self) {
         // SAFETY: taken once, here, and `self.inst` is not used again.
         let inst = unsafe { ManuallyDrop::take(&mut self.inst) };
-        // (else it goes here and now)
         if !super::gui::on_main_thread() && inst.gui.leave_for_main(self.made_on_main) {
             dropped().push(inst);
+            return;
         }
+        // Here and now, except on the main thread from inside a capture of its editor's window (a nested event loop
+        // while the plugin draws): its editor's link lets go of it once the capture is done.
+        let link = Arc::clone(&inst.gui);
+        drop(link.keep_while_capturing(inst));
     }
 }
 

@@ -3,8 +3,8 @@ use super::state::MainWindow;
 use super::{
     ControlRequest, Engine, Gesture, HashMap, HashSet, MeterDisplay, OutputTrouble, Player, Range, Receiver, Samples, SoundApp, TrackId,
     TransportRequest, Trouble, UiState, Value, VecDeque, aaf_import, bounce, dialogs, edit_window, extra_windows, fonts, import, json, menus,
-    midi_editor, mix_window, ops_windows, palette, panels, preferences, recovery, sampler_window, score_editor, shortcuts, theme, updates_ui,
-    video_track, video_window, windows,
+    midi_editor, mix_window, opening, ops_windows, palette, panels, preferences, recovery, sampler_window, score_editor, shortcuts, theme,
+    updates_ui, video_track, video_window, windows,
 };
 
 mod audio;
@@ -48,7 +48,10 @@ impl SoundApp {
             record_start: 0,
             record_heard_lag: 0,
             punch: None,
+            selection_cued: false,
+            record_selection: None,
             recorder_failed: false,
+            stop_note: None,
             output_wait_said: false,
             presses_after_panels: Vec::new(),
             before_first_frame: true,
@@ -71,11 +74,13 @@ impl SoundApp {
             autosaved_rev: 0,
             leftovers: Vec::new(),
             panic_rev: 0,
+            autosave_failure_heard: false,
             preset_dir: None,
             last_autosave: None,
             dialogs: dialogs::Dialogs::default(),
             plugin_manager: crate::plugin_manager::PluginManager::default(),
             plugin_browser: crate::plugin_browser::PluginBrowser::default(),
+            workspace: Default::default(),
             plugin_slot: crate::plugin_slot::SlotPanel::default(),
             aaf_import: aaf_import::ImportState::default(),
             updates_rt: updates_ui::Runtime::default(),
@@ -94,7 +99,9 @@ impl SoundApp {
             video_window: video_window::SeparateState::default(),
             pending_send_pre_fader: HashMap::new(),
             edit_scroll_into_view: None,
+            marker_shown: None,
             mix_scroll_into_view: None,
+            mix_find: mix_window::MixFind::default(),
             synthetic: Vec::new(),
             synthetic_batch: None,
             synthetic_pointer_active: false,
@@ -165,6 +172,8 @@ impl SoundApp {
             last_write_at: i64::MIN,
             write_pass: crate::WritePass::default(),
             editor_states: Vec::new(),
+            editor_states_unread: Vec::new(),
+            replaced_states: Default::default(),
             linked_echoes: LinkEchoes::default(),
             panel_corrections: std::collections::HashSet::new(),
             editor_poll_due: true,
@@ -184,6 +193,7 @@ impl SoundApp {
             video: video_track::VideoPool::default(),
             bounce: None,
             imports: import::Imports::default(),
+            opening: opening::Opening::default(),
             #[cfg(any(unix, windows))]
             media: Default::default(),
             #[cfg(test)]
@@ -346,12 +356,14 @@ impl SoundApp {
             self.theme_applied = Some(want);
         }
         crate::menus::dynamic::follow_scans(self, ctx);
+        crate::plugin_browser::follow_scan(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();
         // A multi-pass frame runs this logic once per pass; bounce slices and background-import
         // polling are per host frame.
         if ctx.current_pass_index() == 0 {
             bounce::step(self, ctx);
+            opening::step(self);
             import::step(self, ctx);
             #[cfg(any(unix, windows))]
             crate::media_catalog::step(self, ctx);
@@ -373,14 +385,7 @@ impl SoundApp {
         self.handle_transport(dt);
         // A state given again unchanged moves only the generations, which the player must have too.
         if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
-            self.last_rev = self.engine.revision;
-            self.last_gen_count = self.engine.state_generation_count();
-            // Auditions that changed with the session (an insert moved while auditioned) go in the
-            // same message, so playback never pairs the new session with the old slots.
-            let auditions = self.audition_changes();
-            if let Some(p) = &self.player {
-                p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
-            }
+            self.update_player_session();
         }
         // After the player has the session as it is now: the plugin states a late output takes
         // over are read from the player's instances and stored by track and slot, so they must
@@ -554,6 +559,7 @@ impl SoundApp {
         // the batch pending, and inject the same edit/navigation/cut again next frame.
         let received_synthetic = self.pass_received_synthetic(&ctx);
         shortcuts::clipboard_keys(&ctx, &self.scripted_key_press_indices());
+        edit_window::file_drop::cancel_on_escape(self, &ctx);
         shortcuts::handle(self, &ctx);
         self.sample_drop_targets.clear();
         self.file_drops.begin_frame();
@@ -573,10 +579,10 @@ impl SoundApp {
             MainWindow::Edit => edit_window::show(self, ui),
             MainWindow::Mix => mix_window::show(self, ui),
         }
-        status_live_region(ui, &self.ui, false);
         if self.ui.mix_separate {
             mix_window::show_separate(self, &ctx);
         }
+        let window_open = self.dialogs.open.is_some() || self.ui.show_preferences;
         panels::floating(self, &ctx);
         windows::show(self, &ctx);
         preferences::show(self, &ctx);
@@ -588,8 +594,10 @@ impl SoundApp {
         palette::show(self, ui);
         dialogs::show(self, ui);
         aaf_import::show(self, &ctx);
+        opening::show(self, &ctx, window_open);
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);
+        crate::panels::midi_editor::patterns::keep_hidden_name(self);
         mix_window::announce_send_pre_fader_changes(self, &ctx);
         // Last of the windows: a text field focused anywhere in this pass keeps the next Escape.
         panels::floating_end(&ctx);
@@ -599,6 +607,8 @@ impl SoundApp {
         // After the drop was routed: a file still hovering shows where it would land.
         edit_window::file_drop::show(self, &ctx);
         shortcuts::run_after_panels(self, &ctx);
+        // After everything that can say something, dropped files too: the next message can't take its place unheard.
+        status_live_region(ui, &mut self.ui, false);
         // Every panel is drawn: a note the MIDI Editor sounds and nothing holds any more ends.
         crate::midi_editor::settle_audition(self, &ctx);
         // Scripted keys never become clipboard events (`shortcuts::clipboard_keys`), but a key the window host
@@ -748,23 +758,32 @@ fn typed_after_release(input: &egui::InputState) -> bool {
 /// screen readers announce on arrival, so the same message made twice is heard twice. With Mix in
 /// its own window, only one window publishes it, the Mix window while it has focus and the main
 /// window otherwise, so it isn't heard once per window. `in_separate_mix` says which is asking.
-pub(crate) fn status_live_region(ui: &egui::Ui, state: &crate::UiState, in_separate_mix: bool) {
-    let announcement = &state.announcement;
-    if announcement.is_empty() || state.status != *announcement {
-        return;
-    }
+/// An announcement of `UiState::say_for_sure` is published the same way, for a while after the status line moved on.
+pub(crate) fn status_live_region(ui: &egui::Ui, state: &mut crate::UiState, in_separate_mix: bool) {
     if state.mix_separate {
         let mix_focused = ui.ctx().input_for(crate::mix_window::separate_viewport(), |i| i.viewport().focused) == Some(true);
         if in_separate_mix != mix_focused {
             return;
         }
     }
-    let id = ui.unique_id().with(("status_live_region", state.announcements));
     let ctx = ui.ctx();
-    ctx.register_accesskit_parent(id, ui.unique_id());
-    let _ = ctx.accesskit_node_builder(id, |node| {
-        node.set_role(egui::accesskit::Role::Status);
-        node.set_live(egui::accesskit::Live::Polite);
-        node.set_label(announcement.to_string());
-    });
+    let publish = |number: u64, message: &str| {
+        let id = ui.unique_id().with(("status_live_region", number));
+        ctx.register_accesskit_parent(id, ui.unique_id());
+        let _ = ctx.accesskit_node_builder(id, |node| {
+            node.set_role(egui::accesskit::Role::Status);
+            node.set_live(egui::accesskit::Live::Polite);
+            node.set_label(message.to_string());
+        });
+    };
+    let now = ctx.input(|i| i.time);
+    state.kept_announcements.retain(|kept| kept.until.is_none_or(|until| now < until));
+    for kept in &mut state.kept_announcements {
+        kept.until.get_or_insert(now + crate::plugin_windows::ANNOUNCEMENT_SECS);
+        publish(kept.number, &kept.message);
+    }
+    let shown = !state.announcement.is_empty() && state.status == state.announcement;
+    if shown && !state.kept_announcements.iter().any(|kept| kept.number == state.announcements) {
+        publish(state.announcements, &state.announcement);
+    }
 }

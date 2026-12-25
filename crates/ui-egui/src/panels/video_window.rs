@@ -71,7 +71,7 @@ fn draw_video_surface(app: &SoundApp, painter: &egui::Painter, img: Rect, pic: O
         }
     };
     if let Some(m) = msg {
-        painter.text(img.center(), Align2::CENTER_CENTER, m, regular(12.0), Color32::from_gray(170));
+        painter.text(img.center(), Align2::CENTER_CENTER, m, regular(12.0), crate::theme::Tokens::current().video.message);
     }
 }
 
@@ -150,7 +150,7 @@ fn header(app: &mut SoundApp, ui: &mut egui::Ui, p: &Picture) {
             app.ui.video_fullscreen = true;
         }
         let text = video_status_text(app, p.pic.as_ref());
-        ui.label(egui::RichText::new(text).font(regular(10.5)).color(Color32::from_gray(150)));
+        ui.label(egui::RichText::new(text).font(regular(10.5)).color(crate::theme::Tokens::current().text_dim));
     });
 }
 
@@ -185,7 +185,7 @@ fn fit(area: egui::Vec2, aspect: f32) -> egui::Vec2 {
 fn video(app: &mut SoundApp, ctx: &egui::Context) {
     let p = picture(app, ctx);
     let mut open = true;
-    egui::Window::new(crate::localization::text("Video"))
+    let shown = egui::Window::new(crate::localization::text("Video"))
         .id(egui::Id::unique("Video"))
         .open(&mut open)
         .default_size(vec2(480.0, 480.0 / p.aspect + 28.0))
@@ -194,6 +194,7 @@ fn video(app: &mut SoundApp, ctx: &egui::Context) {
             header(app, ui, &p);
             surface(app, ui, &p, Sense::hover());
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     if !open {
         set_shown(app, false);
     }
@@ -457,7 +458,7 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
     let pos = app.position();
     let mut open = true;
     let mut locate = None;
-    egui::Window::new(crate::localization::text("Video Universe"))
+    let shown = egui::Window::new(crate::localization::text("Video Universe"))
         .id(egui::Id::unique("Video Universe"))
         .open(&mut open)
         .default_size(vec2(640.0, 90.0))
@@ -466,7 +467,8 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
             let avail = ui.available_rect_before_wrap();
             let (r, resp) = ui.allocate_exact_size(vec2(avail.width().max(120.0), 64.0), Sense::click_and_drag());
             let painter = ui.painter_at(r);
-            painter.rect_filled(r, 0.0, Color32::from_rgb(14, 14, 15));
+            let colours = crate::theme::Tokens::current().video;
+            painter.rect_filled(r, 0.0, colours.strip);
             let end = s.content_end().max(s.sample_rate.samples(10.0)).max(1);
             let x_at = |at: i64| r.min.x + r.width() * (at as f32 / end as f32);
             let on = online(&s);
@@ -476,7 +478,7 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
                     Align2::CENTER_CENTER,
                     crate::localization::text("No Video track — File › Import › Video…"),
                     regular(11.0),
-                    Color32::from_gray(150),
+                    colours.status,
                 );
                 return;
             };
@@ -486,7 +488,7 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
                 let Some(v) = s.video(source) else { continue };
                 let key = MovieKey::new(source, &v.path);
                 let cr = Rect::from_min_max(pos2(x_at(c.start), r.min.y + 4.0), pos2(x_at(c.end()).max(x_at(c.start) + 2.0), r.max.y - 4.0));
-                painter.rect_filled(cr, 0.0, Color32::from_rgb(30, 30, 34));
+                painter.rect_filled(cr, 0.0, colours.strip_clip);
                 if !on || v.offline.is_some() {
                     continue;
                 }
@@ -510,15 +512,16 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
             let vs = s.edit.zoom.scroll.max(0);
             let ve = vs.saturating_add((spp * f64::from(ui.ctx().content_rect().width())) as i64);
             let view = Rect::from_min_max(pos2(x_at(vs), r.min.y + 1.0), pos2(x_at(ve).min(r.max.x), r.max.y - 1.0));
-            painter.rect_stroke(view, 0.0, egui::Stroke::new(1.0, Color32::from_rgb(230, 200, 80)), egui::StrokeKind::Inside);
+            painter.rect_stroke(view, 0.0, egui::Stroke::new(1.0, colours.view), egui::StrokeKind::Inside);
             let px = x_at(pos);
-            painter.line_segment([pos2(px, r.min.y), pos2(px, r.max.y)], egui::Stroke::new(1.5, Color32::from_rgb(240, 240, 240)));
+            painter.line_segment([pos2(px, r.min.y), pos2(px, r.max.y)], egui::Stroke::new(1.5, colours.playhead));
             if (resp.clicked() || resp.dragged())
                 && let Some(p) = resp.interact_pointer_pos()
             {
                 locate = Some((((p.x - r.min.x) / r.width()).clamp(0.0, 1.0) * end as f32) as i64);
             }
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     if let Some(at) = locate {
         let _ = app.run("transport.locate", json!({"at": at}));
         let _ = app.run("edit.select", json!({"start": at, "end": at}));

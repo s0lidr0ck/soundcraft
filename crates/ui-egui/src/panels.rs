@@ -10,6 +10,8 @@ mod about;
 mod cleanq_editor;
 mod clips;
 mod color_palette;
+mod eq_graph;
+mod eq_panel;
 pub(crate) mod escape;
 mod history;
 pub(crate) mod keyboard_shortcuts;
@@ -29,11 +31,12 @@ pub use color_palette::PaletteTarget;
 pub(crate) use color_palette::{retarget as palette_retarget, target_color as palette_target_color};
 pub(crate) use history::undo_history;
 pub(crate) use memory::memory_locations;
-pub(crate) use midi_editor::fret_has_keyboard;
+pub(crate) use midi_editor::{fret_has_keyboard, roll_has_keyboard};
 pub(crate) use plugins::plugin_window_has_keyboard;
 use plugins::plugin_windows;
 pub use tracks::tracks_and_groups;
 use transport::{big_counter, transport_window};
+pub(crate) use workspace::has_keyboard as workspace_list_has_keyboard;
 
 pub mod extra_windows;
 pub mod impulse_window;
@@ -43,6 +46,7 @@ pub mod sampler_window;
 pub mod score_editor;
 pub mod video_window;
 pub mod windows;
+pub mod workspace;
 
 fn panel_header(ui: &mut Ui, title: &str) {
     panel_header_before(ui, title, f32::INFINITY);

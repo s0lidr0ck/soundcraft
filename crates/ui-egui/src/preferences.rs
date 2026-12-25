@@ -837,7 +837,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let window_height = preferences_window_height(screen.height());
     let body_height = (PREFERENCES_BODY_HEIGHT - 24.0 - (PREFERENCES_WINDOW_HEIGHT - window_height)).max(136.0);
     egui::Area::new(egui::Id::unique("preferences_modal_blocker")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
-        ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+        ui.allocate_exact_size(screen.size(), egui::Sense::CLICK | egui::Sense::DRAG);
     });
 
     let mut window = egui::Window::new(crate::localization::text("SoundCraft Preferences"))
@@ -900,7 +900,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             if ui.add_sized([80.0, 24.0], egui::Button::new(crate::localization::text("Cancel"))).clicked() {
                 action = Some(Action::Cancel);
             }
-            if ui.add_sized([80.0, 24.0], egui::Button::new(crate::localization::text("OK")).fill(Tokens::current().accent_dark)).clicked() {
+            if ui.add_sized([80.0, 24.0], crate::widgets::primary_button(crate::localization::text("OK"))).clicked() {
                 action = Some(Action::Apply);
             }
         });
@@ -1023,7 +1023,7 @@ fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
     if out.browsing.is_some() {
         // SoundCraft gives the shared page no file service: say so rather than do nothing.
-        app.ui.status = crate::localization::text("Browse… isn't available on this page yet: type the folder's path.").to_owned();
+        app.ui.say(crate::localization::text("Browse… isn't available on this page yet: type the folder's path.").to_owned());
     }
     if !out.changed {
         return;
@@ -1169,14 +1169,16 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
     let id = ("preference", page, section, index);
     match control {
         Control::Theme => {
-            egui::ComboBox::new(id, label("UI Theme")).selected_text(crate::localization::text(draft.theme.label())).show_ui(ui, |ui| {
-                for mode in ThemeMode::ALL {
-                    ui.selectable_value(&mut draft.theme, mode, crate::localization::text(mode.label()));
-                }
-            });
+            crate::widgets::value_box(egui::ComboBox::new(id, label("UI Theme")))
+                .selected_text(crate::localization::text(draft.theme.label()))
+                .show_ui(ui, |ui| {
+                    for mode in ThemeMode::ALL {
+                        ui.selectable_value(&mut draft.theme, mode, crate::localization::text(mode.label()));
+                    }
+                });
         }
         Control::ReduceVisualEffects => {
-            egui::ComboBox::new(id, label("Reduce Visual Effects"))
+            crate::widgets::value_box(egui::ComboBox::new(id, label("Reduce Visual Effects")))
                 .selected_text(crate::localization::text(draft.reduce_visual_effects.label()))
                 .show_ui(ui, |ui| {
                     for mode in ReduceVisualEffects::ALL {
@@ -1187,18 +1189,17 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
         Control::UndoLevels => {
             ui.horizontal(|ui| {
                 let caption = ui.label(label("Levels of Undo"));
-                ui.add(egui::DragValue::new(&mut draft.undo_levels).range(1..=64)).labelled_by(caption.id);
+                ui.add(crate::widgets::value_box(egui::DragValue::new(&mut draft.undo_levels)).range(1..=64)).labelled_by(caption.id);
             });
         }
         Control::SendsDefault => {
-            egui::ComboBox::new(id, label("Sends Default to")).selected_text(crate::localization::text(draft.sends_default.label())).show_ui(
-                ui,
-                |ui| {
+            crate::widgets::value_box(egui::ComboBox::new(id, label("Sends Default to")))
+                .selected_text(crate::localization::text(draft.sends_default.label()))
+                .show_ui(ui, |ui| {
                     for level in SendsDefault::ALL {
                         ui.selectable_value(&mut draft.sends_default, level, crate::localization::text(level.label()));
                     }
-                },
-            );
+                });
         }
         Control::Check(text) => {
             let mut value = false;
@@ -1207,7 +1208,7 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
         }
         Control::Choice(text, value) | Control::ChoiceOptions(text, value, _) => {
             ui.add_enabled_ui(false, |ui| {
-                egui::ComboBox::new(id, label(text)).selected_text(crate::localization::text(value)).show_ui(ui, |_| {});
+                crate::widgets::value_box(egui::ComboBox::new(id, label(text))).selected_text(crate::localization::text(value)).show_ui(ui, |_| {});
             })
             .response
             .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
@@ -1217,7 +1218,8 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                 ui.horizontal(|ui| {
                     let caption = ui.label(label(text));
                     let mut shown = crate::localization::text(value).to_string();
-                    ui.add(egui::TextEdit::singleline(&mut shown).desired_width(96.0)).labelled_by(caption.id);
+                    // The value can't be scrolled while it is off, so the field grows to show all of it.
+                    ui.add(egui::TextEdit::singleline(&mut shown).desired_width(96.0).clip_text(false)).labelled_by(caption.id);
                 });
             })
             .response
@@ -1233,7 +1235,7 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                 let mut selected = 0usize;
                 ui.indent(id, |ui| {
                     for (value_index, value) in values.iter().enumerate() {
-                        ui.radio_value(&mut selected, value_index, crate::localization::text(value));
+                        crate::widgets::radio_value(ui, &mut selected, value_index, crate::localization::text(value));
                     }
                 });
             })

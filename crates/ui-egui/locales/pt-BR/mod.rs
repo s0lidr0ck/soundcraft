@@ -307,6 +307,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Track Color" => "Cor da faixa",
         "Track Height" => "Altura da faixa",
         "Track options" => "Opções da faixa",
+        "Automation lane" => "Faixa de automação",
         "Track tint in the Edit window" => "Tonalidade das faixas na janela Edit",
         "Tracks" => "Faixas",
         "Transport" => "Transporte",
@@ -1388,6 +1389,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Reconnect it, then use Reconnect audio device in Setup › Playback Engine." => {
             "Reconecte-o e use Reconectar dispositivo de áudio em Configurar › Mecanismo de reprodução."
         }
+        "Recording from “{name}”: the default audio input did not open." => "Gravando de “{name}”: a entrada de áudio padrão não abriu.",
         "Recording stopped: {cause} The take is kept up to there. {then}" => "Gravação interrompida: {cause} A gravação foi mantida até aqui. {then}",
         "Recording stopped: {what} The take is kept up to there. {then}" => "Gravação interrompida: {what} A gravação foi mantida até aqui. {then}",
         "Remove configuration" => "Remover configuração",

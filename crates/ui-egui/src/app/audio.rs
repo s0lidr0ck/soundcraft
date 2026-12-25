@@ -58,6 +58,16 @@ impl SoundApp {
         }
     }
 
+    /// Says, as a take starts, which input it records from when that isn't the one expected: a take
+    /// from another microphone is only noticed afterwards.
+    pub(super) fn say_fallback_input(&mut self) {
+        let Some(r) = self.recorder.as_ref().filter(|r| r.fell_back) else { return };
+        self.ui.say(match &self.ui.audio.input {
+            Some(chosen) => crate::localized_format!("Recording from “{name}”: “{chosen}” is not connected.", name = r.device_name, chosen = chosen),
+            None => crate::localized_format!("Recording from “{name}”: the default audio input did not open.", name = r.device_name),
+        });
+    }
+
     /// Stop the transport, keeping a take in progress, when the audio output fails.
     pub(super) fn watch_output(&mut self) {
         let Some(p) = &self.player else { return };
@@ -82,7 +92,8 @@ impl SoundApp {
             self.stop_play_unasked();
         }
         self.ui.status = if recording {
-            crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then)
+            let stopped = crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then);
+            self.with_stop_note(stopped)
         } else if playing {
             crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then)
         } else {
@@ -90,8 +101,8 @@ impl SoundApp {
         };
     }
 
-    /// Stop recording, keeping the take, when the input device or the disk fails, and say as soon
-    /// as a slow disk loses input.
+    /// Stop recording, keeping the take, when the input device, the disk or the take writer fails,
+    /// and say as soon as a slow disk loses input.
     pub(super) fn watch_input(&mut self) {
         let recording = self.engine.transport.recording;
         let Some(r) = &mut self.recorder else { return };
@@ -103,6 +114,12 @@ impl SoundApp {
             }
             return;
         };
+        self.input_failed(trouble);
+    }
+
+    /// Ends a take whose input, disk or writer failed, keeping it, and says why.
+    pub(super) fn input_failed(&mut self, trouble: Trouble) {
+        let recording = self.engine.transport.recording;
         if recording {
             self.stop_play_unasked();
         }
@@ -113,12 +130,22 @@ impl SoundApp {
                 (what, crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine."))
             }
             Trouble::Disk(what) => (what, crate::localization::text("Check the disk, then record again.")),
+            Trouble::Bug(what) => (what, crate::localization::text("Save the session, then record again.")),
         };
         self.ui.status = if recording {
-            crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then)
+            let stopped = crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then);
+            self.with_stop_note(stopped)
         } else {
             crate::localized_format!("Audio input: {what} {then}", what = what, then = then)
         };
+    }
+
+    /// `stopped`, the status of a stop the app made on its own, with what that Stop found wrong with a take's files.
+    fn with_stop_note(&mut self, stopped: String) -> String {
+        match self.stop_note.take() {
+            Some(note) => format!("{stopped} {note}"),
+            None => stopped,
+        }
     }
 
     /// Reopen the audio devices, keeping a take in progress.
@@ -236,6 +263,67 @@ impl SoundApp {
         out
     }
 
+    /// The state the session holds in each of `slots`.
+    pub(super) fn plugin_states_in(&self, slots: &[(soundcraft_model::TrackId, usize)]) -> StoredStates {
+        let held = |&(track, slot): &(soundcraft_model::TrackId, usize)| {
+            let t = self.engine.session().track(track)?;
+            let insert = if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() };
+            Some(((track, slot), insert?.state_bytes()))
+        };
+        slots.iter().filter_map(held).collect()
+    }
+
+    /// Notes the states a width change just stored from live plugins, with what the session held there `before`.
+    pub(super) fn keep_replaced_states(&mut self, before: StoredStates) {
+        let slots: Vec<_> = before.keys().copied().collect();
+        for (at, read) in self.plugin_states_in(&slots) {
+            if let (Some(was), Some(read)) = (before.get(&at), read)
+                && was.as_ref() != Some(&read)
+            {
+                // Each stays: Undo can go back past several width changes. The same settings read again go back to
+                // what they replaced last.
+                let kept = self.replaced_states.entry(at).or_default();
+                kept.retain(|(earlier, _)| *earlier != read);
+                kept.push((read, was.clone()));
+                // No step further back can need one.
+                let excess = kept.len().saturating_sub(self.engine.history_limit);
+                kept.drain(..excess);
+            }
+        }
+    }
+
+    /// Hands the player the session. A plugin made for another width can refuse the state read from the one before it:
+    /// it is made again from the state that one replaced, which the session then holds too.
+    pub(super) fn update_player_session(&mut self) {
+        self.give_player_session();
+        let Some(p) = &self.player else { return };
+        let refused: Vec<_> = self.replaced_states.keys().copied().filter(|&(t, slot)| p.state_refused(t, slot)).collect();
+        let held = self.plugin_states_in(&refused);
+        let mut restored = false;
+        for (at, now) in held {
+            // Noted for longer: Undo can bring the state read back to a plugin that refuses it at any width.
+            let was = self.replaced_states.get(&at).and_then(|kept| kept.iter().find(|(read, _)| now.as_ref() == Some(read)));
+            if let Some(was) = was.map(|(_, was)| was.clone()) {
+                self.restore_plugin_state(at, was.as_deref());
+                restored = true;
+            }
+        }
+        if restored {
+            self.give_player_session();
+        }
+    }
+
+    fn give_player_session(&mut self) {
+        self.last_rev = self.engine.revision;
+        self.last_gen_count = self.engine.state_generation_count();
+        // Auditions that changed with the session (an insert moved while auditioned) go in the
+        // same message, so playback never pairs the new session with the old slots.
+        let auditions = self.audition_changes();
+        if let Some(p) = &self.player {
+            p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
+        }
+    }
+
     /// Takes back the states read for the new device (`polled` from the editors, then `captured`,
     /// which the session holds now) in each slot whose instance in `player` refuses them: the
     /// session and its Undo and Redo snapshots hold the state from `before` again, or none where
@@ -253,12 +341,15 @@ impl SoundApp {
             if captured.get(&(t, slot)) == Some(was) {
                 continue;
             }
-            let slot = if slot == soundcraft_mix::INSTRUMENT_SLOT { serde_json::json!("instrument") } else { serde_json::json!(slot) };
-            let state = was.as_deref().map(soundcraft_model::b64::encode);
-            let params = serde_json::json!({"track": t.0, "slot": slot, "state": state});
-            if let Err(e) = self.engine.execute("mix.insert_state", &params) {
-                log::warn!("restoring plugin state (mix.insert_state): {e}");
-            }
+            self.restore_plugin_state((t, slot), was.as_deref());
+        }
+    }
+
+    fn restore_plugin_state(&mut self, (t, slot): (soundcraft_model::TrackId, usize), was: Option<&[u8]>) {
+        let slot = if slot == soundcraft_mix::INSTRUMENT_SLOT { serde_json::json!("instrument") } else { serde_json::json!(slot) };
+        let params = serde_json::json!({"track": t.0, "slot": slot, "state": was.map(soundcraft_model::b64::encode)});
+        if let Err(e) = self.engine.execute("mix.insert_state", &params) {
+            log::warn!("restoring plugin state (mix.insert_state): {e}");
         }
     }
 }

@@ -14,6 +14,9 @@ impl SoundApp {
         // copy appended last time before appending the still-pending batch again: otherwise a
         // single queued key press would arrive once per hidden tick and run N times on restore.
         self.remove_injected(raw);
+        if !self.synthetic_pointer_active {
+            crate::framework::hold_scripted_button(ctx, None);
+        }
         self.release_scripted_modifiers(ctx, &mut raw.events);
         self.host_keys_down = None;
         // An expired key/scroll batch was already stripped from the retained input above. A UI
@@ -77,8 +80,9 @@ impl SoundApp {
         }
         let mut injected = Vec::with_capacity(batch.len() * 2);
         for e in &batch {
-            if let egui::Event::PointerButton { pressed: true, modifiers, .. } = e {
+            if let egui::Event::PointerButton { pressed: true, modifiers, button, .. } = e {
                 self.synthetic_pointer_active = true;
+                crate::framework::hold_scripted_button(ctx, Some(*button));
                 self.synthetic_modifiers = Some(*modifiers).filter(egui::Modifiers::any);
             }
             if let egui::Event::PointerButton { pos, .. } | egui::Event::PointerMoved(pos) = e {
@@ -165,7 +169,8 @@ impl SoundApp {
         for (file, pos) in std::mem::take(&mut self.pending_drops) {
             // As before, one dropped audio file goes to the window or track under the pointer;
             // the rest are left to the shell.
-            let claim = !claimed && sampler_window::is_audio_name(file.path());
+            // While a session is being opened, all of them are: they wait for it.
+            let claim = !claimed && !self.opening.pending() && sampler_window::is_audio_name(file.path());
             let sampler = self.drop_track_in_front(pos).filter(|_| claim);
             // A response is read from its path, so a browser's drop (bytes, no path) is the shell's.
             // Where an IR Reverb window and a sampler target are both under the pointer, the one
@@ -194,7 +199,7 @@ impl SoundApp {
                         let r = self.run("mix.sampler_load", json!({"track": track.0, "path": path}));
                         self.sample_loaded(track, path, r);
                     }
-                    Err(e) => self.ui.status = crate::localization::error_text(&e.to_string()),
+                    Err(e) => self.ui.say(crate::localization::error_text(&e.to_string())),
                 }
             } else {
                 self.sample_reads.push(sampler_window::SampleRead { track, file });
@@ -209,7 +214,7 @@ impl SoundApp {
             Ok(path) => {
                 let _ = self.run("mix.impulse_load", json!({"track": track.0, "slot": slot, "path": path}));
             }
-            Err(e) => self.ui.status = crate::localization::error_text(&e.to_string()),
+            Err(e) => self.ui.say(crate::localization::error_text(&e.to_string())),
         }
     }
 }

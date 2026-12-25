@@ -23,6 +23,7 @@ use crate::localization::text;
 use crate::shortcuts::{parse, written};
 use craft_keymap::{Binding, Chord, CommandDef, Keymap, Mods, Overrides, Platform, Scope, Scopes};
 use egui::{Key, Modifiers};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -395,34 +396,25 @@ pub fn shortcut_of(id: &str) -> Option<String> {
     current().shortcut_of(id)
 }
 
-/// The tooltip of a button that runs `id`, in the interface language. `text` ends with the command's default keys in
-/// brackets; once it has others those are named, and with none left the brackets go.
-pub fn tip(text: &'static str, id: &str, mac: bool) -> std::borrow::Cow<'static, str> {
-    tip_with(text, id, None, mac)
+/// The keys `id` has now, as the registry writes them, for a button that runs it. None when it has none.
+pub fn keys_of(id: &str) -> Vec<Cow<'static, str>> {
+    shortcut_of(id).map(Cow::Owned).into_iter().collect()
 }
 
-/// As [`tip`], for a command that `second`, named in the brackets too, runs as well: it is no longer named once it was given
-/// to another command.
-pub fn tip_with(text: &'static str, id: &str, second: Option<&str>, mac: bool) -> std::borrow::Cow<'static, str> {
-    let text = crate::localization::text(text);
-    if shortcut_of(id).as_deref() == default_of(id) && second.is_none_or(|key| current().taker_of(key, id).is_none()) {
-        return text.into();
+/// As [`keys_of`], for a command that `also` runs as well, which is named first. It is left out once it was given to
+/// another command, or the command has other keys than its default.
+pub fn keys_with(id: &str, also: &'static str) -> Vec<Cow<'static, str>> {
+    let mut keys = keys_of(id);
+    if shortcut_of(id).as_deref() == default_of(id) && current().taker_of(also, id).is_none() {
+        keys.insert(0, also.into());
     }
-    let name = without_keys(text);
-    let keys = shown(id, mac);
-    if keys.is_empty() { name.into() } else { format!("{name} ({keys})").into() }
+    keys
 }
 
-/// The tooltip of a button that does what `keys` do, of a command with several. They are in brackets at the end of
-/// `text`, and the brackets go once one of them was given to another command.
-pub fn tip_of_keys(text: &'static str, keys: &[&str]) -> &'static str {
-    let text = crate::localization::text(text);
-    if keys.iter().any(|k| given_away(k)) { without_keys(text) } else { text }
-}
-
-/// A tooltip without the keys in brackets at its end.
-fn without_keys(text: &str) -> &str {
-    text.rfind(['(', '（']).and_then(|at| text.get(..at)).unwrap_or(text).trim_end()
+/// `shown`, for a button that does what `keys` do, of a command with several. None once one of them was given to
+/// another command.
+pub fn keys_while_free(shown: &'static str, keys: &[&str]) -> Vec<Cow<'static, str>> {
+    if keys.iter().any(|k| given_away(k)) { Vec::new() } else { vec![shown.into()] }
 }
 
 /// Whether `key`, one of a command with several, was given to another command.

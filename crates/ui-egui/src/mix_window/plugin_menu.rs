@@ -1,6 +1,22 @@
 use super::modifiers::{ALL_TRACKS, SELECTED_TRACKS};
 use super::{Color32, Rect, SoundApp, TrackId, TrackKind, Ui, json, pos2, vec2};
 
+/// An occupied slot's context menu keeps the searchable picker under Replace.
+pub(super) fn occupied_insert_actions(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize) {
+    let mut bypassed =
+        app.engine.session().track(id).and_then(|track| track.mixer.inserts.get(slot)).and_then(Option::as_ref).is_some_and(|insert| insert.bypass);
+    if ui.checkbox(&mut bypassed, crate::localization::text("Bypass")).changed() {
+        run_pick(app, ui, "mix.insert_bypass", json!({"track": id.0, "slot": slot, "value": bypassed}));
+    }
+    if ui.button(crate::localization::text("Remove Insert")).clicked() {
+        run_pick(app, ui, "mix.insert_remove", json!({"track": id.0, "slot": slot}));
+    }
+    capture_item(app, ui, id, json!(slot), slot);
+    ui.separator();
+    ui.menu_button(crate::localization::text("Replace"), |ui| plugin_menu_with_search(app, ui, id, slot, false, "replace-plugin-search"));
+    move_or_copy_menus(app, ui, id, slot);
+}
+
 /// An insert's menu: a search field that takes typing at once, then (until something is typed)
 /// Bypass, removal, moving and copying, and the plugins by category and format. On an instrument
 /// or MIDI track it also offers the instruments, in a group of their own: picking one loads it as
@@ -43,6 +59,7 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
         if ui.button(crate::localization::text("no insert")).clicked() {
             run_pick(app, ui, "mix.insert_remove", json!({"track": id.0, "slot": slot}));
         }
+        capture_item(app, ui, id, json!(slot), slot);
         move_or_copy_menus(app, ui, id, slot);
         ui.separator();
     }
@@ -274,10 +291,11 @@ fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize)
         ui.menu_button(label, |ui| {
             // Built only while the submenu is open.
             let s = app.engine.session();
+            let shown = super::find::shown(s, &app.mix_find);
             let tracks: Vec<(TrackId, String, Vec<Option<String>>)> = s
                 .tracks
                 .iter()
-                .filter(|t| super::in_mix(s, t))
+                .filter(|t| super::in_mix(s, t) || shown.contains(&t.id))
                 .map(|t| {
                     let names = t
                         .mixer
@@ -345,9 +363,10 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
                     p.close_editor(id, slot);
                     ui.close();
                 }
+                capture_item(app, ui, id, json!("instrument"), slot);
             } else if ui.button(crate::localization::text("Open Plugin Editor")).clicked() {
                 if let Err(e) = p.open_editor(id, slot) {
-                    app.ui.status = format!("{}: {}", info.name, crate::localization::error_text(&e.to_string()));
+                    app.ui.say(format!("{}: {}", info.name, crate::localization::error_text(&e.to_string())));
                 }
                 ui.close();
             }
@@ -376,6 +395,20 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     }
 }
 
+/// "Capture Thumbnail" while the plugin's own editor window is open: its picture becomes the plugin's tile in the
+/// grids (`ui.plugin_thumbnail`). Left out where windows can't be captured.
+fn capture_item(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot_param: serde_json::Value, slot: usize) {
+    if !crate::plugin_thumbnails::CAN_CAPTURE || !app.player.as_ref().is_some_and(|p| p.editor_open(id, slot)) {
+        return;
+    }
+    if ui.button(crate::localization::text("Capture Thumbnail")).clicked() {
+        if let Err(e) = app.run("ui.plugin_thumbnail", json!({"track": id.0, "slot": slot_param})) {
+            app.ui.say(crate::localization::error_text(&e));
+        }
+        ui.close();
+    }
+}
+
 /// Loads the instrument picked in an insert's menu as the track's instrument, as the Instrument
 /// section does, and shows that section, where it now lives.
 fn pick_insert_instrument(app: &mut SoundApp, ui: &Ui, id: TrackId, plugin: &str) {
@@ -393,7 +426,7 @@ fn pick_insert_instrument(app: &mut SoundApp, ui: &Ui, id: TrackId, plugin: &str
 /// window, and the status line says how many tracks took it and why the others didn't. The plugin the
 /// slot already holds is only opened: inserting it again would reset its settings (#2563).
 fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &str) {
-    let tracks = match insert_reach(ui.input(|i| i.modifiers)) {
+    let tracks = match track_reach(ui.input(|i| i.modifiers)) {
         Reach::One => None,
         Reach::All => Some(json!("all")),
         Reach::Selected => {
@@ -459,7 +492,7 @@ pub(crate) fn pick_instrument(app: &mut SoundApp, id: TrackId, plugin: &str) {
     if let Some(kept) = keep_held(app, id, slot, plugin) {
         let name = plugin_info(plugin).map_or(plugin, |p| p.name);
         let track = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
-        app.ui.status = crate::plugin_browser::kept_note(&kept, name, &track, slot);
+        app.ui.say(crate::plugin_browser::kept_note(&kept, name, &track, slot));
     } else if let Err(e) = app.run("mix.instrument", json!({"track": id.0, "plugin": plugin})) {
         app.ui.status = crate::localization::error_text(&e);
     }
@@ -508,15 +541,15 @@ pub(super) fn quick_menu_many_tracks_hint(mac: bool, instruments: bool) -> Strin
     }
 }
 
-/// The tracks a plugin picked from an insert's menu goes on.
+/// The tracks a pick in a menu reaches, by the keys held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Reach {
+pub(super) enum Reach {
     One,
     Selected,
     All,
 }
 
-fn insert_reach(m: egui::Modifiers) -> Reach {
+pub(super) fn track_reach(m: egui::Modifiers) -> Reach {
     if SELECTED_TRACKS.held(m) {
         Reach::Selected
     } else if ALL_TRACKS.held(m) {
@@ -986,10 +1019,10 @@ mod tests {
     #[test]
     fn the_track_keys_reach_selected_and_all_and_nothing_else_widens() {
         use egui::Modifiers;
-        assert_eq!(insert_reach(Modifiers::ALT | Modifiers::SHIFT), Reach::Selected);
-        assert_eq!(insert_reach(Modifiers::ALT), Reach::All);
+        assert_eq!(track_reach(Modifiers::ALT | Modifiers::SHIFT), Reach::Selected);
+        assert_eq!(track_reach(Modifiers::ALT), Reach::All);
         for m in [Modifiers::NONE, Modifiers::SHIFT, Modifiers::COMMAND, Modifiers::COMMAND | Modifiers::ALT] {
-            assert_eq!(insert_reach(m), Reach::One, "{m:?}");
+            assert_eq!(track_reach(m), Reach::One, "{m:?}");
         }
     }
 

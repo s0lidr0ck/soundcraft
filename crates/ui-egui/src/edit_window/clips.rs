@@ -451,6 +451,73 @@ fn midi_pitch_span(clip: &Clip) -> (u8, u8) {
     if lo > hi { (48, 72) } else { (lo.saturating_sub(2), hi.saturating_add(2)) }
 }
 
+/// Publish a settled clip under its lane's passive list without adding a pointer or focus target.
+pub(super) fn describe_settled_clip(cl: &ClipLane<'_>, ui: &egui::Ui, list: egui::Id, list_name: Option<&str>, clip: &Clip) {
+    let lane = cl.painter.clip_rect();
+    let bounds = clip_rect(cl.s, cl.tl, cl.lane, clip).intersect(lane);
+    if !ui.is_visible() || !bounds.is_positive() {
+        return;
+    }
+    use crate::localization::text;
+    use egui::accesskit::{Rect as AccessRect, Role};
+    let kind = match &clip.content {
+        ClipContent::Audio { .. } => text("Audio"),
+        ClipContent::Midi { .. } => text("MIDI"),
+        ClipContent::Video { .. } => text("Video"),
+    };
+    let access_bounds = |r: Rect| AccessRect::new(f64::from(r.min.x), f64::from(r.min.y), f64::from(r.max.x), f64::from(r.max.y));
+    let ctx = ui.ctx();
+    if !ctx.has_accesskit_node(list) {
+        ctx.register_accesskit_parent(list, ui.unique_id());
+        if ctx
+            .accesskit_node_builder(list, |node| {
+                node.set_role(Role::List);
+                if let Some(name) = list_name.filter(|name| !name.trim().is_empty()) {
+                    node.set_label(name);
+                }
+                node.set_bounds(access_bounds(lane));
+            })
+            .is_none()
+        {
+            return;
+        }
+    }
+    let id = ui.scope_id().with(("timeline_clip", clip.id.0));
+    ctx.register_accesskit_parent(id, list);
+    let _ = ctx.accesskit_node_builder(id, |node| {
+        let s = cl.s;
+        let format = s.edit.main_counter;
+        let start = s.format_position(clip.start, format);
+        let length = soundcraft_time::format_length(clip.start, clip.length, format, s.sample_rate, &s.tempo, s.frame_rate);
+        let name = if clip.name.trim().is_empty() { text("Clip") } else { &clip.name };
+        node.set_role(Role::ListItem);
+        node.set_label(format!("{name}, {kind}, {}: {start}, {}: {length}", text("Start"), text("Length")));
+        let mut states =
+            [clip.muted.then(|| text("Mute")), clip.edit_locked.then(|| text("Edit locked")), clip.time_locked.then(|| text("Time locked"))]
+                .into_iter()
+                .flatten();
+        if let Some(state) = states.next() {
+            let mut description = state.to_owned();
+            for state in states {
+                description.push_str(", ");
+                description.push_str(state);
+            }
+            node.set_description(description);
+        }
+        node.set_read_only();
+        node.set_selected(clip_selected(s, cl.track, clip));
+        node.set_bounds(access_bounds(bounds));
+    });
+}
+
+fn clip_selected(s: &Session, track: &Track, clip: &Clip) -> bool {
+    s.edit.selected_clips.contains(&clip.id)
+        || (s.edit.selected_tracks.contains(&track.id)
+            && !s.edit.selection.is_empty()
+            && s.edit.selection.start <= clip.start
+            && s.edit.selection.end >= clip.end())
+}
+
 /// `cut`: how the clip meets its neighbours in its playlist (see [`clip_cuts`]).
 pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool) {
     let ClipLane { app, painter, s, track, tl, lane, backdrop, .. } = *cl;
@@ -458,7 +525,7 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
     let (x0, x1) = (r.min.x, r.max.x);
     // The time selection counts on a selected track only.
     let range = (s.edit.selected_tracks.contains(&track.id) && !s.edit.selection.is_empty()).then_some(s.edit.selection);
-    let selected = s.edit.selected_clips.contains(&clip.id) || range.is_some_and(|sel| sel.start <= clip.start && sel.end >= clip.end());
+    let selected = clip_selected(s, track, clip);
     let greyed = clip.muted || dim;
     let color = clip.color.unwrap_or(track.color);
     let paint = |selected: bool| {
@@ -579,13 +646,10 @@ fn draw_clip_content(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
                     }
                 }
             } else {
-                text_pill(
+                missing_pill(
                     &painter.with_clip_rect(painter.clip_rect().intersect(body_r)),
-                    body_r.center(),
-                    Align2::CENTER_CENTER,
+                    body_r,
                     crate::localization::text("media offline").to_owned(),
-                    regular(10.0),
-                    Color32::WHITE,
                 );
             }
         }
@@ -662,10 +726,10 @@ fn draw_gain_line(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     let show_gain = s.edit.flag("view.clip.gain_line") && (!clip.gain_env.is_empty() || clip.gain_db.abs() > 0.01 || track.view == "clip_gain");
     if show_gain && body_r.height() > 12.0 {
         let pts = super::gain_line::line_points(s, tl, clip, body_r);
-        // Breakpoints a trim has left past the clip's edges stay in the envelope but draw nothing.
+        // A breakpoint near an edge draws no dot past it.
         let painter = painter.with_clip_rect(body_r.intersect(painter.clip_rect()));
         // Each part of the clip takes the ink that reads on its body.
-        for p in pts.iter().skip(1).take(clip.gain_env.len()) {
+        for p in pts.iter().skip(1).take(pts.len().saturating_sub(2)) {
             if g.covered.is_some_and(|(a, b)| (a..=b).contains(&p.x)) {
                 painter.circle_filled(*p, 3.5, MARK_HALO);
                 painter.circle_filled(*p, 2.5, MARK_CORE);
@@ -870,12 +934,22 @@ pub(super) const PILL_BG: Color32 = Color32::from_black_alpha(150);
 /// The FX mark's pale yellow, light enough for 4.5:1 on the pill.
 pub(super) const FX_MARK: Color32 = Color32::from_rgb(255, 240, 150);
 
+/// Says in the middle of `body` that a clip's file is missing, on the theme's red so it stands out from the clip.
+pub(crate) fn missing_pill(painter: &egui::Painter, body: Rect, text: String) {
+    let t = Tokens::current();
+    pill(painter, body.center(), Align2::CENTER_CENTER, text, regular(10.0), t.missing_text, t.missing);
+}
+
 /// `text` in `ink` on a dark pill like the name's, placed by `align` at `at`, so it reads on any
 /// clip body.
-fn text_pill(painter: &egui::Painter, at: Pos2, align: Align2, text: String, font: egui::FontId, ink: Color32) {
+pub(crate) fn text_pill(painter: &egui::Painter, at: Pos2, align: Align2, text: String, font: egui::FontId, ink: Color32) {
+    pill(painter, at, align, text, font, ink, PILL_BG);
+}
+
+fn pill(painter: &egui::Painter, at: Pos2, align: Align2, text: String, font: egui::FontId, ink: Color32, ground: Color32) {
     let galley = painter.layout_no_wrap(text, font, ink);
     let rect = align.anchor_size(at, galley.size() + vec2(2.0 * PILL_PAD, 2.0));
-    painter.rect_filled(rect, CornerRadius::same(3), PILL_BG);
+    painter.rect_filled(rect, CornerRadius::same(3), ground);
     painter.galley(rect.center() - galley.size() * 0.5, galley, ink);
 }
 

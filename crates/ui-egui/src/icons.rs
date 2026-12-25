@@ -123,6 +123,10 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
             painter.line_segment([p(r, 0.5, 0.25), p(r, 0.5, 0.75)], s);
             painter.line_segment([p(r, 0.25, 0.5), p(r, 0.75, 0.5)], s);
         }
+        "search" => {
+            painter.circle_stroke(p(r, 0.43, 0.43), r.width() * 0.24, s);
+            painter.line_segment([p(r, 0.61, 0.61), p(r, 0.84, 0.84)], Stroke::new(s.width * 1.4, c));
+        }
         "minus" => {
             painter.line_segment([p(r, 0.25, 0.5), p(r, 0.75, 0.5)], s);
         }
@@ -225,6 +229,12 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
             painter.line_segment([p(r, 0.12, 0.32), p(r, 0.88, 0.32)], s);
             painter.circle_stroke(p(r, 0.38, 0.72), r.width() * 0.16, s);
             painter.circle_stroke(p(r, 0.62, 0.72), r.width() * 0.16, s);
+        }
+        "track_to_editor" => {
+            // A track row above, the editor below, and the line that ties them.
+            painter.line_segment([p(r, 0.12, 0.2), p(r, 0.88, 0.2)], s);
+            painter.line_segment([p(r, 0.5, 0.2), p(r, 0.5, 0.56)], s);
+            painter.rect_stroke(Rect::from_min_max(p(r, 0.12, 0.56), p(r, 0.88, 0.88)), 1.0, s, egui::StrokeKind::Middle);
         }
         "insertion_follows" => {
             // The insertion line, a lead, and the playhead arrow it follows.

@@ -1,4 +1,5 @@
 use super::{Align2, Rect, Sense, SoundApp, Tokens, json, mono, pos2, vec2};
+use crate::keymap::keys_of;
 
 pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
     // craft-ui's tool bar holds each row of buttons: the toolbar role and a name for assistive technology. It lies flat
@@ -24,27 +25,39 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
             let flags = app.engine.session().edit.flags.clone();
             let expanded = flags.contains("view.transport.expanded");
             bar("Transport controls").show(ui, |ui, _| {
-                for (icon, cmd) in [
-                    ("rtz", "transport.rtz"),
-                    ("rewind", "transport.rewind"),
-                    ("stop", "transport.stop"),
-                    ("play", "transport.play"),
-                    ("ffwd", "transport.fast_forward"),
-                    ("end", "transport.go_to_end"),
-                    ("record", "transport.record"),
+                // The same names and keys as the Edit toolbar's transport, so both read the same.
+                for (icon, cmd, name) in [
+                    ("rtz", "transport.rtz", "Return to Zero"),
+                    ("rewind", "transport.rewind", "Rewind"),
+                    ("stop", "transport.stop", "Stop"),
+                    ("play", "transport.play", "Play"),
+                    ("ffwd", "transport.fast_forward", "Fast Forward"),
+                    ("end", "transport.go_to_end", "Go to End"),
+                    ("record", "transport.record", "Record"),
                 ] {
                     let size = vec2(34.0, 26.0);
-                    if cmd == "transport.play" {
-                        crate::toolbar::play_button(app, ui, size);
-                        continue;
-                    }
-                    let resp = crate::widgets::icon_button(ui, size, icon, cmd == "transport.record" && app.engine.transport.recording, cmd);
+                    let resp = match cmd {
+                        "transport.play" => {
+                            crate::toolbar::play_button(app, ui, size);
+                            continue;
+                        }
+                        "transport.record" => {
+                            crate::widgets::icon_button(ui, size, icon, app.engine.transport.recording, name, &crate::toolbar::record_keys())
+                        }
+                        _ => crate::widgets::icon_action(ui, size, icon, name, &keys_of(cmd)),
+                    };
                     if cmd == "transport.record"
                         && let Some(why) = app.record_hint()
                     {
                         egui::Tooltip::for_widget(&resp).show(|ui| ui.label(why));
                     }
-                    if resp.clicked() {
+                    // Rewind and Fast Forward act once when let go, even after a long hold.
+                    let acts = if matches!(cmd, "transport.rewind" | "transport.fast_forward") {
+                        crate::widgets::acts_on_release(&resp)
+                    } else {
+                        resp.clicked()
+                    };
+                    if acts {
                         let _ = app.run(cmd, json!({}));
                     }
                 }
@@ -354,7 +367,7 @@ mod tests {
         );
         h.run_steps(4);
         let controls = h.get_by_role_and_label(Role::Toolbar, "Transport controls");
-        for name in ["transport.rtz", "transport.stop", "transport.record"] {
+        for name in ["Return to Zero", "Stop", "Record"] {
             let name = crate::localization::text(name);
             assert!(controls.query_by_role_and_label(Role::Button, name).is_some(), "{name} is a button of the bar");
         }

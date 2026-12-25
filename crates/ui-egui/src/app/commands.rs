@@ -38,6 +38,15 @@ impl SoundApp {
         }
     }
 
+    fn announce_block_trim(&mut self, v: &Value) {
+        self.ui.status = match v["trimmed"].as_u64().unwrap_or(0) {
+            0 => return,
+            1 => crate::localized_format!("Trimmed 1 clip"),
+            n => crate::localized_format!("Trimmed {n} clips", n = n),
+        };
+        self.ui.announce_status();
+    }
+
     /// Keeps the Fretboard's fingerings in step with a note command that succeeded: an added note
     /// moves the stored fingerings of the same-pitch notes it sorts ahead of, and a fret write then
     /// remembers its string for every caller, panel or automation alike (the parameter counts
@@ -97,6 +106,28 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// Say what command `id` did, where the change may be away from focus.
+    fn announce_result(&mut self, id: &str, params: &Value, v: &Value) {
+        match id {
+            "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" | "edit.move_block" => self.announce_clip_move(v),
+            "edit.trim_block" => self.announce_block_trim(v),
+            "edit.paste" => self.announce_paste(v),
+            "mix.load_plugin_preset" => self.reopen_loaded_editors(id, params),
+            "edit.invert_clip_mute" => self.announce_clip_mute_inversion(v),
+            "track.group_suspend_all" => self.announce_group_suspension(),
+            "edit.consolidate" => self.explain_video_only_consolidate(params, v),
+            "edit.fades_create" => self.report_fades(v),
+            "track.split_into_mono" => self.report_split(v),
+            "markers.recall" => self.show_marker_gone_to(v),
+            "markers.next" | "markers.previous" => {
+                self.show_marker_gone_to(v);
+                self.say_marker_gone_to(id == "markers.next", v);
+            }
+            _ if id.starts_with("midi.pattern_") => midi_editor::patterns::report(self, id, v),
+            _ => {}
+        }
+    }
+
     /// Said aloud too: the groups list that shows the change may be out of view or focus. Names the
     /// mode, not every group: one can be turned on again during a suspension.
     fn announce_group_suspension(&mut self) {
@@ -132,14 +163,27 @@ impl SoundApp {
         }
     }
 
-    /// After command `id` succeeded, let go of the autosave of a session it replaced (`replacing`;
+    /// After command `id` succeeded, forget the plugin edits a save couldn't read, and let go of the autosave of a session it replaced (`replacing`;
     /// kept when `keep_take`), or of one a save made unneeded, unless a take Stop couldn't read
     /// still waits in its plan.
     fn release_autosave_after(&mut self, id: &str, replacing: bool, keep_take: bool) {
+        // What a save couldn't take from a plugin was best effort: it isn't an unsaved change to ask about again.
+        if matches!(id, "session.save" | "session.save_as") {
+            self.editor_states_unread.clear();
+        }
         if replacing {
             self.release_autosave(keep_take);
         } else if id.starts_with("session.save") && !self.engine.is_dirty() && self.take_plan.is_none() {
             self.release_autosave(false);
+        }
+    }
+
+    /// Says what an import or a save that went through could not do.
+    fn say_warning(&mut self, id: &str, result: &Value) {
+        let says =
+            matches!(id, "file.import_audio" | "session.save" | "session.save_as" | "session.save_copy" | "file.export_selected_tracks_as_session");
+        if let Some(why) = result["warning"].as_str().filter(|_| says) {
+            self.ui.say(crate::localization::error_text(why));
         }
     }
 
@@ -151,6 +195,30 @@ impl SoundApp {
         let document_error =
             matches!(e, soundcraft_engine::EngineError::BadParams(..)) && soundcraft_engine::find_command(id).is_some_and(|spec| spec.undoable);
         self.document_command_status = document_error.then(|| self.ui.status.clone());
+    }
+
+    /// Why `id` can't run while a session is being opened, if it can't.
+    fn refused_while_opening(&mut self, id: &str) -> Option<String> {
+        if !self.opening.pending() {
+            return None;
+        }
+        // The new session would cut a take short, and a save could replace the file being read.
+        // (the save before quitting goes ahead: the other session isn't opened after it)
+        let quitting = self.dialogs.saves_to_quit() && !self.remote_request;
+        let save = id.starts_with("session.save");
+        if self.opening.busy() && (id == "transport.record" || (save && !quitting)) {
+            self.ui.say(crate::opening::wait_for_it().into());
+            return Some(self.ui.status.clone());
+        }
+        // An agent's edit would land in the session about to be replaced, whether it asks for it or
+        // queued the input that does (a click in a dialog).
+        // (some commands write to the session without an undo step)
+        let agent = self.remote_request || crate::control::gesture_pending(self);
+        let writes =
+            ["session.", "track.", "clip.", "mix.", "midi.", "event.", "setup.", "options.", "video."].iter().any(|group| id.starts_with(group));
+        let edits = matches!(id, "edit.undo" | "edit.redo" | "mix.insert_state" | "transport.record")
+            || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable || (c.journal && writes && !save));
+        (agent && edits).then(|| "a session is being opened: wait until `ui.inspect` reports `opening` as null, or run `session.open.cancel`".into())
     }
 
     /// Stores the live settings of the plugins `id` makes again (moved, given a preset, or on a track it makes stereo).
@@ -220,6 +288,24 @@ impl SoundApp {
         result
     }
 
+    /// Stores the live state of the plugins the command `id` copies, replaces, removes or makes again: a copy is made
+    /// from the stored state, and Undo brings a plugin back with it. Refuses a width change whose plugins' state can't
+    /// be stored, as those made for the new width would go back to older settings.
+    fn store_taken_plugin_states(&mut self, id: &str, params: &Value) -> Result<(), String> {
+        let slots = self.engine.plugin_slots_taken(id, params);
+        let rewidens = matches!(id, "track.change_width" | "setup.main_format");
+        let before = if rewidens { self.plugin_states_in(&slots) } else { Default::default() };
+        let unstored = self.capture_plugin_states_of(&slots);
+        // Also when the change is refused below: what was stored is then what the next try finds.
+        self.keep_replaced_states(before);
+        if rewidens && !unstored.is_empty() {
+            let why = "couldn't store the plugins' current settings, so the width wasn't changed";
+            self.ui.status = crate::localization::text(why).to_string();
+            return Err(why.to_string());
+        }
+        Ok(())
+    }
+
     fn run_following(&mut self, id: &str, mut params: Value, follow_notes: bool) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
         // Every direct control command takes this path. Do not let one adopt media or open
@@ -231,6 +317,7 @@ impl SoundApp {
             return result;
         }
         self.add_timeline_width(id, &mut params);
+        midi_editor::patterns::name_open_clip(self, id, &mut params);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
         }
@@ -239,6 +326,9 @@ impl SoundApp {
                 self.document_command_status = None;
             }
             return r;
+        }
+        if let Some(why) = self.refused_while_opening(id) {
+            return Err(why);
         }
         if crate::export::is_detached(id) {
             return self.run_detached_export(id, &params);
@@ -261,10 +351,7 @@ impl SoundApp {
             self.apply_editor_edits();
             self.capture_plugin_states();
         } else {
-            // A copy is made from the stored state, and Undo brings a replaced or removed plugin
-            // back with it.
-            let slots = self.engine.plugin_slots_taken(id, &params);
-            self.capture_plugin_states_of(&slots);
+            self.store_taken_plugin_states(id, &params)?;
         }
         let mut params = params;
         if id == "view.zoom_toggle" {
@@ -307,6 +394,7 @@ impl SoundApp {
         match self.engine.execute(id, &params) {
             Ok(mut v) => {
                 self.hand_off_audition(id, &mut v);
+                midi_editor::patterns::mark_open_clip(self, id, &mut v);
                 self.dialogs.session_changed(self.engine.session());
                 self.note_fingering(id, &params, &v);
                 if let Some((target, before)) = pre_fader_before {
@@ -353,6 +441,7 @@ impl SoundApp {
                     }
                 }
                 self.release_autosave_after(id, replacing, keep_take);
+                self.say_warning(id, &v);
                 if id == "app.quit" {
                     self.quit_requested = true;
                 }
@@ -370,21 +459,14 @@ impl SoundApp {
                 }
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
+                    midi_editor::patterns::forget_name(self);
                 }
-                bounce::explain_failed_plugins(self, &v);
-                match id {
-                    "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(&v),
-                    "edit.paste" => self.announce_paste(&v),
-                    "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),
-                    "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
-                    "track.group_suspend_all" => self.announce_group_suspension(),
-                    "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
-                    "edit.fades_create" => self.report_fades(&v),
-                    _ => {}
-                }
+                bounce::explain_what_is_missing(self, &v);
+                self.announce_result(id, &params, &v);
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }
+                self.mix_find.follow(self.engine.session());
                 Ok(v)
             }
             Err(e) => {
@@ -433,6 +515,40 @@ impl SoundApp {
         }
     }
 
+    /// Recalls a marker clicked in the timeline. The view stays where it is, so the second press of
+    /// a double-click lands on the marker the first one did.
+    pub(crate) fn recall_clicked_marker(&mut self, params: Value) -> Result<Value, String> {
+        let scroll = self.engine.session().edit.zoom.scroll;
+        let went = self.run("markers.recall", params);
+        self.marker_shown = None;
+        if self.engine.session().edit.zoom.scroll != scroll {
+            let _ = self.engine.execute("view.scroll", &serde_json::json!({ "to": scroll }));
+        }
+        went
+    }
+
+    /// Scrolls to the marker a command went to, if it is out of view. Playback has its own way of
+    /// following the playhead.
+    fn show_marker_gone_to(&mut self, result: &Value) {
+        if !self.engine.will_play()
+            && let Some(at) = result["at"].as_i64()
+        {
+            self.scroll_into_view(at, 0.25);
+            self.marker_shown = Some(at);
+        }
+    }
+
+    /// Says which marker Next or Previous Marker went to, or that there was none.
+    fn say_marker_gone_to(&mut self, next: bool, result: &Value) {
+        let s = self.engine.session();
+        let marker = result["at"].as_i64().and_then(|at| s.markers.iter().find(|m| m.start == at));
+        self.ui.status = match marker {
+            Some(m) => crate::edit_window::position_line(s, m),
+            None => crate::localization::text(if next { "No next marker" } else { "No previous marker" }).to_owned(),
+        };
+        self.ui.announce_status();
+    }
+
     /// The zoom commands centre the insertion point on the timeline, whose width only the window knows.
     fn add_timeline_width(&self, id: &str, params: &mut Value) {
         let [x0, _, x1, _] = self.edit_layout.timeline;
@@ -441,6 +557,15 @@ impl SoundApp {
             && let Some(p) = params.as_object_mut()
         {
             p.entry("width_px").or_insert(serde_json::json!(x1 - x0));
+        }
+    }
+
+    /// Says that Split into Mono left the track's plug-ins out of the new tracks, which can change how they sound.
+    fn report_split(&mut self, v: &Value) {
+        match v["plugins_left_out"].as_u64().unwrap_or(0) {
+            0 => {}
+            1 => self.ui.say(crate::localized_format!("Split into mono tracks without its plug-in, which stays on the original track")),
+            n => self.ui.say(crate::localized_format!("Split into mono tracks without the {n} plug-ins, which stay on the original track", n = n)),
         }
     }
 

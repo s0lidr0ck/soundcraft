@@ -96,13 +96,8 @@ fn a_click_shows_the_plugin_in_the_one_reusable_window() {
     let mut h = harness();
     let (vox, gtr) = (track(&h, "Vox"), track(&h, "Gtr"));
     // Gtr's A gets the built-in effect with the most parameters in its list, so its window is the
-    // tallest. CleanQ shows its own fixed-size editor instead of a list.
-    let big = soundcraft_dsp::plugins()
-        .iter()
-        .filter(|p| !p.is_instrument && !matches!(p.view(), Some(soundcraft_dsp::PluginView::CleanQ)))
-        .max_by_key(|p| p.params.len())
-        .unwrap()
-        .id;
+    // tallest. An equalizer shows its own wide view instead of a list.
+    let big = soundcraft_dsp::plugins().iter().filter(|p| !p.is_instrument && p.view().is_none()).max_by_key(|p| p.params.len()).unwrap().id;
     h.state_mut().engine.execute("mix.insert", &json!({"track": "Gtr", "slot": 0, "plugin": big})).unwrap();
     click(&mut h, "Insert A for Vox", Modifiers::NONE);
     assert_eq!(open(&h), vec![(vox, 0)]);
@@ -419,6 +414,8 @@ fn closing_a_window_returns_focus_to_its_insert() {
     let first = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
     let other = soundcraft_dsp::plugins().iter().find(|p| p.category == first.category && p.id != first.id).unwrap();
     h.get_by_label("Insert B for Vox").click_secondary();
+    h.run_steps(3);
+    h.get_by_label("Replace").hover();
     h.run_steps(3);
     h.get_by_label(&format!("{:?}", first.category)).hover();
     h.run_steps(3);

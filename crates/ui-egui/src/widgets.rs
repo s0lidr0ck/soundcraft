@@ -3,6 +3,7 @@
 use crate::icons;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Color32, CornerRadius, Mesh, Painter, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
+use std::borrow::Cow;
 
 /// `c` moved towards white (`k > 0`) or black (`k < 0`).
 pub fn shade(c: Color32, k: f32) -> Color32 {
@@ -226,17 +227,70 @@ pub(crate) fn named_text_field(resp: egui::Response, name: &str) -> egui::Respon
     resp
 }
 
-/// A toolbar button with an icon; `on` draws the blue selected state.
-pub fn icon_button(ui: &mut Ui, size: egui::Vec2, icon: &str, on: bool, tip: &str) -> Response {
+/// Give the slider `resp` the value the window shows for it ("On", "-6 dB"): without it a screen reader reads the bare
+/// number.
+pub(crate) fn say_value(resp: &Response, shown: impl FnOnce() -> String) {
+    let _ = resp.ctx.accesskit_node_builder(resp.id, |node| node.set_value(shown()));
+}
+
+/// A toolbar button with an icon; `on` draws the blue selected state. `label` is the untranslated
+/// name; `shortcuts` are registry-style keys ("Cmd+]"), shown in this platform's form in the tooltip
+/// and given to assistive technology apart from the name (see [`expose_shortcut`]).
+pub fn icon_button(ui: &mut Ui, size: egui::Vec2, icon: &str, on: bool, label: &str, shortcuts: &[Cow<'static, str>]) -> Response {
     let t = Tokens::current();
-    let tip = crate::localization::text(tip);
+    let name = crate::localization::text(label);
     let style = button_style(t.accent, t.text, 3);
-    let resp = IconButton::new(tip, size, &style).selected(on).single_shape_frame().show(ui, |ui, r, tint| {
+    let resp = IconButton::new(name, size, &style).selected(on).single_shape_frame().show(ui, |ui, r, tint| {
         key_light(ui.painter(), r.shrink(1.0));
         let s = r.height().min(r.width()) * 0.78;
         icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(s, s)), icon, tint);
     });
+    let tip = with_shortcut(&resp, name, shortcuts);
     resp.on_hover_text(tip)
+}
+
+/// Whether a transport key acts this frame: once, when a press that started on it is let go over
+/// it, however long it was held, or when the keyboard or a screen reader presses it.
+///
+/// egui counts a press held longer than its click window as no click at all, so `clicked()` alone
+/// would let a held key do nothing. Sensing drags too turns such a press into a drag, which ends
+/// on the release; letting go off the key cancels it, as with a click. Only the primary button
+/// acts, as with a click.
+pub fn acts_on_release(resp: &Response) -> bool {
+    let resp = resp.interact(Sense::click_and_drag());
+    resp.clicked()
+        || (resp.drag_stopped_by(egui::PointerButton::Primary) && resp.interact_pointer_pos().is_some_and(|p| resp.interact_rect.contains(p)))
+}
+
+/// `shortcuts` (registry-style, "Cmd+Shift+L") as this platform writes them: Ctrl for Cmd off macOS,
+/// key names translated, several joined with "or". `None` when there is none.
+pub fn platform_shortcut(ctx: &egui::Context, shortcuts: &[Cow<'static, str>]) -> Option<String> {
+    let mac = ctx.os().is_mac();
+    let mut parts = shortcuts.iter().map(|s| crate::shortcuts::display_shortcut(s, mac)).filter(|s| !s.is_empty());
+    let first = parts.next()?;
+    Some(parts.fold(first, |a, b| crate::localized_format!("{a} or {b}", a = a, b = b)))
+}
+
+/// Gives a control its shortcut for assistive technology, apart from its name, so the name stays the
+/// label and the shortcut is said once. It goes in AccessKit's keyboard shortcut and in the
+/// description, because the AT-SPI and UI Automation adapters don't report keyboard shortcuts yet.
+pub fn expose_shortcut(resp: &Response, shortcut: &str) {
+    resp.ctx.accesskit_node_builder(resp.id, |b| {
+        b.set_keyboard_shortcut(shortcut);
+        b.set_description(shortcut);
+    });
+}
+
+/// Exposes `shortcuts` on `resp` and returns its tooltip: the translated `name`, then the shortcut in
+/// parentheses in this platform's form, "Zoom In (Ctrl+])".
+pub fn with_shortcut(resp: &Response, name: &str, shortcuts: &[Cow<'static, str>]) -> String {
+    match platform_shortcut(&resp.ctx, shortcuts) {
+        Some(shortcut) => {
+            expose_shortcut(resp, &shortcut);
+            format!("{name} ({shortcut})")
+        }
+        None => name.to_owned(),
+    }
 }
 
 /// A compact close/delete button: craft-ui's icon button with the shared close icon.
@@ -249,13 +303,55 @@ pub fn close_button(ui: &mut Ui, label: &'static str) -> Response {
     craft_ui::buttons::IconButton::new(craft_behavior::IconId::new("close")).label(crate::localization::text(label)).show(ui).response
 }
 
+/// The button that carries out a dialog (OK, Recover): the accent, with text that reads on it.
+pub(crate) fn primary_button(label: &str) -> egui::Button<'static> {
+    let t = Tokens::current();
+    egui::Button::new(egui::RichText::new(label).strong().color(t.on_selection)).fill(t.accent)
+}
+
+/// Gives a hand-painted click area the push-button role and `name`, so screen readers hear a named
+/// button instead of an unnamed object of unknown type. `name` is already translated.
+pub fn expose_button(resp: &Response, name: &str) {
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), name));
+}
+
+/// Gives a hand-painted on/off control the toggle-button role, `name` and its pressed state.
+pub fn expose_toggle(resp: &Response, name: &str, on: bool) {
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, resp.enabled(), on, name));
+}
+
+/// Gives a hand-painted control that opens a menu the button role, `name` and a menu popup.
+pub fn expose_menu_button(resp: &Response, name: &str) {
+    expose_button(resp, name);
+    resp.ctx.accesskit_node_builder(resp.id, |b| b.set_has_popup(egui::accesskit::HasPopup::Menu));
+}
+
+/// Reports a pointer-only click or drag area as a plain container, so screen readers pass over it.
+/// For areas that repeat a named control nearby or have a menu equivalent; register them with
+/// `Sense::CLICK` or `Sense::DRAG` (not `click()`/`drag()`) so they aren't Tab stops either.
+pub fn expose_as_container(resp: &Response) {
+    resp.ctx.accesskit_node_builder(resp.id, |b| b.set_role(egui::accesskit::Role::GenericContainer));
+}
+
+/// Reports a button that runs an action (and stays up) as a push button. The shared icon and text
+/// buttons always report a pressed state, which screen readers announce as a toggle button.
+pub fn as_push_button(resp: Response) -> Response {
+    resp.ctx.accesskit_node_builder(resp.id, |b| b.clear_toggled());
+    resp
+}
+
+/// An icon button that runs an action and has no on/off state, such as Zoom In or Rewind.
+pub fn icon_action(ui: &mut Ui, size: egui::Vec2, icon: &str, label: &str, shortcuts: &[Cow<'static, str>]) -> Response {
+    as_push_button(icon_button(ui, size, icon, false, label, shortcuts))
+}
+
 /// Square text toggle used for S / M / I / record etc.
 pub fn text_toggle(ui: &mut Ui, size: egui::Vec2, text: &str, on: bool, on_color: Color32, tip: &str) -> Response {
     let t = Tokens::current();
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, tip));
     key(ui.painter(), r, &resp, if on { on_color } else { key_fill(&resp) });
-    let col = if on { t.text_dark } else { t.text };
+    let col = if on { t.text_on(on_color) } else { t.text };
     ui.painter().text(r.center(), Align2::CENTER_CENTER, text, bold((size.y * 0.62).clamp(8.0, 13.0)), col);
     resp.on_hover_text(tip)
 }
@@ -263,20 +359,14 @@ pub fn text_toggle(ui: &mut Ui, size: egui::Vec2, text: &str, on: bool, on_color
 /// Record-enable button (red dot); the caller owns track arming and command dispatch.
 pub fn rec_toggle(ui: &mut Ui, size: egui::Vec2, on: bool, tip: &str) -> Response {
     let t = Tokens::current();
-    let style = button_style(t.rec, Color32::from_rgb(218, 112, 106), 2);
+    let style = button_style(t.rec, t.rec_light, 2);
     let resp = IconButton::new(tip, size, &style).selected(on).single_shape_frame().show(ui, |ui, r, tint| {
         key_light(ui.painter(), r.shrink(1.0));
         let rad = size.y * 0.24;
         if on {
             ui.painter().circle_filled(r.center(), rad, tint);
         } else {
-            rounded_vgradient(
-                ui.painter(),
-                Rect::from_center_size(r.center(), Vec2::splat(2.0 * rad)),
-                2.0 * rad,
-                tint,
-                Color32::from_rgb(176, 76, 72),
-            );
+            rounded_vgradient(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(2.0 * rad)), 2.0 * rad, tint, t.rec_deep);
         }
         ui.painter().circle_stroke(r.center(), rad, Stroke::new(1.0, Color32::from_black_alpha(90)));
     });
@@ -774,7 +864,7 @@ impl<'a> FineSlider<'a> {
         if fine {
             slider = slider.drag_value_speed(speed);
         }
-        let mut resp = ui.add(slider);
+        let mut resp = add_slider(ui, slider);
         if curve.is_some() {
             ui.data_mut(|d| d.insert_temp(rail_id, resp.id));
             let shown = *value;
@@ -821,6 +911,50 @@ impl<'a> FineSlider<'a> {
         });
         resp
     }
+}
+
+/// Adds `slider` with a slim rail that stands out from the panel. egui paints the rail in the fill of a button,
+/// which is close to the panel's own colour. Every slider goes through here.
+pub fn add_slider(ui: &mut Ui, slider: egui::Slider<'_>) -> Response {
+    let own = ui.style().clone();
+    let edge = crate::theme::control_edge(ui.visuals());
+    ui.spacing_mut().slider_rail_height = 4.0;
+    let w = &mut ui.visuals_mut().widgets;
+    for state in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+        state.bg_fill = edge;
+    }
+    // The outline of the number box beside the rail.
+    w.inactive.bg_stroke = Stroke::new(1.0, edge);
+    let resp = ui.add(slider);
+    ui.set_style(own);
+    resp
+}
+
+/// Gives a number box or a drop-down list the outline of a text field. egui paints both as buttons, so they are told
+/// apart here. The tempo in the toolbar and the trim in the Mix window are painted by their own surroundings.
+pub fn value_box<W: egui::class::HasClasses>(widget: W) -> W {
+    widget.with_class(crate::theme::VALUE_BOX)
+}
+
+/// egui's radio button with the outline of a tick box. Every radio button goes through here.
+pub fn radio(ui: &mut Ui, on: bool, text: impl Into<egui::WidgetText>) -> Response {
+    let own = ui.style().clone();
+    let v = ui.visuals_mut();
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, crate::theme::control_edge(v));
+    v.widgets.inactive.bg_fill = v.extreme_bg_color;
+    let resp = ui.radio(on, text.into());
+    ui.set_style(own);
+    resp
+}
+
+/// [`radio`] for one `choice` of `value`, as [`Ui::radio_value`].
+pub fn radio_value<T: PartialEq>(ui: &mut Ui, value: &mut T, choice: T, text: impl Into<egui::WidgetText>) -> Response {
+    let mut resp = radio(ui, *value == choice, text);
+    if resp.clicked() && *value != choice {
+        *value = choice;
+        resp.mark_changed();
+    }
+    resp
 }
 
 /// A speaker dot on the surround panner: label, square position (-1..1, y up = front), height layer.
@@ -901,20 +1035,21 @@ pub fn surround_panner(
     }
     let to_screen = |x: f32, y: f32| pos2(c.x + x * half, c.y - y * half);
     let painter = ui.painter_at(r.expand(1.0));
-    painter.rect(r, CornerRadius::same(2), Color32::from_rgb(14, 18, 22), Stroke::new(1.0, Color32::from_rgb(70, 74, 80)), StrokeKind::Inside);
-    let grid = Stroke::new(1.0, Color32::from_rgb(38, 44, 50));
+    let colours = t.surround;
+    painter.rect(r, CornerRadius::same(2), colours.panner, Stroke::new(1.0, colours.panner_edge), StrokeKind::Inside);
+    let grid = Stroke::new(1.0, colours.panner_grid);
     painter.line_segment([to_screen(-1.0, 0.0), to_screen(1.0, 0.0)], grid);
     painter.line_segment([to_screen(0.0, -1.0), to_screen(0.0, 1.0)], grid);
     painter.rect_stroke(Rect::from_two_pos(to_screen(-1.0, -1.0), to_screen(1.0, 1.0)), 0.0, grid, StrokeKind::Middle);
     // "Front" marker.
-    painter.line_segment([pos2(c.x - 5.0, r.min.y + 2.0), pos2(c.x + 5.0, r.min.y + 2.0)], Stroke::new(2.0, Color32::from_rgb(90, 110, 130)));
+    painter.line_segment([pos2(c.x - 5.0, r.min.y + 2.0), pos2(c.x + 5.0, r.min.y + 2.0)], Stroke::new(2.0, colours.front));
     for s in speakers {
         let (x, y) = if s.height { (s.x * 0.55, s.y * 0.55) } else { (s.x, s.y) };
         let p = to_screen(x, y);
         if s.height {
-            painter.circle_stroke(p, 2.5, Stroke::new(1.0, Color32::from_rgb(150, 150, 170)));
+            painter.circle_stroke(p, 2.5, Stroke::new(1.0, colours.height_mark));
         } else {
-            painter.circle_filled(p, 3.0, Color32::from_rgb(170, 170, 176));
+            painter.circle_filled(p, 3.0, colours.speaker_mark);
         }
         if size >= 70.0 && !s.height {
             let inward = vec2(-(x.signum() * if x.abs() > 0.5 { 1.0 } else { 0.0 }), if y.abs() > 0.5 { y.signum() } else { 0.0 });
@@ -926,7 +1061,7 @@ pub fn surround_panner(
     let pp = to_screen(px, py);
     let div = edit.divergence.unwrap_or(divergence);
     if div > 0.01 {
-        painter.circle(pp, 5.0 + div * half, Color32::from_rgba_unmultiplied(80, 160, 230, 28), Stroke::new(1.0, Color32::from_rgb(70, 130, 190)));
+        painter.circle(pp, 5.0 + div * half, colours.spread, Stroke::new(1.0, colours.spread_edge));
     }
     painter.circle(pp, 5.0, t.counter_text, Stroke::new(1.0, Color32::BLACK));
     if resp.has_focus() || depth.has_focus() {
@@ -951,7 +1086,7 @@ pub fn surround_panner(
         }
         let track = Rect::from_min_max(pos2(sr.min.x + 16.0, sr.center().y - 2.0), pos2(sr.max.x - 2.0, sr.center().y + 2.0));
         ui.painter().text(pos2(sr.min.x + 1.0, sr.center().y), Align2::LEFT_CENTER, label, regular(8.0), t.text_dim);
-        ui.painter().rect_filled(track, 1.0, Color32::from_rgb(24, 26, 30));
+        ui.painter().rect_filled(track, 1.0, colours.rail);
         ui.painter().rect_filled(
             Rect::from_min_max(track.min, pos2(track.min.x + track.width() * v.clamp(0.0, 1.0), track.max.y)),
             1.0,
@@ -1740,5 +1875,92 @@ fn show_menu(resp: &Response, popup: egui::Popup<'_>, popup_id: egui::Id, by_key
         && in_menu(ctx, menu, f)
     {
         ctx.data_mut(|d| d.insert_temp(focus_inside, f));
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use egui::{Event, Modifiers, PointerButton, Pos2, vec2};
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    /// A Rewind key as the toolbar and the Transport window draw it, counting how often it acts.
+    fn key() -> Harness<'static, usize> {
+        let mut h = Harness::new_ui_state(
+            |ui, acted: &mut usize| {
+                let resp = super::icon_button(ui, vec2(38.0, 22.0), "rewind", false, "Rewind", &[]);
+                if super::acts_on_release(&resp) {
+                    *acted += 1;
+                }
+            },
+            0,
+        );
+        h.input_mut().time = Some(0.0);
+        h.run();
+        h
+    }
+
+    /// One frame `secs` after the last, with `event` in it.
+    fn after(h: &mut Harness<'static, usize>, secs: f64, event: Event) {
+        let t = h.input().time.unwrap_or(0.0) + secs;
+        h.input_mut().time = Some(t);
+        h.event(event);
+        h.step();
+    }
+
+    /// Press on `from`, wait `secs` in steps of a tenth, let go on `to`; returns how often it acted.
+    fn press(from: Pos2, to: impl FnOnce(Pos2) -> Pos2, secs: f64) -> usize {
+        press_with(PointerButton::Primary, from, to, secs)
+    }
+
+    /// [`press`] with `button`.
+    fn press_with(button: PointerButton, from: Pos2, to: impl FnOnce(Pos2) -> Pos2, secs: f64) -> usize {
+        let mut h = key();
+        let at = h.get_by_label("Rewind").rect().center();
+        let from = if from == Pos2::ZERO { at } else { from };
+        after(&mut h, 0.1, Event::PointerMoved(from));
+        after(&mut h, 0.1, Event::PointerButton { pos: from, button, pressed: true, modifiers: Modifiers::NONE });
+        for _ in 0..(secs / 0.1).round() as usize {
+            after(&mut h, 0.1, Event::PointerMoved(from));
+        }
+        let to = to(at);
+        after(&mut h, 0.1, Event::PointerMoved(to));
+        after(&mut h, 0.1, Event::PointerButton { pos: to, button, pressed: false, modifiers: Modifiers::NONE });
+        for _ in 0..3 {
+            after(&mut h, 0.1, Event::PointerMoved(to));
+        }
+        *h.state()
+    }
+
+    /// A transport key acts once when let go over it, however long it was held; a press let go off
+    /// the key does nothing, and one that started elsewhere does nothing either.
+    #[test]
+    fn a_transport_key_acts_once_on_release_however_long_it_was_held() {
+        for secs in [0.0, 0.5, 0.9, 2.0, 5.0] {
+            assert_eq!(press(Pos2::ZERO, |at| at, secs), 1, "held {secs} s");
+            assert_eq!(press(Pos2::ZERO, |at| at + vec2(0.0, 200.0), secs), 0, "held {secs} s, let go off the key");
+        }
+        assert_eq!(press(Pos2::new(300.0, 300.0), |at| at, 2.0), 0, "a press that started off the key");
+    }
+
+    /// Only the primary button acts: a secondary or middle press let go over the key does nothing,
+    /// however long it was held, as with a click.
+    #[test]
+    fn a_transport_key_ignores_other_buttons() {
+        for button in [PointerButton::Secondary, PointerButton::Middle] {
+            for secs in [0.0, 2.0] {
+                assert_eq!(press_with(button, Pos2::ZERO, |at| at, secs), 0, "{button:?}, held {secs} s");
+            }
+        }
+    }
+
+    /// Enter on the focused key acts once, as a click does.
+    #[test]
+    fn a_focused_transport_key_acts_on_enter() {
+        let mut h = key();
+        h.get_by_label("Rewind").focus();
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(*h.state(), 1);
     }
 }

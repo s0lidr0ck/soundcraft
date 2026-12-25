@@ -9,6 +9,7 @@ use soundcraft_time::MAX_POSITION;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -34,6 +35,7 @@ pub struct Autosaver {
     jobs: Option<Sender<Job>>,
     thread: Option<std::thread::JoinHandle<()>>,
     failure: Arc<Mutex<Option<String>>>,
+    worked: Arc<AtomicBool>,
 }
 
 enum Job {
@@ -48,13 +50,22 @@ impl Autosaver {
     pub fn new(root: PathBuf) -> Autosaver {
         let (tx, rx) = channel();
         let failure = Arc::new(Mutex::new(None));
-        let writer =
-            Writer { root, failure: Arc::clone(&failure), folder: None, pending: None, take_folders: Vec::new(), last: None, written: Ok(()) };
+        let worked = Arc::new(AtomicBool::new(false));
+        let writer = Writer {
+            root,
+            failure: Arc::clone(&failure),
+            worked: Arc::clone(&worked),
+            folder: None,
+            pending: None,
+            take_folders: Vec::new(),
+            last: None,
+            written: Ok(()),
+        };
         let thread = std::thread::Builder::new().name("soundcraft-autosave".into()).spawn(move || writer.run(&rx));
         if let Err(e) = &thread {
             report(&failure, format!("{STOPPED}: {e}"));
         }
-        Autosaver { jobs: Some(tx), thread: thread.ok(), failure }
+        Autosaver { jobs: Some(tx), thread: thread.ok(), failure, worked }
     }
 
     /// Autosave `session`, opened from the session file `origin`, soon, with the plan of the
@@ -85,6 +96,11 @@ impl Autosaver {
         self.failure.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
+    /// Whether an autosave was written without a failure since the last call.
+    pub fn worked(&self) -> bool {
+        self.worked.swap(false, Ordering::Relaxed)
+    }
+
     fn send(&self, job: Job) {
         if self.jobs.as_ref().is_none_or(|tx| tx.send(job).is_err()) {
             report(&self.failure, STOPPED.into());
@@ -106,6 +122,8 @@ impl Drop for Autosaver {
 struct Writer {
     root: PathBuf,
     failure: Arc<Mutex<Option<String>>>,
+    /// Set by every write without a failure (`Autosaver::worked`).
+    worked: Arc<AtomicBool>,
     /// The open session's folder.
     folder: Option<Autosave>,
     /// The newest session not written yet.
@@ -164,6 +182,7 @@ impl Writer {
     fn write_pending(&mut self) {
         let Some((session, origin, recording)) = self.pending.take() else { return };
         self.last = Some(Instant::now());
+        let mut folders_noted = true;
         let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
             if self.folder.is_none() {
                 self.folder = Some(Autosave::create(&self.root, &session.name)?);
@@ -184,6 +203,7 @@ impl Writer {
                         return Err(err);
                     }
                     report(&self.failure, err.to_string());
+                    folders_noted = false;
                 }
             }
             a.write(&session, origin.as_deref(), recording.as_ref())?;
@@ -197,8 +217,10 @@ impl Writer {
             Ok(written) => written.map_err(|e| e.to_string()),
             Err(_) => Err("internal error (see the log)".into()),
         };
-        if let Err(e) = &self.written {
-            report(&self.failure, e.clone());
+        match &self.written {
+            Ok(()) if folders_noted => self.worked.store(true, Ordering::Relaxed),
+            Ok(()) => {}
+            Err(e) => report(&self.failure, e.clone()),
         }
     }
 }
@@ -376,6 +398,21 @@ impl Autosave {
         Ok(Autosave { dir, lock: Some(lock), copies: BTreeMap::new(), next: 1, recording: false, anchor: None })
     }
 
+    /// Makes the sources of `s` that play `audio` links to its original, when that can no longer be
+    /// read ([`crate::io::links_to_unreadable`]); `session` has them as they were before this write.
+    fn link_unreadable(s: &mut Session, session: &Session, audio: &Arc<SourceAudio>) -> bool {
+        let Some(st) = soundcraft_mix::streamed(audio) else { return false };
+        let plays = |src: &soundcraft_model::Source| session.pool.get(src.id).is_some_and(|a| Arc::ptr_eq(a, audio));
+        let sources: Vec<_> = session.sources.iter().filter(|src| plays(src)).collect();
+        let Some(links) = crate::io::links_to_unreadable(&sources, &st) else { return false };
+        for link in links {
+            if let Some(src) = s.sources.iter_mut().find(|src| src.id == link.id) {
+                *src = link;
+            }
+        }
+        true
+    }
+
     /// Write `session`, opened from the session file `origin`, and the plan of the `recording`
     /// running in it. Audio saved with it is referenced where it is; audio that exists only in
     /// memory is copied, once per recording or render.
@@ -431,28 +468,63 @@ impl Autosave {
             };
             src.path = audio_dir.join(&name).to_string_lossy().into_owned();
             src.unsaved = true;
+            // The copy isn't the file this was the digest of.
+            src.reference.digest = None;
             written.insert(Arc::as_ptr(audio), name.clone());
             copies.insert(src.id, (Arc::downgrade(audio), name));
         }
-        let text = s.to_json().map_err(|err| EngineError::Io(err.to_string()))?;
+        let mut text = s.to_json().map_err(|err| EngineError::Io(err.to_string()))?;
         // An autosave too large to recover is not written, nor its new copies: the last autosave
         // stays as it was, and the failure is reported (#892).
         crate::io::session_size("the autosave", text.len() as u64, true)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let rate = s.sample_rate.hz();
         let copy = |name: &str, audio: &Arc<SourceAudio>| -> Result<()> {
+            // An import still played from its original can be larger than memory: a block at a time.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(st) = soundcraft_mix::streamed(audio) {
+                let path = audio_dir.join(name);
+                let f = create_folder(&audio_dir).and_then(|()| std::fs::File::create(&path)).map_err(|err| io_error(&path, err))?;
+                crate::io::write_streamed(f, &st, rate).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
+                crate::io::note_autosaved(audio, path);
+                return Ok(());
+            }
             let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
             let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
             let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
             create_folder(&audio_dir).and_then(|()| write_synced(&audio_dir.join(name), &bytes)).map_err(|err| io_error(&audio_dir, err))
         };
+        // The copies of a failed autosave are tracked nowhere, so no later cleanup would find them:
+        // they are removed at once.
+        let remove = |made: usize| {
+            for (done, _) in fresh.iter().take(made) {
+                let _ = std::fs::remove_file(audio_dir.join(done));
+            }
+        };
+        let mut linked = false;
         for (k, (name, audio)) in fresh.iter().enumerate() {
             if let Err(err) = copy(name, audio) {
-                // The copies of a failed autosave are tracked nowhere, so no later cleanup would
-                // find them: remove them now (a streamed source that no longer decodes fails here).
-                for (done, _) in fresh.iter().take(k + 1) {
-                    let _ = std::fs::remove_file(audio_dir.join(done));
+                // An import whose original went away before it was copied must not cost the rest of
+                // the session its autosave: it is kept as a link to that original.
+                if Self::link_unreadable(&mut s, session, audio) {
+                    log::warn!("autosave without a copy of {name}: {err}");
+                    let _ = std::fs::remove_file(audio_dir.join(name));
+                    copies.retain(|_, (_, copy)| copy != name);
+                    linked = true;
+                    continue;
                 }
+                // (a streamed source that no longer decodes fails here)
+                remove(k + 1);
                 return Err(err);
             }
+        }
+        if linked {
+            // A link names the original in full, so the text can be longer than the one checked above.
+            text = s
+                .to_json()
+                .map_err(|err| EngineError::Io(err.to_string()))
+                .and_then(|text| crate::io::session_size("the autosave", text.len() as u64, true).map(|_| text))
+                .inspect_err(|_| remove(fresh.len()))?;
         }
         self.next = next;
         let origin_len = origin.and_then(|o| std::fs::metadata(o).ok()).map(|m| m.len().to_string()).unwrap_or_default();
@@ -704,7 +776,7 @@ fn unfinished_takes(
                 known_run.push(path.clone());
             } else {
                 let folders = if in_media { &media } else { &folders };
-                match repair_take(&path, &file, folders, t.channels, plan.rate) {
+                match repair_take(&path, &file, folders, t.channels, plan.rate, true) {
                     Ok(frames) if frames > 0 => {
                         for done in known_run.drain(..) {
                             takes.push((t.track, done.clone()));
@@ -892,9 +964,11 @@ fn take_folders(left: &Leftover) -> Vec<PathBuf> {
 /// Make the header of the take recorded at `path`, which is at `file` now, cover all the audio in
 /// it, and cut the file to whole frames, dropping a partial last frame; returns its frames. The
 /// recorder rewrites the header only every second, so a crash leaves up to a second uncovered.
-/// Only a regular file in one of `folders` that starts with the header the recorder writes is
-/// touched.
-fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, rate: u32) -> std::io::Result<u64> {
+/// Only a regular file in one of `folders` that starts with the header the recorder writes, and
+/// that may be written where automation folders are in force, is touched. The header is put back
+/// as it was should writing the new one fail. `sync`: whether to wait until the file is on disk;
+/// Stop doesn't, as that waits for all the audio the system still holds for the file.
+fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, rate: u32, sync: bool) -> std::io::Result<u64> {
     let refuse = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
     if !std::fs::symlink_metadata(file)?.file_type().is_file() {
         return Err(refuse("not a regular file"));
@@ -903,6 +977,8 @@ fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, r
     if !folder.is_some_and(|d| folders.contains(&d)) {
         return Err(refuse("not in a folder SoundCraft records into"));
     }
+    // The file is rewritten: reading it isn't enough when automation folders are in force.
+    crate::file_access::check_write(file).map_err(|why| std::io::Error::new(std::io::ErrorKind::PermissionDenied, why))?;
     // A WAV header holds no more channels than this: the plan is damaged.
     let channels = u16::try_from(channels).map_err(|_| refuse("not a take SoundCraft recorded"))?;
     let header = |frames| take_header(path, rate, channels, frames);
@@ -920,12 +996,41 @@ fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, r
     }
     let audio = f.metadata()?.len().saturating_sub(expected.len() as u64);
     let frames = audio / block;
-    std::io::Seek::rewind(&mut f)?;
-    f.write_all(&header(frames)?)?;
+    rewrite_header(&mut f, &head, &header(frames)?)?;
     // Without the start of a frame it ends in.
     f.set_len(expected.len() as u64 + frames * block)?;
-    f.sync_all()?;
+    if sync {
+        f.sync_all()?;
+    }
     Ok(frames)
+}
+
+/// Writes the header `new` over the start of `f`, which holds the header `old`. Should that fail
+/// part-way, `old` is put back (as far as that can be), so the file still starts with a header
+/// that recovery accepts and repairs.
+fn rewrite_header<F: std::io::Write + std::io::Seek>(f: &mut F, old: &[u8], new: &[u8]) -> std::io::Result<()> {
+    let put = |f: &mut F, header: &[u8]| f.seek(std::io::SeekFrom::Start(0)).and_then(|_| f.write_all(header));
+    put(f, new).inspect_err(|_| {
+        let _ = put(f, old);
+    })
+}
+
+/// The same for a take at Stop (which doesn't wait for the disk), recorded at `path` and at `file` now, which reads as `frames` long:
+/// only when the file holds more than its header says, because the last header couldn't be written.
+pub(crate) fn cover_take(path: &Path, file: &Path, frames: u64, channels: usize, rate: u32) -> std::io::Result<()> {
+    use std::io::Read as _;
+    let first = take_header(path, rate, u16::try_from(channels).unwrap_or(u16::MAX), 0)?;
+    let mut head = Vec::new();
+    std::fs::File::open(file)?.take(first.len() as u64).read_to_end(&mut head)?;
+    // The header a take starts with says 0 frames, but reads as one for all the audio after it. A
+    // Media Folder goes by what it says.
+    let frames = if head == first { 0 } else { frames };
+    let audio = std::fs::metadata(file)?.len().saturating_sub(first.len() as u64);
+    if audio / (channels.max(1) as u64).saturating_mul(4) <= frames {
+        return Ok(());
+    }
+    let folder: Vec<PathBuf> = file.parent().and_then(|d| std::fs::canonicalize(d).ok()).into_iter().collect();
+    repair_take(path, file, &folder, channels, rate, false).map(drop)
 }
 
 /// `head` is a header the recorder writes for a take whose frames are `block` bytes (`header`
@@ -1807,6 +1912,56 @@ mod tests {
         crate::io::take_header(Path::new("Vox_01.wav"), rate, channels, frames)
     }
 
+    /// A file whose next write stores only `room` bytes and then fails once, as a drive that hiccups does.
+    struct Failing {
+        data: std::io::Cursor<Vec<u8>>,
+        room: Option<usize>,
+    }
+
+    impl std::io::Write for Failing {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            match self.room {
+                Some(0) => {
+                    self.room = None;
+                    Err(std::io::Error::other("the drive hiccuped"))
+                }
+                Some(room) => {
+                    let n = bytes.len().min(room);
+                    self.room = Some(room - n);
+                    self.data.write(&bytes[..n])
+                }
+                None => self.data.write(bytes),
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl std::io::Seek for Failing {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.data.seek(to)
+        }
+    }
+
+    /// A header that fails part-way is put back as it was, so recovery still accepts and repairs
+    /// the take; one that is written whole is kept.
+    #[test]
+    fn a_header_that_fails_part_way_is_put_back() {
+        let (old, new) = (take_header(1, 48_000, 100).unwrap(), take_header(1, 48_000, 200).unwrap());
+        assert_eq!(old.len(), new.len());
+        let audio = vec![7u8; 16];
+        for room in [Some(0), Some(4), Some(old.len() - 1), None] {
+            let mut f = Failing { data: std::io::Cursor::new([old.clone(), audio.clone()].concat()), room };
+            let written = rewrite_header(&mut f, &old, &new);
+            let kept = if room.is_some() { &old } else { &new };
+            assert_eq!(written.is_ok(), room.is_none(), "{room:?}");
+            assert_eq!(f.data.get_ref()[..old.len()], kept[..], "{room:?}");
+            assert_eq!(f.data.get_ref()[old.len()..], audio[..], "the audio is untouched");
+        }
+    }
+
     #[test]
     fn a_take_still_recording_at_a_crash_is_placed_on_recovery() {
         use crate::io::Take;
@@ -2484,6 +2639,7 @@ mod tests {
             let mut w = Writer {
                 root: dir.0.join("Writer"),
                 failure: Arc::clone(&failure),
+                worked: Arc::default(),
                 folder: None,
                 pending,
                 take_folders: Vec::new(),
@@ -2498,6 +2654,36 @@ mod tests {
         let after = state(&a);
         assert_eq!((after.0.len(), after.1.len()), (2, 2));
         assert!(after.0.contains(&before.0[0]));
+    }
+
+    #[test]
+    fn an_autosave_that_grows_too_large_with_a_link_leaves_nothing() {
+        // An import whose original is gone is linked by its full path and digest, after the size check.
+        let dir = Gone(folder("autosave-link-too-large"));
+        let far = dir.0.join("a folder with a long name ".repeat(4).trim());
+        std::fs::create_dir_all(&far).unwrap();
+        let wav = far.join("long.wav");
+        let tone = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.2; 200_000]] };
+        std::fs::write(&wav, craft_audio::encode(&tone, &EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+        let _threshold = crate::io::StreamThreshold::set(10_000);
+        let mut e = Engine::default();
+        e.execute("file.import_audio", &json!({"path": wav.to_string_lossy()})).unwrap();
+        record(&mut e, 0.5);
+        std::fs::write(&wav, b"gone").unwrap();
+        let write = |name: &str| {
+            let mut a = Autosave::create(&dir.0.join(name), "Song").unwrap();
+            let done = a.write(e.session(), None, None);
+            let copies = std::fs::read_dir(a.dir.join("Audio Files")).map_or(0, Iterator::count);
+            (done, copies, std::fs::metadata(a.dir.join(SESSION)).map(|m| m.len()).ok())
+        };
+        let (done, copies, linked) = write("Autosave");
+        done.unwrap();
+        assert_eq!(copies, 1, "the take is copied and the lost import linked");
+        // Well under the link's own length, so only the size with the link is too large.
+        let _limit = crate::io::SessionLimit::set(linked.unwrap() - 40);
+        let (done, copies, session) = write("Limited");
+        assert!(done.unwrap_err().to_string().starts_with("the autosave is too large to save"));
+        assert_eq!((copies, session), (0, None));
     }
 
     #[test]

@@ -430,13 +430,22 @@ fn groups_menu(h: &mut Harness<'_, SoundApp>) {
     press(h, Key::Enter);
 }
 
+/// New Group… in the open Groups menu, not the button of that name in the menu button's row.
+fn new_group_item<'h>(h: &'h Harness<'_, SoundApp>) -> egui_kittest::Node<'h> {
+    let row = h.get_by_role_and_label(Role::Button, "Groups Menu").rect().y_range();
+    let mut items = h.get_all_by_role_and_label(Role::Button, "New Group…").filter(|n| !row.contains(n.rect().center().y));
+    let item = items.next().expect("the menu's item");
+    assert!(items.next().is_none(), "the menu has it once");
+    item
+}
+
 /// #1990: the whole menu works from the keyboard, and the focus comes back to its button.
 #[test]
 fn the_groups_menu_opens_and_runs_from_the_keyboard() {
     let mut h = harness(session(5));
     assert!(h.get_by_role_and_label(Role::Button, "Groups Menu").accesskit_node().has_popup().is_some(), "it says it opens a menu");
     groups_menu(&mut h);
-    assert!(h.get_by_role_and_label(Role::Button, "New Group…").is_focused(), "the first item takes the focus");
+    assert!(new_group_item(&h).is_focused(), "the first item takes the focus");
     assert!(h.get_by_label("Restore Previously Shown Tracks").accesskit_node().is_disabled(), "no group command changed the view");
     press(&mut h, Key::Escape);
     assert!(h.get_by_role_and_label(Role::Button, "Groups Menu").is_focused());
@@ -506,9 +515,9 @@ fn an_arrow_key_moves_into_the_groups_menu_opened_with_the_pointer() {
         h.run_steps(1);
     }
     h.run_steps(2);
-    assert!(!h.get_by_role_and_label(Role::Button, "New Group…").is_focused());
+    assert!(!new_group_item(&h).is_focused());
     press(&mut h, Key::ArrowDown);
-    assert!(h.get_by_role_and_label(Role::Button, "New Group…").is_focused(), "the first item, not the second");
+    assert!(new_group_item(&h).is_focused(), "the first item, not the second");
     press(&mut h, Key::Enter);
     assert!(create_group_members(h.state()).is_some(), "Enter chooses it");
 }

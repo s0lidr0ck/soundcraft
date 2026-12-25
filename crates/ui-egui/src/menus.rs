@@ -31,11 +31,13 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.plugins", "Plugin Manager", "Window > Plugin Manager", None),
     ("window.plugin_browser", "Plugin Browser", "Window > Plugin Browser", None),
     ("ui.plugin_slot", "Insert Plugin", "", None),
+    ("ui.plugin_thumbnail", "Capture Thumbnail", "", None),
     ("window.clip_list", "Clip List", "Window > Clip List", None),
     ("window.track_list", "Track List", "View > Other Displays > Track List", None),
     ("window.clip_list_view", "Clip List", "View > Other Displays > Clip List", None),
     ("window.narrow_mix", "Narrow Mix", "View > Narrow Mix", Some("Cmd+Alt+M")),
     ("file.import_audio.cancel", "Cancel Import", "", None),
+    ("session.open.cancel", "Cancel Opening Session", "", None),
     ("window.session_info", "Session Info", "", None),
     ("window.audio_health", "Session Audio Health", "", None),
     ("window.about", "About SoundCraft", "", None),
@@ -99,6 +101,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.shortcut", "Set Keyboard Shortcut", "", None),
     ("view.mix_section", "Mix Window View", "", None),
     ("view.scroll_into_view", "Scroll Into View", "", None),
+    ("view.mix_find", "Find Mix Strips", "", None),
+    ("view.mix_spill", "Spill in Mix", "", None),
     (CLIP_GAIN_DIALOG_COMMAND, CLIP_GAIN_DIALOG_LABEL, CLIP_GAIN_DIALOG_PATH, None),
     ("ui.new_tracks_dialog", "New Tracks…", "", None),
     ("ui.bounce_dialog", "Bounce Mix…", "", None),
@@ -123,8 +127,13 @@ pub fn ui_aliases() -> Vec<(&'static str, &'static str)> {
     v.extend(mix_view_aliases().iter().copied());
     v.extend(AUDIOSUITE.iter().map(|(p, _)| (*p, "audiosuite.process")));
     v.extend(MENU_WINDOWS.iter().copied());
+    v.extend(RULER_ITEMS.iter().copied());
     v
 }
+
+/// The items for the rulers whose own name is a submenu of the reference menu.
+const RULER_ITEMS: &[(&str, &str)] =
+    &[("View > Rulers > Tempo > Tempo Ruler", "view.ruler"), ("View > Rulers > Key Signature > Key Signature Ruler", "view.ruler")];
 
 /// The Mix Window Views leaves the Mix window implements. Object, Analog Saturation and Delay
 /// Compensation are left out: their menu items stay disabled until the behaviour exists.
@@ -198,6 +207,9 @@ const DIALOG_COMMANDS: &[&str] = &[
     "track.playlist_delete_unused",
     "markers.add",
     "track.new",
+    "track.duplicate",
+    "track.batch_rename",
+    "clip.batch_rename",
     "file.bounce_mix",
     "session.new",
     "file.import_audio",
@@ -212,6 +224,9 @@ const DIALOG_COMMANDS: &[&str] = &[
     "edit.fades_create",
     "setup.session",
     "setup.midi_input_filter",
+    "setup.current_timecode",
+    "setup.current_feet_frames",
+    "setup.video_sync_offset",
     "event.quantize",
     "event.transpose",
     "edit.strip_silence",
@@ -290,6 +305,8 @@ pub fn tree() -> Vec<MenuNode> {
         insert_path(&mut roots, line);
     }
     insert_path(&mut roots, "Window > Reset Panel Layout");
+    insert_path(&mut roots, "Track > Batch Rename Tracks");
+    insert_path(&mut roots, "Clip > Batch Rename Clips");
     // Our own windows: one looks after the plugins installed, the other picks plugins to use in the session.
     insert_path(&mut roots, "Window > Plugin Manager");
     insert_path(&mut roots, "Window > Plugin Browser");
@@ -336,6 +353,19 @@ pub fn tree() -> Vec<MenuNode> {
         let at = track.children.iter().position(|n| n.path == "Track > Split into Mono").map_or(track.children.len(), |i| i + 1);
         track.children.insert(at, MenuNode { label: label.into(), path: format!("Track > {label}"), children: Vec::new() });
     }
+    // Not in the observed catalog: these two rulers share their name with a submenu, so the ruler's
+    // own item leads it.
+    if let Some(rulers) = roots.iter_mut().find(|n| n.path == "View").and_then(|n| n.children.iter_mut().find(|n| n.path == "View > Rulers")) {
+        for (path, _) in RULER_ITEMS {
+            let Some((menu, label)) = path.rsplit_once(" > ") else { continue };
+            if let Some(menu) = rulers.children.iter_mut().find(|n| n.path == menu) {
+                menu.children.insert(0, MenuNode { label: label.into(), path: path.to_string(), children: Vec::new() });
+            }
+        }
+    }
+    // Not in the incumbent catalog either: hopping from marker to marker (#2893).
+    insert_path(&mut roots, "Event > Go to Next Marker");
+    insert_path(&mut roots, "Event > Go to Previous Marker");
     for (path, _) in MENU_WINDOWS {
         insert_path(&mut roots, path);
     }
@@ -565,7 +595,17 @@ const UNUSED: &str = "nothing uses this setting yet";
 /// yet, with what is missing: they say so on hover, as the catalog's placeholders do, and
 /// `ui.menu.invoke` refuses them. Search leaves them out too. (The Solo Mode leaves for AFL, PFL and
 /// Momentary are refused the same way, by `unavailable_solo_mode`.)
-pub(crate) const NOT_AVAILABLE_YET: &[(&str, &str)] = &[("View > Mix Window Views > Object", "object routing isn't implemented")];
+const NOT_AVAILABLE_YET: &[(&str, &str)] = &[
+    ("View > Mix Window Views > Object", "object routing isn't implemented"),
+    ("Options > Markers Follow Edit", "edits don't move markers yet"),
+    ("View > Marker Displays > Folder Lines", "folder tracks don't show marker lines yet"),
+    ("View > Marker Displays > Ruler Lane Color", "marker rulers have no lane color yet"),
+];
+
+/// Whether the menu leaf at `path` is kept for a feature that isn't implemented yet.
+pub(crate) fn is_not_available_yet(path: &str) -> bool {
+    NOT_AVAILABLE_YET.iter().any(|(p, _)| *p == path)
+}
 
 /// Whether the menu leaf `path`, which runs command `id`, is disabled for good and says "Not
 /// available yet." on hover.
@@ -583,7 +623,11 @@ pub fn unavailable(id: &str, path: &str) -> Option<String> {
 fn unavailable_parts<'a>(id: &'a str, path: &'a str) -> Option<(&'a str, &'static str)> {
     let command = NOT_IMPLEMENTED.iter().find(|(c, _)| *c == id).map(|(_, why)| (id, *why));
     command
-        .or_else(|| NOT_AVAILABLE_YET.iter().find(|(p, _)| *p == path).map(|(_, why)| (path, *why)))
+        .or_else(|| {
+            // `ui.menu.invoke` may name only the command. Mix Window Views share one, which works for the others.
+            let named = |leaf: &str| path.is_empty() && id != "view.mix_section" && catalog::implemented_by(leaf, &[]).as_deref() == Some(id);
+            NOT_AVAILABLE_YET.iter().find(|(leaf, _)| *leaf == path || named(leaf)).map(|(leaf, why)| (*leaf, *why))
+        })
         .or_else(|| unavailable_solo_mode(path).then_some((path, SOLO_MODE_UNAVAILABLE)))
 }
 
@@ -609,6 +653,10 @@ pub fn command_for_path(path: &str, extra: &[(&str, &str)]) -> Option<String> {
 
 /// Enabled and checked state shared by all menu presentations.
 pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) {
+    // Not checked either, even when an older session has the switch on: it does nothing.
+    if is_not_available_yet(path) {
+        return (false, false);
+    }
     let enabled = if app.ui.show_preferences || says_not_available_yet(path, id) {
         false
     } else {
@@ -683,10 +731,10 @@ fn ruler_id(label: &str) -> &'static str {
         "Timecode" => "timecode",
         "Feet+Frames" => "feet_frames",
         "Samples" => "samples",
-        "Tempo" => "tempo",
+        "Tempo" | "Tempo Ruler" => "tempo",
         "Meter" => "meter",
         "Markers" => "markers",
-        "Key Signature" => "key",
+        "Key Signature" | "Key Signature Ruler" => "key",
         "Chord Symbols" => "chords",
         _ => "",
     }
@@ -942,6 +990,11 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
         }
         // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
         "view.zoom_toggle" => crate::edit_window::zoom_toggle_to_track_area(app),
+        // How the lengths change is chosen in the MIDI Operations window.
+        "event.change_duration" => {
+            app.ops.midi_op = "change duration".into();
+            app.ui.show_midi_ops = true;
+        }
         _ => return false,
     }
     true
@@ -1019,9 +1072,12 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"value": true, "track": track.0, "slot": slot}))
 }
 
-/// The commands that are kept beside the window they act on: a plugin's window, the Video window, and Keyboard
+/// The commands that are kept beside the window they act on: a plugin's window and thumbnail, the Video window, and Keyboard
 /// Shortcuts with `ui.shortcut`. `None` for any other id.
 fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if id == "ui.plugin_thumbnail" {
+        return Some(crate::plugin_thumbnails::command(app, p));
+    }
     crate::plugin_windows::command(app, id, p)
         .or_else(|| crate::video_window::command(app, id, p))
         .or_else(|| crate::panels::keyboard_shortcuts::command(app, id, p))
@@ -1145,13 +1201,18 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             crate::import::cancel_imports(app);
             json!({"cancelled": busy})
         }
+        "session.open.cancel" => json!({"cancelled": crate::opening::cancel(app)}),
         "window.session_info" => toggle(&mut app.ui.show_session_info),
         "window.audio_health" => {
             app.audio_health_report = None;
             toggle(&mut app.ui.show_audio_health)
         }
         "window.about" => toggle(&mut app.ui.show_about),
-        "window.midi_editor" => toggle(&mut app.ui.show_midi_editor),
+        "window.midi_editor" => {
+            let shown = toggle(&mut app.ui.show_midi_editor);
+            crate::midi_editor::patterns::close_name_if_hidden(app);
+            shown
+        }
         "window.midi_front" => {
             app.ui.show_midi_editor = true;
             app.ui.reveal_midi_editor = true;
@@ -1163,6 +1224,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.midi_back" => {
             app.ui.show_midi_editor = false;
+            crate::midi_editor::patterns::close_name(app);
             json!({})
         }
         "window.automation" => toggle(&mut app.ui.show_automation),
@@ -1221,10 +1283,12 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.workspace" | "window.workspace_presets" | "window.workspace_sounds" | "window.workspace_front" => {
             app.ui.show_workspace = true;
+            crate::panels::workspace::after_command(app);
             json!({"value": true})
         }
         "window.workspace_close" => {
             app.ui.show_workspace = false;
+            crate::panels::workspace::after_command(app);
             json!({"value": false})
         }
         "window.configurations" => toggle(&mut app.ui.show_configurations),
@@ -1248,7 +1312,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.arrange_tile" | "window.arrange_tile_h" | "window.arrange_tile_v" | "window.arrange_cascade" => {
             if let Err(error) = crate::docking::arrange(app) {
-                app.ui.status = crate::localized_format!("Panel windows could not be arranged: {error}", error = error);
+                app.ui.say(crate::localized_format!("Panel windows could not be arranged: {error}", error = error));
             }
             app.arrange_request = true;
             json!({})
@@ -1321,6 +1385,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.mix_scroll_into_view = Some(track);
             json!({"track": track.0})
         }
+        "view.mix_find" | "view.mix_spill" => return Some(crate::mix_window::find_command(app, id, p)),
         "ui.new_tracks_dialog" => {
             return Some(Err("ui.new_tracks_dialog opens a dialog from the menu only; call track.new with parameters".into()));
         }
@@ -1404,6 +1469,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                             app.ui.media_catalog = app.engine.media_catalog.clone();
                         }
                         (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item) = palette;
+                        crate::panels::workspace::after_command(app);
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);
                         // The list is newest first, so this keeps the newest, as `recent::note` does.
@@ -1972,6 +2038,26 @@ mod tests {
         let listed: BTreeSet<&str> = NOT_IMPLEMENTED.iter().filter(|(_, why)| *why == UNUSED).map(|(id, _)| *id).collect();
         let said: BTreeSet<&str> = soundcraft_engine::command_specs().iter().filter(|c| c.params.contains(UNUSED)).map(|c| c.id).collect();
         assert_eq!(listed, said);
+    }
+
+    /// #2895: three marker switches changed nothing you see, so their menu items are off and say so.
+    #[test]
+    fn marker_options_that_do_nothing_are_not_available() {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("options.markers_follow_edit", &json!({"value": true})).unwrap();
+        let app = SoundApp::new(engine, None, Services::default());
+        let state = |path: &str| item_state(&app, path, command_for_path(path, &ui_aliases()).as_deref());
+        for path in ["Options > Markers Follow Edit", "View > Marker Displays > Folder Lines", "View > Marker Displays > Ruler Lane Color"] {
+            let id = command_for_path(path, &ui_aliases()).expect(path);
+            assert_eq!(state(path), (false, false), "{path}");
+            assert!(says_not_available_yet(path, Some(&id)), "{path} says why on hover");
+            assert!(unavailable(&id, path).is_some(), "`ui.menu.invoke` refuses {path}");
+            assert!(unavailable(&id, "").is_some(), "and by its command alone");
+        }
+        for path in ["View > Marker Displays > Track Lane", "View > Marker Displays > Track Lane Color"] {
+            assert!(state(path).0, "{path} works, so it stays available");
+        }
+        assert_eq!(unavailable("view.mix_section", ""), None, "the other Mix views work");
     }
 
     /// There is no Disk Allocation window, and the bare command only reads the folders: the menu

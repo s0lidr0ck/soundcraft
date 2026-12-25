@@ -112,7 +112,7 @@ fn paint_folder_shape(ui: &Ui, head: Rect, strip_right: f32, head_bg: egui::Colo
     ui.painter().add(egui::Shape::convex_polygon(tab, crate::widgets::shade(head_bg, FOLDER_TAB_LIGHTEN), Stroke::NONE));
     let corner = vec![pos2(tab_end, head.min.y), pos2(head.max.x, head.min.y), pos2(head.max.x, body), outline[3]];
     ui.painter().add(egui::Shape::convex_polygon(corner, t.border, Stroke::NONE));
-    let ink = t.text.lerp_to_gamma(t.text_dim, 0.4);
+    let ink = t.text.lerp_to_gamma(t.text_dim, 0.2);
     ui.painter().add(egui::Shape::closed_line(outline.to_vec(), Stroke::new(1.0, ink)));
 }
 
@@ -208,14 +208,14 @@ fn visible_folder_spans(ranges: &[Range], view: Range) -> &[Range] {
     &remaining[..remaining.partition_point(|r| r.start < view.end)]
 }
 
-struct FolderPreviewRow<'a> {
-    member: &'a Track,
+pub(super) struct FolderPreviewRow<'a> {
+    pub(super) member: &'a Track,
     spans: &'a [Range],
-    band: Rect,
+    pub(super) band: Rect,
 }
 
-struct FolderPreview<'a> {
-    rows: Vec<FolderPreviewRow<'a>>,
+pub(super) struct FolderPreview<'a> {
+    pub(super) rows: Vec<FolderPreviewRow<'a>>,
     omitted: &'a [FolderTrackSpans],
 }
 
@@ -374,6 +374,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
     if let Some((preview, preview_view)) = &folder {
         draw_folder_preview(&painter, &s, preview, tl);
+        super::folder_block::draw_drag(app, &painter, &s, track, preview, tl, lane);
         describe_folder_preview(ui, &s, track, members, preview, *preview_view, bounds);
     }
     // Marker lines go over the lane, a folder's preview included, and under the clips.
@@ -417,8 +418,15 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         drawn.push(c);
     }
     let lane_clips = ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top, sorted, tl, lane, backdrop: lane_bg };
+    let clip_list = ui.scope_id().with(("timeline_clips", id.0));
+    let show_playlists = track.view == "playlists";
+    let playlist_name = if show_playlists { track.playlist().map(|playlist| playlist.name.as_str()) } else { None };
     for clip in &drawn {
         draw_clip(&lane_clips, clip, cut_of(clip), auto_view.is_some());
+        // The temporary trim preview shares its clip ID with the settled clip.
+        if preview.as_ref().is_none_or(|(transient, _)| !std::ptr::eq(*clip, transient)) {
+            super::clips::describe_settled_clip(&lane_clips, ui, clip_list, playlist_name, clip);
+        }
     }
     draw_live_take(app, &painter, &s, track, tl, lane);
     crate::video_track::draw_lane(app, &painter, &s, &drawn, tl, lane);
@@ -460,7 +468,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         let y = row.min.y + main_h;
         marker_lane(app, ui, track, Rect::from_min_max(pos2(tl.min.x, y), pos2(tl.max.x, y + marker_h)), tl);
     }
-    if track.view == "playlists" {
+    if show_playlists {
         playlist_lanes(app, ui, track, row, main_h + marker_h, tl);
     }
 }
@@ -576,18 +584,17 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
             );
         }
         let clips: Vec<&Clip> = pl.clips.iter().collect();
+        let clip_lane = ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top: None, sorted, tl, lane, backdrop: t.playlist_lane };
+        // Alternate lanes use their existing playlist slots; the main lane keeps its track ID.
+        let clip_list = ui.scope_id().with(("timeline_clips", track.id.0, i));
         for c in pl.clips.iter().filter(|c| c.range().overlaps(&view)) {
-            draw_clip(
-                &ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top: None, sorted, tl, lane, backdrop: t.playlist_lane },
-                c,
-                cut_of(c),
-                false,
-            );
+            draw_clip(&clip_lane, c, cut_of(c), false);
+            super::clips::describe_settled_clip(&clip_lane, ui, clip_list, Some(&pl.name), c);
         }
         if let Some(span) = span {
             draw_selection_edge(&painter, &t, lane, span);
         }
-        let resp = ui.interact(lane, ui.scope_id().with(("pl_lane", track.id.0, i)), Sense::click());
+        let resp = ui.interact(lane, ui.scope_id().with(("pl_lane", track.id.0, i)), Sense::CLICK);
         if resp.clicked()
             && let Some(p) = resp.interact_pointer_pos()
         {
@@ -703,7 +710,13 @@ fn vca_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
 /// A track's right-click menu. `opener` is the control it was opened from, which takes the keyboard focus back when
 /// a dialog this menu opens closes.
 pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, opener: egui::Id) {
-    let tid = id.0;
+    let selected = app.engine.session().edit.selected_tracks.clone();
+    track_context_menu_among(app, ui, id, opener, &selected);
+}
+
+/// [`track_context_menu`] acting on the tracks `selected` when it is opened on one of them.
+pub(crate) fn track_context_menu_among(app: &mut SoundApp, ui: &mut Ui, id: TrackId, opener: egui::Id, selected: &[TrackId]) {
+    crate::batch_rename::context_menu(app, ui, id, opener);
     let items: [(&str, &str); 11] = [
         ("Rename...", "ui.rename_track"),
         ("Duplicate...", "track.duplicate"),
@@ -717,10 +730,7 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
         ("Move to New Folder...", "track.move_to_new_folder"),
         ("Group...", "track.group"),
     ];
-    let selection: Vec<u64> = {
-        let selected = &app.engine.session().edit.selected_tracks;
-        if selected.contains(&id) { selected.iter().map(|track| track.0).collect() } else { vec![tid] }
-    };
+    let selection: Vec<u64> = if selected.contains(&id) { selected.iter().map(|track| track.0).collect() } else { vec![id.0] };
     for (label, cmd) in items {
         let label = if cmd == "track.make_inactive" {
             crate::menus::track_activation_label(app.engine.session(), selection.iter().copied().map(TrackId))
@@ -729,6 +739,12 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
         };
         let on = cmd != "track.merge_to_stereo" || soundcraft_engine::cmd::can_merge_to_stereo(app.engine.session(), &selection);
         if ui.add_enabled(on, egui::Button::new(label)).clicked() {
+            if cmd == "track.duplicate" {
+                if app.dialogs.open_duplicate_tracks(&app.engine, selection.iter().copied().map(TrackId).collect()) {
+                    app.dialogs.return_focus_to(opener);
+                }
+                continue;
+            }
             if cmd == "ui.rename_track" {
                 let name = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
                 app.dialogs.open_rename_track(id, &name);
@@ -793,4 +809,50 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
             }
         }
     });
+}
+
+#[cfg(test)]
+mod duplicate_tracks_tests {
+    use super::*;
+    use egui::accesskit::Role;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn track_context_duplicate_preserves_the_clicked_track_or_multiselection() {
+        for (clicked, expected) in [("Kick", vec!["Kick", "Snare"]), ("Bass", vec!["Bass"])] {
+            let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+            app.run("edit.select", json!({"tracks": ["Kick", "Snare"]})).unwrap();
+            let id = app.engine.session().track_by_name(clicked).unwrap().id;
+            let before = app.engine.session_arc();
+            let expected: Vec<_> = expected.into_iter().map(|name| before.track_by_name(name).unwrap().id).collect();
+            let opener = egui::Id::unique("context-menu-duplicate");
+            let mut h = Harness::builder()
+                .with_context_setup(|ctx| {
+                    crate::framework::install_headless(ctx);
+                    crate::fonts::install(ctx, false);
+                })
+                .build_ui_state(
+                    move |ui, app| {
+                        let (_, rect) = ui.allocate_space(vec2(80.0, 20.0));
+                        ui.interact(rect, opener, Sense::click());
+                        track_context_menu(app, ui, id, opener);
+                        crate::dialogs::show(app, ui);
+                    },
+                    app,
+                );
+            h.run_steps(3);
+            h.get_by_role_and_label(Role::Button, "Duplicate...").click();
+            h.run_steps(2);
+            let Some(crate::dialogs::Dialog::DuplicateTracks { tracks, .. }) = h.state().dialogs.open.as_ref() else {
+                panic!("expected the Duplicate Tracks dialog");
+            };
+            assert_eq!(tracks, &expected);
+            assert!(!h.ctx.memory(|m| m.has_focus(opener)));
+            h.key_press(egui::Key::Escape);
+            h.run_steps(3);
+            assert_eq!(h.state().dialogs.open_name(), None);
+            assert!(h.ctx.memory(|m| m.has_focus(opener)));
+            assert_eq!(h.state().engine.session(), before.as_ref());
+        }
+    }
 }

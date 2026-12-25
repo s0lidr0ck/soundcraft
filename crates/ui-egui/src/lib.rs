@@ -17,6 +17,7 @@ pub mod aaf_import;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
 pub mod appearance;
+mod batch_rename;
 pub mod bounce;
 pub mod channel_titles;
 pub mod control;
@@ -30,6 +31,7 @@ pub mod framework;
 pub mod icons;
 pub mod import;
 pub mod keymap;
+mod knob;
 pub mod localization;
 pub mod look;
 #[cfg(any(unix, windows))]
@@ -37,12 +39,14 @@ pub mod media_catalog;
 pub mod menus;
 pub mod mix_window;
 mod name_fit;
+pub mod opening;
 pub mod os_window;
 pub mod palette;
 pub mod panels;
 pub mod plugin_browser;
 pub mod plugin_manager;
 pub mod plugin_slot;
+pub mod plugin_thumbnails;
 pub mod plugin_windows;
 pub mod preferences;
 pub mod shortcuts;
@@ -172,6 +176,10 @@ pub struct UiState {
     /// as the last one is heard again.
     #[serde(skip)]
     pub announcements: u64,
+    /// Announcements that stay a live region for a while even when the status line moves on
+    /// ([`UiState::say_for_sure`]).
+    #[serde(skip)]
+    pub kept_announcements: Vec<KeptAnnouncement>,
     pub show_automation: bool,
     pub show_color_palette: bool,
     /// Color Palette's Hold: the swatch marked as chosen stays on `color_palette_held` while the selection changes.
@@ -245,6 +253,16 @@ pub struct UiState {
     pub video_fullscreen: bool,
     pub video_window_rect: Option<[f32; 4]>,
     pub workspace_dir: String,
+    /// The Workspace window's list: the column it is sorted by, and whether from the largest down.
+    pub workspace_sort: panels::workspace::Column,
+    pub workspace_descending: bool,
+    /// How files are listened to there: the level in dB, whether one starts over at its end, and
+    /// whether choosing one plays it.
+    pub workspace_volume: f64,
+    pub workspace_loop: bool,
+    pub workspace_auto_play: bool,
+    /// The folders the user keeps at hand there.
+    pub workspace_favorites: Vec<std::path::PathBuf>,
     pub configurations: Vec<(String, Value)>,
     /// Interface language (`ui.language`).
     pub language: localization::Language,
@@ -261,6 +279,16 @@ pub struct UiState {
     pub midi_inputs_off: Vec<String>,
 }
 
+/// An announcement of [`UiState::say_for_sure`].
+#[derive(Clone, Debug)]
+pub struct KeptAnnouncement {
+    /// Its count in `UiState::announcements`.
+    pub number: u64,
+    pub message: String,
+    /// When it goes (egui's time), known once it was published.
+    pub until: Option<f64>,
+}
+
 impl UiState {
     /// Has screen readers hear the status line's current message (see `app::status_live_region`),
     /// again even when it is the same as the last one.
@@ -274,6 +302,13 @@ impl UiState {
     pub fn say(&mut self, message: String) {
         self.status = message;
         self.announce_status();
+    }
+
+    /// [`Self::say`] for a message said only once: screen readers hear it even when another message
+    /// takes its place on the status line, or the line is cleared, before the pass is over.
+    pub(crate) fn say_for_sure(&mut self, message: String) {
+        self.say(message.clone());
+        self.kept_announcements.push(KeptAnnouncement { number: self.announcements, message, until: None });
     }
 }
 
@@ -314,6 +349,7 @@ impl Default for UiState {
             status: String::new(),
             announcement: String::new(),
             announcements: 0,
+            kept_announcements: Vec::new(),
             show_automation: false,
             show_color_palette: false,
             color_palette_hold: false,
@@ -361,6 +397,12 @@ impl Default for UiState {
             video_fullscreen: false,
             video_window_rect: None,
             workspace_dir: String::new(),
+            workspace_sort: Default::default(),
+            workspace_descending: false,
+            workspace_volume: 0.0,
+            workspace_loop: false,
+            workspace_auto_play: false,
+            workspace_favorites: Vec::new(),
             configurations: Vec::new(),
             language: localization::Language::default(),
             theme: theme::ThemeMode::Dark,
@@ -469,6 +511,8 @@ pub enum Gesture {
         hold: Option<soundcraft_time::Range>,
     },
     MoveClips(edit_window::ClipDrag),
+    /// A block on a closed folder's lane, or one of its edges.
+    Block(edit_window::BlockDrag),
     TrimStart {
         clip: soundcraft_model::ClipId,
         track: TrackId,
@@ -586,6 +630,8 @@ pub struct SoundApp {
     /// The Plugin Browser's filters, cards and keyboard place.
     pub plugin_browser: plugin_browser::PluginBrowser,
     pub plugin_slot: plugin_slot::SlotPanel,
+    /// The Workspace window's chosen file and the one being listened to.
+    pub workspace: panels::workspace::WorkspacePanel,
     /// The session path as of the last frame, and whether the recent list changed since the host
     /// last saved it (see `recent`).
     recent_seen: Option<String>,
@@ -603,7 +649,15 @@ pub struct SoundApp {
     /// Punch range to trim the take to (pre/post-roll recordings), or the loop range the passes
     /// start at when loop recording.
     punch: Option<Range>,
+    /// The edit selection was moved during the record pass (a marker recall, Tab): Stop leaves
+    /// the insertion there instead of where the transport stopped.
+    selection_cued: bool,
+    /// The edit selection when the record pass started. One changed by the end of the pass (a
+    /// drag in the track area) counts as moved: Stop leaves it there too.
+    record_selection: Option<Range>,
     recorder_failed: bool,
+    /// What the last Stop found wrong with a take's files, for the status of a stop the app makes on its own.
+    stop_note: Option<String>,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
     /// Key presses of this pass that wait for the panels (`shortcuts::run_after_panels`).
@@ -649,6 +703,8 @@ pub struct SoundApp {
     pub leftovers: Vec<soundcraft_engine::autosave::Leftover>,
     /// The document revision last autosaved after a caught panic.
     panic_rev: u64,
+    /// Screen readers were told that autosave fails, and no autosave has worked since.
+    autosave_failure_heard: bool,
     /// Folder for user plugin presets (native apps set it).
     pub preset_dir: Option<std::path::PathBuf>,
     last_autosave: Option<std::time::Instant>,
@@ -678,7 +734,12 @@ pub struct SoundApp {
     /// Scroll Into View: the track each window brings to its top (Edit) or left (Mix) when it
     /// next draws, so a window not on screen catches up when it is shown.
     pub(crate) edit_scroll_into_view: Option<TrackId>,
+    /// The marker a command just went to and brought into view, until its jump is made: a Stop before it may scroll
+    /// the view back first.
+    pub(crate) marker_shown: Option<soundcraft_time::Samples>,
     pub(crate) mix_scroll_into_view: Option<TrackId>,
+    /// The strips the Mix window is narrowed to.
+    pub(crate) mix_find: mix_window::MixFind,
     pub synthetic: Vec<egui::Event>,
     /// The one synthetic batch handed to egui and not yet applied by a settled UI pass. Hidden
     /// logic-only ticks neither apply nor drop it.
@@ -833,6 +894,12 @@ pub struct SoundApp {
     write_pass: WritePass,
     /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).
     editor_states: Vec<(TrackId, usize)>,
+    /// Plugins whose edit left their editor but whose state the session doesn't hold: the plugin gave
+    /// none, or the session couldn't store it. Opening another session asks about them (see `opening`).
+    editor_states_unread: Vec<(TrackId, usize)>,
+    /// The states width changes stored in each plugin slot, oldest first, each with the one it replaced (see
+    /// `update_player_session`).
+    replaced_states: std::collections::BTreeMap<(TrackId, usize), Vec<(Vec<u8>, Option<Vec<u8>>)>>,
     /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
     linked_echoes: app::LinkEchoes,
     /// Source controls updated by the panel since the last editor poll.
@@ -870,6 +937,8 @@ pub struct SoundApp {
     pub bounce: Option<soundcraft_engine::io::Bounce>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
+    /// The session being read in the background, to open next.
+    pub opening: opening::Opening,
     #[cfg(any(unix, windows))]
     pub media: media_catalog::MediaCatalog,
     /// Test-only: owns the process-wide palette lock while this app exists, so frames painted

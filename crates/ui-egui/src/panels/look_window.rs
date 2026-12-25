@@ -70,13 +70,14 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    egui::Window::new(RichText::new(text("Appearance")).font(bold(13.0)))
+    let shown = egui::Window::new(RichText::new(text("Appearance")).font(bold(13.0)))
         .id(egui::Id::unique("Appearance"))
         .open(&mut open)
         .default_size(vec2(700.0, 540.0))
         .min_size(vec2(520.0, 380.0))
         .resizable(true)
         .show(ctx, |ui| body(app, ui));
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.extra.show_ui_customization = open;
 }
 
@@ -100,8 +101,6 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui) {
 }
 
 fn sidebar(app: &mut SoundApp, ui: &mut egui::Ui, current: usize) {
-    // The selected entry sits on the accent, where the ordinary text colour is hard to read.
-    ui.visuals_mut().selection.stroke.color = crate::theme::builtin_tokens(crate::look::showing()).on_selection;
     ui.add_space(4.0);
     ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
         for (i, s) in SECTIONS.iter().enumerate() {
@@ -358,7 +357,12 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut egui::Color32, alpha: egui::color
         } else {
             egui::color_picker::show_color_at(ui.painter(), *color, rect.shrink(1.0));
         }
-        ui.painter().rect_stroke(rect, visuals.corner_radius, Stroke::new(1.0, visuals.bg_fill), StrokeKind::Inside);
+        let edge = if open || swatch.has_focus() {
+            crate::theme::focus_edge(!ui.visuals().dark_mode)
+        } else {
+            Stroke::new(1.0, crate::theme::control_edge(ui.visuals()))
+        };
+        ui.painter().rect_stroke(rect, visuals.corner_radius, edge, StrokeKind::Inside);
     }
     let opened_at = popup.with("opened_at");
     let anchor = if open { ui.data(|d| d.get_temp::<Rect>(opened_at)) } else { None }.unwrap_or(rect);
@@ -394,25 +398,28 @@ fn set(app: &mut SoundApp, ctx: &egui::Context, mode: Mode, token: ColorToken, c
 fn general_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
     let language = app.ui.language;
     let mut scale = app.extra.ui_scale;
-    let slider = ui.add(
+    let slider = crate::widgets::add_slider(
+        ui,
         egui::Slider::new(&mut scale, 0.75..=1.5).step_by(0.05).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)).text(text("Interface scale")),
     );
     if slider.changed() {
         let _ = app.run("ui.interface_scale", json!({"scale": scale}));
     }
     let mut chosen_effects = None;
-    egui::ComboBox::from_label(text("Reduce visual effects")).selected_text(text(app.ui.reduce_visual_effects.label())).show_ui(ui, |ui| {
-        for mode in crate::preferences::ReduceVisualEffects::ALL {
-            if ui.selectable_label(app.ui.reduce_visual_effects == mode, text(mode.label())).clicked() {
-                chosen_effects = Some(mode);
+    crate::widgets::value_box(egui::ComboBox::from_label(text("Reduce visual effects")))
+        .selected_text(text(app.ui.reduce_visual_effects.label()))
+        .show_ui(ui, |ui| {
+            for mode in crate::preferences::ReduceVisualEffects::ALL {
+                if ui.selectable_label(app.ui.reduce_visual_effects == mode, text(mode.label())).clicked() {
+                    chosen_effects = Some(mode);
+                }
             }
-        }
-    });
+        });
     if let Some(mode) = chosen_effects {
         let _ = app.run("ui.reduce_visual_effects", json!({"mode": mode.id()}));
     }
     let mut selected_language = None;
-    egui::ComboBox::from_label(text("Language")).selected_text(text(language.native_name())).show_ui(ui, |ui| {
+    crate::widgets::value_box(egui::ComboBox::from_label(text("Language"))).selected_text(text(language.native_name())).show_ui(ui, |ui| {
         for choice in crate::localization::Language::ALL {
             if ui.selectable_label(language == choice, text(choice.native_name())).clicked() {
                 selected_language = Some(choice);
@@ -423,7 +430,7 @@ fn general_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
         let _ = app.run("ui.language", json!({"language": choice.id()}));
     }
     let mut chosen = None;
-    egui::ComboBox::from_label(text("Theme")).selected_text(text(app.ui.theme.label())).show_ui(ui, |ui| {
+    crate::widgets::value_box(egui::ComboBox::from_label(text("Theme"))).selected_text(text(app.ui.theme.label())).show_ui(ui, |ui| {
         for mode in crate::theme::ThemeMode::ALL {
             if ui.selectable_label(app.ui.theme == mode, text(mode.label())).clicked() {
                 chosen = Some(mode);
@@ -456,7 +463,7 @@ fn preview_general(p: &egui::Painter, r: Rect, t: &Tokens) {
     p.rect_filled(bar, CornerRadius::same(3), t.toolbar_bg);
     let pill = Rect::from_min_size(pos2(bar.min.x + 6.0, bar.min.y + 4.0), vec2(44.0, 14.0));
     p.rect_filled(pill, CornerRadius::same(3), t.accent);
-    p.text(pill.center(), Align2::CENTER_CENTER, text("Accent"), regular(9.0), t.mode_on_text);
+    p.text(pill.center(), Align2::CENTER_CENTER, text("Accent"), regular(9.0), t.on_selection);
     let panel = Rect::from_min_max(pos2(r.min.x, bar.max.y + 6.0), r.max);
     p.rect_filled(panel, CornerRadius::same(3), t.panel_bg);
     p.rect_stroke(panel, CornerRadius::same(3), Stroke::new(1.0, t.border), StrokeKind::Inside);
@@ -647,6 +654,41 @@ mod tests {
         h.run_steps(3);
         set_text(&mut h, "#3a3a3c");
         assert!(h.get_by_label("Text, hex color").is_focused(), "the warning must not take the focus from the field");
+    }
+
+    /// A swatch in the panel's own colour, which only its outline shows, at rest and with the keyboard on it.
+    #[test]
+    fn a_swatch_stands_out_from_a_panel_of_its_own_color_and_shows_the_focus() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        for light in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx, light);
+            let panel = Tokens::current().panel_bg;
+            let edge = |focus: bool| {
+                let mut edge = None;
+                for _ in 0..2 {
+                    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        let swatch = color_swatch(ui, &mut panel.clone(), egui::color_picker::Alpha::Opaque);
+                        if focus {
+                            swatch.request_focus();
+                        }
+                    });
+                    out.textures_delta.clear();
+                    edge = out.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Rect(r) if r.stroke.color.a() > 0 => Some(r.stroke.color),
+                        _ => None,
+                    });
+                }
+                edge.expect("the swatch's outline")
+            };
+            let (rest, focused) = (edge(false), edge(true));
+            for (state, color) in [("at rest", rest), ("focused", focused)] {
+                let ratio = crate::theme::contrast_ratio(color, panel);
+                assert!(ratio >= 3.0, "{state}, light {light}: {ratio:.2}");
+            }
+            assert_ne!(rest, focused, "light {light}: the focus must show");
+        }
     }
 
     #[test]

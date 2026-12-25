@@ -59,12 +59,16 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
     let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(full.with_max_x(gutter.min.x)));
     let total = ui.available_height();
     let header = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 22.0));
-    panel_header(ui, "TRACKS");
     let plus = Rect::from_center_size(pos2(header.max.x - 13.0, header.center().y), vec2(18.0, 18.0));
-    let keys = crate::keymap::shown("track.new", ui.ctx().os().is_mac());
-    let tip =
-        if keys.is_empty() { crate::localization::text("New Tracks…").to_owned() } else { crate::localized_format!("New Tracks… ({})", keys) };
-    if crate::widgets::icon_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(plus)), plus.size(), "plus", false, &tip).clicked() {
+    // The Mix window's search is up here so that it takes no height from the strips.
+    let finds = window == crate::MainWindow::Mix;
+    panel_header(ui, if finds && app.mix_find.in_use() { "" } else { "TRACKS" });
+    if finds {
+        crate::mix_window::find_heading(app, ui, Rect::from_min_max(header.min + vec2(4.0, 1.0), pos2(plus.min.x - 3.0, header.max.y - 1.0)));
+    }
+    let keys = crate::keymap::keys_of("track.new");
+    let new_tracks = crate::widgets::icon_action(&mut ui.new_child(egui::UiBuilder::new().max_rect(plus)), plus.size(), "plus", "New Tracks…", &keys);
+    if new_tracks.clicked() {
         let _ = crate::dialogs::open_or_refuse(app, "track.new");
     }
     // One row per track in session order, less the members of a closed folder at any level: the
@@ -119,6 +123,12 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
             let dot = Rect::from_center_size(pos2(x + 10.0, r.center().y), vec2(8.0, 8.0));
             let dresp = ui.interact(dot.expand(3.0), ui.scope_id().with(("vis", id)), Sense::click());
             ui.painter().circle(dot.center(), 3.5, if shown { t.visible_dot } else { Color32::TRANSPARENT }, Stroke::new(1.0, t.text_dim));
+            dresp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), shown, crate::localized_format!("Show {name}", name = name))
+            });
+            if dresp.has_focus() {
+                crate::widgets::focus_ring(ui.painter(), dot.expand(1.0));
+            }
             if dresp.clicked() {
                 let _ = app.run("track.hide", json!({"tracks": [id], "hidden": shown}));
             }
@@ -162,6 +172,7 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
             if resp.clicked() {
                 crate::edit_window::click_track(app, soundcraft_model::TrackId(id), ui.input(|i| i.modifiers), |s, t| !in_closed_folder(s, t));
             }
+            resp.context_menu(|ui| crate::batch_rename::context_menu(app, ui, TrackId(id), resp.id));
             track_reorder::begin(app, &resp, TrackId(id), view);
         }
         rows
@@ -205,14 +216,13 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
         menu.size(),
         "triangle_down",
         false,
-        crate::localization::text("Groups Menu"),
+        "Groups Menu",
+        &[],
     );
     menu.ctx.accesskit_node_builder(menu.id, |node| node.set_has_popup(egui::accesskit::HasPopup::Menu));
     crate::widgets::button_menu(&menu, app.dialogs.open.is_none(), |ui| groups_menu(app, ui, display, menu.id));
-    let keys = crate::keymap::shown("track.group", ui.ctx().os().is_mac());
-    let tip =
-        if keys.is_empty() { crate::localization::text("New Group…").to_owned() } else { crate::localized_format!("New Group… ({})", keys) };
-    let new_group = crate::widgets::icon_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(plus)), plus.size(), "plus", false, &tip);
+    let keys = crate::keymap::keys_of("track.group");
+    let new_group = crate::widgets::icon_action(&mut ui.new_child(egui::UiBuilder::new().max_rect(plus)), plus.size(), "plus", "New Group…", &keys);
     if new_group.clicked() {
         let selected = app.engine.session().edit.selected_tracks.clone();
         app.dialogs.open_group(&app.engine, &selected);
@@ -366,7 +376,7 @@ fn groups_menu(app: &mut SoundApp, ui: &mut Ui, display: &str, button: egui::Id)
     ui.separator();
     ui.menu_button(text("Display"), |ui| {
         for (show, label) in [("all", "All Groups"), ("edit", "Edit Groups"), ("mix", "Mix Groups")] {
-            if ui.radio(display == show, text(label)).clicked() {
+            if crate::widgets::radio(ui, display == show, text(label)).clicked() {
                 let _ = app.run("view.groups_display", json!({"show": show}));
                 ui.close();
             }

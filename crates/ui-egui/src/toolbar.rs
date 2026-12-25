@@ -1,16 +1,24 @@
 //! The Edit window toolbar.
 
-use crate::keymap::{given_away, tip, tip_of_keys, tip_with};
+use crate::keymap::{given_away, keys_of, keys_while_free, keys_with};
 use crate::theme::{Tokens, bold, mono, regular};
-use crate::widgets::{icon_button, key, key_fill};
+use crate::widgets::{
+    acts_on_release, expose_button, expose_menu_button, expose_toggle, icon_action, icon_button, key, key_fill, with_shortcut,
+};
 use crate::{SoundApp, icons};
 use egui::{Align2, Color32, CornerRadius, Painter, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
 use soundcraft_engine::edit::{SHUFFLE_LOCK, SNAP_TO_GRID};
 use soundcraft_model::{EditMode, EditState, Session, Tool};
 use soundcraft_time::{FeetFramesValue, GridScale, GridValue, NoteValue, TimeFormat, TimecodeValue, format_length};
+use std::borrow::Cow;
 
 pub const HEIGHT: f32 = 78.0;
+
+/// Record's keys in both transports. macOS gives Cmd+Space to Spotlight unless the user frees it, so F12 comes first.
+pub(crate) fn record_keys() -> Vec<Cow<'static, str>> {
+    keys_with("transport.record", "F12")
+}
 
 fn group(ui: &mut Ui, w: f32, h: f32, add: impl FnOnce(&mut Ui, Rect)) {
     let t = Tokens::current();
@@ -135,37 +143,34 @@ fn mode_click(app: &mut SoundApp, m: EditMode, mods: egui::Modifiers) {
 }
 
 fn zoom_group(app: &mut SoundApp, ui: &mut Ui) {
-    let mac = ui.ctx().os().is_mac();
     group(ui, 128.0, 52.0, |ui, _| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = vec2(2.0, 3.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if icon_button(ui, vec2(28.0, 22.0), "minus", false, &tip("Zoom out (Cmd+[)", "view.zoom_out", mac)).clicked() {
+                if icon_action(ui, vec2(28.0, 22.0), "minus", "Zoom Out", &keys_of("view.zoom_out")).clicked() {
                     let _ = app.run("view.zoom_out", json!({}));
                 }
-                if icon_button(ui, vec2(30.0, 22.0), "wave", false, tip_of_keys("Waveform zoom in (Cmd+Alt+])", &["Cmd+Alt+]"])).clicked() {
+                if icon_action(ui, vec2(30.0, 22.0), "wave", "Waveform Zoom In", &keys_while_free("Cmd+Alt+]", &["Cmd+Alt+]"])).clicked() {
                     let _ = app.run("view.waveform_zoom", json!({"factor": 2.0}));
                 }
-                if icon_button(ui, vec2(28.0, 22.0), "plus", false, &tip("Zoom in (Cmd+])", "view.zoom_in", mac)).clicked() {
+                if icon_action(ui, vec2(28.0, 22.0), "plus", "Zoom In", &keys_of("view.zoom_in")).clicked() {
                     let _ = app.run("view.zoom_in", json!({}));
                 }
-                if icon_button(ui, vec2(28.0, 22.0), "zoom", false, &tip("Fill window with session (Alt+A)", "view.zoom_fit", mac)).clicked() {
+                if icon_action(ui, vec2(28.0, 22.0), "zoom", "Fill Window With Session", &keys_of("view.zoom_fit")).clicked() {
                     let w = ui.ctx().content_rect().width() - 420.0;
                     let _ = app.run("view.zoom_fit", json!({"width_px": w}));
                 }
             });
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
+                let cmd = crate::shortcuts::shortcut_label("Cmd", ui.ctx().os().is_mac());
+                let preset_tip = crate::localized_format!("Zoom preset (click to recall, {cmd}-click to store)", cmd = cmd);
                 for i in 1..=5 {
-                    let r = crate::widgets::text_toggle(
-                        ui,
-                        vec2(22.0, 18.0),
-                        &i.to_string(),
-                        false,
-                        Color32::GRAY,
-                        crate::localization::text("Zoom preset (click to recall, Cmd-click to store)"),
-                    );
+                    let r = crate::widgets::text_toggle(ui, vec2(22.0, 18.0), &i.to_string(), false, Color32::GRAY, &preset_tip);
+                    // Each preset is named by its number, so the five are told apart; recalling one sets no state.
+                    let r = crate::widgets::as_push_button(r);
+                    expose_button(&r, &format!("{} {i}", crate::localization::text("Zoom Preset")));
                     if r.clicked() {
                         let store = ui.input(|x| x.modifiers.command);
                         let _ = app.run("view.zoom_preset", json!({"preset": i, "store": store}));
@@ -188,8 +193,12 @@ fn tools(app: &mut SoundApp, ui: &mut Ui) {
             let row = ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 let toggled = app.engine.session().edit.zoom_toggle.is_some();
-                let name = tip("Zoom Toggle (E)", "view.zoom_toggle", ui.ctx().os().is_mac());
-                if icon_button(ui, vec2(36.0, 26.0), "zoom_toggle", toggled, &name).clicked() {
+                // E is no command's default shortcut: the Edit window itself takes it.
+                let mut keys = keys_of("view.zoom_toggle");
+                if keys.is_empty() {
+                    keys = keys_while_free("E", &["E"]);
+                }
+                if icon_button(ui, vec2(36.0, 26.0), "zoom_toggle", toggled, "Zoom Toggle", &keys).clicked() {
                     crate::edit_window::zoom_toggle(app);
                 }
                 for (tool, icon) in [
@@ -201,9 +210,8 @@ fn tools(app: &mut SoundApp, ui: &mut Ui) {
                     (Tool::Pencil, "pencil"),
                 ] {
                     let smart_member = cur == Tool::Smart && matches!(tool, Tool::Trim | Tool::Selector | Tool::Grabber);
-                    let key = crate::shortcuts::tool_shortcut(tool).map(|k| crate::shortcuts::display_shortcut(k, ui.ctx().os().is_mac()));
-                    let tip = format!("{}{}", crate::localization::text(tool.label()), key.map(|k| format!(" ({k})")).unwrap_or_default());
-                    if icon_button(ui, vec2(36.0, 26.0), icon, cur == tool || smart_member, &tip).clicked() {
+                    let keys: Vec<_> = crate::shortcuts::tool_shortcut(tool).map(Cow::Borrowed).into_iter().collect();
+                    if icon_button(ui, vec2(36.0, 26.0), icon, cur == tool || smart_member, tool.label(), &keys).clicked() {
                         let _ = app.run("edit.tool", json!({"tool": tool.id()}));
                     }
                 }
@@ -215,14 +223,17 @@ fn tools(app: &mut SoundApp, ui: &mut Ui) {
             let bracket = Rect::from_min_max(pos2(bx0 - 2.0, r.min.y + 1.0), pos2(bx1 + 2.0, r.min.y + 5.0));
             let resp = ui.interact(bracket.expand2(vec2(0.0, 2.0)), ui.scope_id().with("smart"), Sense::click());
             ui.painter().rect_filled(bracket, 1.0, if cur == Tool::Smart { t.accent } else { t.tool_bracket_off });
-            if resp.on_hover_text(tip_of_keys("Smart Tool (F6+F7 / F7+F8)", &["F6", "F7", "F8"])).clicked() {
+            let name = crate::localization::text("Smart Tool");
+            expose_toggle(&resp, name, cur == Tool::Smart);
+            let tip = with_shortcut(&resp, name, &keys_while_free("F6+F7 / F7+F8", &["F6", "F7", "F8"]));
+            if resp.on_hover_text(tip).clicked() {
                 let _ = app.run("edit.tool", json!({"tool": "smart"}));
             }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 let e = app.engine.session().edit.clone();
                 for (id, icon, on, tip) in option_toggles(&e) {
-                    if icon_button(ui, vec2(36.0, 18.0), icon, on, tip).clicked() {
+                    if icon_button(ui, vec2(36.0, 18.0), icon, on, tip, &[]).clicked() {
                         let _ = app.run(id, json!({}));
                     }
                 }
@@ -279,6 +290,7 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
     ui.painter().text(pos2(main_r.max.x - 18.0, main_r.center().y), Align2::RIGHT_CENTER, txt, mono(26.0), t.counter_text);
     let resp = ui.interact(main_r, ui.scope_id().with("main_counter"), Sense::click());
     icons::draw(ui.painter(), Rect::from_center_size(pos2(main_r.max.x - 9.0, main_r.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
+    expose_menu_button(&resp, crate::localization::text("Main Counter"));
     format_menu(app, &resp, main_fmt, "view.main_counter");
     // Start / End / Length.
     let s = app.engine.session();
@@ -300,6 +312,7 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
     let sub_r = Rect::from_min_max(pos2(r.min.x + 6.0, r.max.y - 20.0), pos2(r.min.x + 164.0, r.max.y - 2.0));
     let sub_resp = ui.interact(sub_r, ui.scope_id().with("sub_counter"), Sense::click());
     icons::draw(ui.painter(), Rect::from_center_size(pos2(r.min.x + 158.0, y), vec2(8.0, 8.0)), "triangle_down", t.text_dim);
+    expose_menu_button(&sub_resp, crate::localization::text("Sub Counter"));
     format_menu(app, &sub_resp, sub_fmt, "view.sub_counter");
     let st = if app.engine.is_dirty() { "modified" } else { "saved" };
     let dev = app.player().map_or("no audio engine", |p| if p.silent { "silent clock" } else { "audio on" });
@@ -372,6 +385,7 @@ fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
     ui.painter().rect(r, CornerRadius::same(4), t.counter_bg, Stroke::new(1.0, t.counter_border), StrokeKind::Inside);
     let gl = Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 8.0), vec2(48.0, 16.0));
     let resp = ui.interact(gl, ui.scope_id().with("grid_lines"), Sense::click());
+    expose_toggle(&resp, crate::localization::text("Show grid lines"), lines);
     key(ui.painter(), gl, &resp, if lines { t.mode_on } else { t.counter_off });
     ui.painter().text(
         gl.center(),
@@ -390,6 +404,7 @@ fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
     }
     ui.painter().text(pos2(gr.max.x - 14.0, gr.center().y), Align2::RIGHT_CENTER, crate::localization::text(&grid_label), mono(11.0), t.counter_text);
     let gresp = ui.interact(gr, ui.scope_id().with("grid_value"), Sense::click());
+    expose_menu_button(&gresp, crate::localization::text("Grid Value"));
     value_menu(app, &gresp, "view.grid", grid, grid_follow, clips_markers, true);
     ui.painter().text(pos2(r.min.x + 10.0, r.min.y + 44.0), Align2::LEFT_CENTER, crate::localization::text("Nudge"), regular(11.0), t.counter_label);
     let nr = Rect::from_min_max(pos2(r.min.x + 60.0, r.min.y + 34.0), pos2(r.max.x - 4.0, r.min.y + 54.0));
@@ -402,6 +417,7 @@ fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
         t.counter_text,
     );
     let nresp = ui.interact(nr, ui.scope_id().with("nudge_value"), Sense::click());
+    expose_menu_button(&nresp, crate::localization::text("Nudge Value"));
     value_menu(app, &nresp, "view.nudge", nudge, nudge_follow, false, false);
     for rr in [gr, nr] {
         icons::draw(ui.painter(), Rect::from_center_size(pos2(rr.max.x - 6.0, rr.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
@@ -662,8 +678,8 @@ pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2) {
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     let name = crate::localization::text(if looped { "Play (Loop Playback)" } else { "Play" });
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), playing, name));
-    key(ui.painter(), r, &resp, if playing { Color32::from_rgb(40, 90, 50) } else { key_fill(&resp) });
-    let ink = if playing { Color32::from_rgb(120, 255, 140) } else { t.counter_text };
+    key(ui.painter(), r, &resp, if playing { t.play_on } else { key_fill(&resp) });
+    let ink = if playing { t.play_on_mark } else { t.counter_text };
     if looped {
         icons::draw(ui.painter(), r, "loop", ink);
         icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(12.0, 10.0)), "play", ink);
@@ -674,8 +690,9 @@ pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2) {
         ui.painter().rect_stroke(r.expand(1.0), 3.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
     }
     let mac = ui.ctx().os().is_mac();
+    let keys = with_shortcut(&resp, crate::localization::text("Play"), &keys_of("transport.play"));
     let resp = resp.on_hover_ui(|ui| {
-        ui.label(&*tip("Play (Space)", "transport.play", mac));
+        ui.label(keys);
         ui.label(crate::localization::text("Shift-click for Half-Speed Playback when stopped"));
         if mac {
             ui.label(crate::localization::text("Control-click to toggle Loop Playback when stopped"));
@@ -725,28 +742,32 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
     let playing = app.is_playing();
     let recording = app.engine.transport.recording;
     let looped = app.engine.session().edit.loop_playback;
-    let mac = ui.ctx().os().is_mac();
     // 4 buttons of 38 + 3 gaps of 3 + the group's 2 x 5 padding (ponytail: hand-counted, as in `tools`).
     group(ui, 4.0 * 38.0 + 3.0 * 3.0 + 10.0, 64.0, |ui, g| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = vec2(3.0, 4.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                if icon_button(ui, vec2(38.0, 28.0), "loop", looped, &tip("Loop Playback (Cmd+Shift+L)", "options.loop_playback", mac)).clicked() {
+                if icon_button(ui, vec2(38.0, 28.0), "loop", looped, "Loop Playback", &keys_of("options.loop_playback")).clicked() {
                     let _ = app.run("options.loop_playback", json!({}));
                 }
                 let (r, resp) = ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
                 key(ui.painter(), r, &resp, key_fill(&resp));
                 icons::draw(ui.painter(), r.shrink(5.0), "stop", if playing { t.text } else { t.accent });
-                if resp.on_hover_text(&*tip("Stop (Space)", "transport.stop", mac)).clicked() {
+                let name = crate::localization::text("Stop");
+                expose_button(&resp, name);
+                let tip = with_shortcut(&resp, name, &keys_of("transport.stop"));
+                if resp.on_hover_text(tip).clicked() {
                     let _ = app.run("transport.stop", json!({}));
                 }
                 play_button(app, ui, vec2(38.0, 28.0));
                 let (r, resp) = ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
-                key(ui.painter(), r, &resp, if recording { Color32::from_rgb(110, 30, 30) } else { key_fill(&resp) });
+                key(ui.painter(), r, &resp, if recording { t.record_on } else { key_fill(&resp) });
                 icons::draw(ui.painter(), r.shrink(5.0), "record", t.rec);
-                // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
-                let resp = resp.on_hover_text(&*tip_with("Record (F12 or Cmd+Space)", "transport.record", Some("F12"), mac));
+                let name = crate::localization::text("Record");
+                expose_toggle(&resp, name, recording);
+                let tip = with_shortcut(&resp, name, &record_keys());
+                let resp = resp.on_hover_text(tip);
                 if let Some(why) = app.record_hint() {
                     // Below the whole group, so the hint covers none of its buttons.
                     let below = Rect::from_min_max(r.min, pos2(r.max.x, g.max.y));
@@ -758,13 +779,16 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
             });
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                for (icon, cmd, name) in [
-                    ("rtz", "transport.rtz", "Return to Zero (Home)"),
+                for (icon, cmd, label) in [
+                    ("rtz", "transport.rtz", "Return to Zero"),
                     ("rewind", "transport.rewind", "Rewind"),
                     ("ffwd", "transport.fast_forward", "Fast Forward"),
-                    ("end", "transport.go_to_end", "Go to End (End)"),
+                    ("end", "transport.go_to_end", "Go to End"),
                 ] {
-                    if icon_button(ui, vec2(38.0, 22.0), icon, false, &tip(name, cmd, mac)).clicked() {
+                    let resp = icon_action(ui, vec2(38.0, 22.0), icon, label, &keys_of(cmd));
+                    // Rewind and Fast Forward act once when let go, even after a long hold.
+                    let acts = if matches!(cmd, "transport.rewind" | "transport.fast_forward") { acts_on_release(&resp) } else { resp.clicked() };
+                    if acts {
                         let _ = app.run(cmd, json!({}));
                     }
                 }
@@ -798,6 +822,7 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
         bold(10.0),
         if countoff { t.mode_on_text } else { t.mode_off_text },
     );
+    expose_toggle(&resp, crate::localization::text("Count Off"), countoff);
     if resp.clicked() {
         let _ = app.run("options.countoff", json!({}));
     }
@@ -816,7 +841,9 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
     tap_key(app, ui, Rect::from_min_size(pos2(r.min.x + 76.0, r.min.y + 25.0), vec2(28.0, 13.0)));
     let clk = Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 40.0), vec2(18.0, 18.0));
     icons::draw(ui.painter(), clk, "click", if click { t.counter_text } else { t.text_dim });
-    if ui.interact(clk.expand(NEAR), ui.scope_id().with("click"), Sense::click()).on_hover_text(crate::localization::text("Click")).clicked() {
+    let clk_resp = ui.interact(clk.expand(NEAR), ui.scope_id().with("click"), Sense::click());
+    expose_toggle(&clk_resp, crate::localization::text("Click"), click);
+    if clk_resp.on_hover_text(crate::localization::text("Click")).clicked() {
         let _ = app.run("options.click", json!({}));
     }
 }
