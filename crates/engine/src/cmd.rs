@@ -95,6 +95,7 @@ mod panic_probe {
 pub(crate) use clap::leave_out_system_plugin_folders;
 pub(crate) use clap::no_plugin;
 pub use clap::{hosted_plugin_name, plugin_info};
+pub use clip::elastic_ratio;
 pub use clip_more::is_looped;
 pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS};
 pub use file::bounce_job;
