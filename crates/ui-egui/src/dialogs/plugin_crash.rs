@@ -1,0 +1,88 @@
+//! Says which plugin an earlier run was inside when it ended unexpectedly.
+
+use crate::SoundApp;
+use crate::theme::bold;
+use egui::{Align2, vec2};
+use soundcraft_dsp::plugin_activity::{Action, Note};
+
+/// Show the notices of the last crash, one at a time, and open the files that waited for them.
+/// `esc_taken` when a dialog, Preferences or Search was open in this pass: an Esc then closes that one.
+pub fn show(app: &mut SoundApp, ctx: &egui::Context, esc_taken: bool) {
+    show_next(app, ctx, esc_taken);
+    open_waiting(app);
+}
+
+/// Opens the files that waited, once every notice is closed and no other session is being opened or asked about.
+/// That one was chosen later: once it is open, the files no longer wait.
+fn open_waiting(app: &mut SoundApp) {
+    if !app.plugin_crash_notices.is_empty() || app.open_after_crash_notice.is_empty() || crate::opening::undecided(app) {
+        return;
+    }
+    let files = std::mem::take(&mut app.open_after_crash_notice);
+    // Each is opened as it was given, whoever closed the notice.
+    soundcraft_engine::file_access::unconfined(|| {
+        for (path, roots) in files {
+            soundcraft_engine::file_access::confine(roots.as_ref(), || super::open_path(app, &path));
+        }
+    });
+}
+
+fn show_next(app: &mut SoundApp, ctx: &egui::Context, esc_taken: bool) {
+    let Some(note) = app.plugin_crash_notices.first().cloned() else { return };
+    let mut open = true;
+    let mut seen = !esc_taken && crate::framework::escape_pressed(ctx);
+    egui::Window::new(egui::RichText::new(crate::localization::text("SoundCraft Closed Unexpectedly")).font(bold(13.0)))
+        .id(egui::Id::unique("SoundCraft Closed Unexpectedly"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(420.0)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0))
+        .show(ctx, |ui| {
+            ui.label(what_happened(&note));
+            ui.label(crate::localization::text("The plugin may be the cause. If it happens again, check for an update to the plugin."));
+            ui.separator();
+            let ok = ui.button(crate::localization::text("OK"));
+            // Once per notice, so the keyboard and a screen reader land on it and can leave again.
+            let left = app.plugin_crash_notices.len();
+            if ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<usize>(ok.id), left)) != left {
+                ok.request_focus();
+            }
+            seen |= ok.clicked();
+        });
+    if !open || seen {
+        app.plugin_crash_notices.retain(|n| *n != note);
+    }
+}
+
+/// Whole sentences, so each can be translated as one.
+fn what_happened(Note { plugin, format, action }: &Note) -> String {
+    match action {
+        Action::Load => {
+            crate::localized_format!("SoundCraft closed unexpectedly while loading “{plugin}” ({format}).", plugin = plugin, format = format)
+        }
+        Action::SetUp => {
+            crate::localized_format!("SoundCraft closed unexpectedly while starting “{plugin}” ({format}).", plugin = plugin, format = format)
+        }
+        Action::RestoreState => crate::localized_format!(
+            "SoundCraft closed unexpectedly while restoring the settings of “{plugin}” ({format}).",
+            plugin = plugin,
+            format = format
+        ),
+        Action::SaveState => crate::localized_format!(
+            "SoundCraft closed unexpectedly while reading the settings of “{plugin}” ({format}).",
+            plugin = plugin,
+            format = format
+        ),
+        Action::OpenWindow => crate::localized_format!(
+            "SoundCraft closed unexpectedly while opening the window of “{plugin}” ({format}).",
+            plugin = plugin,
+            format = format
+        ),
+        Action::CloseWindow => crate::localized_format!(
+            "SoundCraft closed unexpectedly while closing the window of “{plugin}” ({format}).",
+            plugin = plugin,
+            format = format
+        ),
+    }
+}
