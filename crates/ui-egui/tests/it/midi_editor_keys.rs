@@ -140,7 +140,8 @@ mod during_a_trim {
             frame(&ctx, &mut app, vec![]);
         }
         let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
-        let rows = [(200.0, 40.0), (300.0, 60.0), (400.0, 80.0)];
+        // Below the header and the toolbar.
+        let rows = [(200.0, 90.0), (300.0, 110.0), (400.0, 130.0)];
         for (x, y) in rows {
             let at = pos2(body.left() + x, body.top() + y);
             frame(&ctx, &mut app, vec![Event::PointerMoved(at)]);

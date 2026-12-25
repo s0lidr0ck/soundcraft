@@ -97,6 +97,22 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// Say what command `id` did, where the change may be away from focus.
+    fn announce_result(&mut self, id: &str, params: &Value, v: &Value) {
+        match id {
+            "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(v),
+            "edit.paste" => self.announce_paste(v),
+            "mix.load_plugin_preset" => self.reopen_loaded_editors(id, params),
+            "edit.invert_clip_mute" => self.announce_clip_mute_inversion(v),
+            "track.group_suspend_all" => self.announce_group_suspension(),
+            "edit.consolidate" => self.explain_video_only_consolidate(params, v),
+            "edit.fades_create" => self.report_fades(v),
+            "track.split_into_mono" => self.report_split(v),
+            _ if id.starts_with("midi.pattern_") => midi_editor::patterns::report(self, id, v),
+            _ => {}
+        }
+    }
+
     /// Said aloud too: the groups list that shows the change may be out of view or focus. Names the
     /// mode, not every group: one can be turned on again during a suspension.
     fn announce_group_suspension(&mut self) {
@@ -259,6 +275,7 @@ impl SoundApp {
             return result;
         }
         self.add_timeline_width(id, &mut params);
+        midi_editor::patterns::name_open_clip(self, id, &mut params);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
         }
@@ -338,6 +355,7 @@ impl SoundApp {
         match self.engine.execute(id, &params) {
             Ok(mut v) => {
                 self.hand_off_audition(id, &mut v);
+                midi_editor::patterns::mark_open_clip(self, id, &mut v);
                 self.dialogs.session_changed(self.engine.session());
                 self.note_fingering(id, &params, &v);
                 if let Some((target, before)) = pre_fader_before {
@@ -401,19 +419,10 @@ impl SoundApp {
                 }
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
+                    midi_editor::patterns::forget_name(self);
                 }
                 bounce::explain_what_is_missing(self, &v);
-                match id {
-                    "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(&v),
-                    "edit.paste" => self.announce_paste(&v),
-                    "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),
-                    "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
-                    "track.group_suspend_all" => self.announce_group_suspension(),
-                    "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
-                    "edit.fades_create" => self.report_fades(&v),
-                    "track.split_into_mono" => self.report_split(&v),
-                    _ => {}
-                }
+                self.announce_result(id, &params, &v);
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }
