@@ -343,9 +343,10 @@ pub(crate) use soundcraft_playback::midi::KEYBOARD_PORT;
 const STEP_TICKS: i64 = soundcraft_time::TICKS_PER_QUARTER / 2;
 
 /// Step input: add `pitch` at the insertion point (relative to the clip) of the selected MIDI clip.
-/// Not during a record pass: that records what is played. Returns whether a note was added.
+/// Not while the transport runs: a record pass records what is played, and during playback a key only
+/// plays along. Returns whether a note was added.
 pub(crate) fn step_add(app: &mut SoundApp, pitch: u8) -> bool {
-    if app.engine.transport.recording {
+    if app.engine.transport.recording || app.engine.transport.playing {
         return false;
     }
     let Some(cid) = crate::midi_editor::target_clip(app) else { return false };
@@ -357,11 +358,11 @@ pub(crate) fn step_add(app: &mut SoundApp, pitch: u8) -> bool {
         .is_ok()
 }
 
-/// Step input: move the insertion point on by one step, after [`step_add`]. Not during a record
-/// pass: a key that step-entered before the pass started may come up during it, and the transport
-/// must not jump then.
+/// Step input: move the insertion point on by one step, after [`step_add`]. Not while the transport
+/// runs: a key that step-entered before Play or Record may come up after it, and the transport must
+/// not jump then.
 pub(crate) fn step_advance(app: &mut SoundApp) {
-    if app.engine.transport.recording {
+    if app.engine.transport.recording || app.engine.transport.playing {
         return;
     }
     let s = app.engine.session();
@@ -487,7 +488,7 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
         }
         ui.label(
             egui::RichText::new(crate::localization::text(
-                "Click and hold keys, or type them with Computer Keyboard on, to play the record-enabled or monitored instruments; outside a record pass, a key also step-enters the note into the selected MIDI clip at the insertion point.",
+                "Click and hold keys, or type them with Computer Keyboard on, to play the record-enabled or monitored instruments; while stopped, a key also step-enters the note into the selected MIDI clip at the insertion point.",
             ))
             .small(),
         );
