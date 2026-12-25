@@ -1039,7 +1039,9 @@ mod tests {
         h.run_steps(3);
         assert_eq!(h.state().open_after_crash_notice.len(), 1, "it still waits");
         let asked = format!("{:?}", h.state().dialogs.open);
-        assert!(asked.contains(&*picked.song().to_string_lossy()), "{asked}");
+        // Printed the same way, so the backslashes of a Windows path match.
+        let path = format!("{:?}", picked.song().to_string_lossy());
+        assert!(asked.contains(&path), "{asked}");
     }
 
     /// Escape cancels the question on top of the notice, and the notice stays for the next one: the launch file doesn't
