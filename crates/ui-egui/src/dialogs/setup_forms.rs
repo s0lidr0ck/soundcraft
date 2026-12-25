@@ -119,14 +119,14 @@ fn instance(d: &Dialog, ids_epoch: u64) -> u64 {
 pub(super) fn handles(d: &Dialog) -> bool {
     matches!(
         d,
-        Dialog::Session { .. } | Dialog::MidiInputFilter { .. } | Dialog::ScoreSetup { .. } | Dialog::NewSession { .. } | Dialog::MemoryLocation(_)
+        Dialog::Session(_) | Dialog::MidiInputFilter { .. } | Dialog::ScoreSetup { .. } | Dialog::NewSession { .. } | Dialog::MemoryLocation(_)
     ) || rename_forms::handles(d)
 }
 
 /// The command a form answers for: the key of its shared dialog.
 fn command(d: &Dialog) -> &'static str {
     match d {
-        Dialog::Session { .. } => "setup.session",
+        Dialog::Session(_) => "setup.session",
         Dialog::MidiInputFilter { .. } => "setup.midi_input_filter",
         Dialog::ScoreSetup { .. } => "file.score_setup",
         Dialog::MemoryLocation(l) => l.key(),
@@ -145,14 +145,7 @@ fn ok_word(d: &Dialog) -> &'static str {
 fn params(d: &Dialog, can_pick: bool, templates: &Templates) -> Vec<Param> {
     let text = |s: &str| crate::localization::text(s).to_owned();
     match d {
-        Dialog::Session { frame_rate, bit_depth } => {
-            let rates = soundcraft_time::FrameRate::ALL.iter().map(|r| (r.label().to_owned(), text(r.label()).into())).collect();
-            let depths = ["16", "24", "32f"].iter().map(|b| ((*b).to_owned(), text(b).into())).collect();
-            vec![
-                Param::new("frame_rate", text("Timecode Rate"), ParamKind::choice(rates, Some(frame_rate.clone()))),
-                Param::new("bit_depth", text("Bit Depth"), ParamKind::choice(depths, Some(bit_depth.clone()))),
-            ]
-        }
+        Dialog::Session(setup) => setup.params(),
         Dialog::MidiInputFilter { mode, kinds, .. } => {
             let modes = [("all", "All"), ("only", "Only"), ("all_except", "All Except")]
                 .iter()
@@ -216,9 +209,7 @@ fn params(d: &Dialog, can_pick: bool, templates: &Templates) -> Vec<Param> {
 /// The dialog's values as the form's fields.
 fn fields(d: &Dialog) -> DialogFields {
     match d {
-        Dialog::Session { frame_rate, bit_depth } => {
-            DialogFields::from_pairs([("frame_rate", FieldValue::Text(frame_rate.clone())), ("bit_depth", FieldValue::Text(bit_depth.clone()))])
-        }
+        Dialog::Session(setup) => setup.fields(),
         Dialog::MidiInputFilter { mode, kinds, .. } => {
             let mut pairs = vec![("mode", FieldValue::Text(mode.clone()))];
             for (i, (key, _)) in super::MIDI_FILTER_CHOICES.iter().enumerate() {
@@ -257,10 +248,7 @@ fn store_text(into: &mut String, fields: &DialogFields, key: &str) {
 /// follows a change of Type, which needs the session.
 fn store(d: &mut Dialog, fields: &DialogFields) {
     match d {
-        Dialog::Session { frame_rate, bit_depth } => {
-            store_text(frame_rate, fields, "frame_rate");
-            store_text(bit_depth, fields, "bit_depth");
-        }
+        Dialog::Session(setup) => setup.store(fields),
         Dialog::MidiInputFilter { mode, kinds, .. } => {
             store_text(mode, fields, "mode");
             for (i, (key, _)) in super::MIDI_FILTER_CHOICES.iter().enumerate() {
@@ -292,7 +280,7 @@ fn store(d: &mut Dialog, fields: &DialogFields) {
 /// dialog's OK is held and answered in [`finish`], since the values it filed may be refused.
 fn action(d: &Dialog) -> Option<(String, Value)> {
     match d {
-        Dialog::Session { frame_rate, bit_depth } => Some(("setup.session".into(), json!({"frame_rate": frame_rate, "bit_depth": bit_depth}))),
+        Dialog::Session(setup) => Some(("setup.session".into(), setup.command_params())),
         Dialog::MidiInputFilter { mode, kinds, .. } => Some(("setup.midi_input_filter".into(), {
             let selected: Vec<&str> =
                 super::MIDI_FILTER_CHOICES.iter().zip(kinds).filter_map(|((name, _), enabled)| enabled.then_some(*name)).collect();
@@ -326,6 +314,7 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str, can_pick: bool, template
     let n = instance(d, ids_epoch);
     // Auto Rename shows the first clip's name under its rows, as the values give it.
     let example = matches!(d, Dialog::AutoRename { .. });
+    let setup = if let Dialog::Session(setup) = d { Some(setup.clone()) } else { None };
     let verdict = if let Dialog::MemoryLocation(l) = d { Some(l.verdict()) } else { None };
     // Modal on purpose: craft-ui holds a key over (its repeats answer nothing) only when a modal layer opens, so a
     // modeless form would let the repeats of a held Enter that opened it press its OK. The host holds the form's values
@@ -345,6 +334,7 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str, can_pick: bool, template
         if example {
             rows.push(rename_forms::example(values));
         }
+        let refused = refused.or_else(|| setup.as_ref().and_then(|setup| setup.ask_about_clips(values, &mut rows)));
         let form = ParamDialog::command(key.to_owned(), title.clone(), rows);
         let form = match refused {
             Some(reason) => form.ok_enabled(false).ok_reason(reason.into()),
@@ -481,6 +471,9 @@ fn template_preview(ui: &mut egui::Ui, chosen: &str, listed: &[Value]) {
 /// One pass of the setup form `d`, titled `title`: opens it on the host when it is not open there yet, and copies the
 /// host's fields into `d`. The host's OK or Cancel is applied by [`finish`], in the same pass, once the host has run.
 pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, title: &str) -> Outcome {
+    if let Dialog::Session(setup) = d {
+        setup.refresh(app, ctx);
+    }
     let (key, ids_epoch) = (command(d), app.dialogs.ids_epoch);
     let open = app.dialogs.hosted.filter(|h| app.framework_dialogs.get_by_id::<HostedParamDialog>(h.0).is_some());
     match open {

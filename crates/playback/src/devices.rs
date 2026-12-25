@@ -340,8 +340,10 @@ pub(crate) fn host(cfg: &AudioConfig) -> cpal::Host {
         })
 }
 
-/// The output (or input) device of `host` that the saved `name` means ([`find_saved`]), else its default device.
-pub(crate) fn device(host: &cpal::Host, name: Option<&str>, output: bool) -> Option<cpal::Device> {
+/// The output (or input) device of `host` that the saved `name` means ([`find_saved`]), else, when
+/// `fall_back`, its default device. A device that must open by its name (`fall_back` false) and is not listed gives
+/// `None`.
+pub(crate) fn device(host: &cpal::Host, name: Option<&str>, output: bool, fall_back: bool) -> Option<cpal::Device> {
     let Some(want) = name else { return default_device(host, output) };
     let own = own_default(host, output);
     if own.as_ref().and_then(device_name).as_deref() == Some(want) {
@@ -351,6 +353,10 @@ pub(crate) fn device(host: &cpal::Host, name: Option<&str>, output: bool) -> Opt
     let found = devices.and_then(|list| find_saved(want, list, ident));
     if found.is_some() {
         return found;
+    }
+    if !fall_back {
+        log::warn!("audio device `{want}` is not listed");
+        return None;
     }
     log::warn!("audio device `{want}` is not available; using the default");
     default_device(host, output)
@@ -670,8 +676,10 @@ mod tests {
         assert_eq!(host(&cfg).id(), cpal::default_host().id());
         // No device with this name exists: the default (or none, on a machine without audio).
         let h = cpal::default_host();
-        let fallback = device(&h, Some("No Such Device 1234"), true).as_ref().and_then(device_name);
+        let fallback = device(&h, Some("No Such Device 1234"), true, true).as_ref().and_then(device_name);
         assert_eq!(fallback, h.default_output_device().as_ref().and_then(device_name));
+        // A device that must open by its name opens nothing in its place.
+        assert!(device(&h, Some("No Such Device 1234"), true, false).is_none());
     }
 
     /// The names a list of `(name, id)` devices goes by, beside a default of its own.

@@ -167,9 +167,26 @@ pub enum TransportRequest {
     Stop,
     TogglePlay,
     Record,
+    /// Record, into this edit selection: the one the Record had when it was asked. A command
+    /// after it (Return to Zero) moved the selection before the host started the pass.
+    RecordInto(soundcraft_time::Range),
+    /// Move the transport here. A move during a record pass (a loop pass too) ends the pass at
+    /// the moment of the move, and the transport plays on from here in a line, without recording.
     Locate(Samples),
-    /// Return to Zero: locate to sample 0 like `Locate(0)`. Unlike an ordinary locate, a host whose
-    /// transport is stopped once it reaches this request also brings the timeline start into view.
+    /// Rewind or Fast Forward: a step of the transport to here. One that ends a record pass also
+    /// stops the transport here; otherwise it is a locate.
+    Step(Samples),
+    /// Go to End: a locate to the end of the session. One that ends a loop pass also stops the
+    /// transport there; after a pass in a line the transport plays on, as on any locate.
+    GoToEnd(Samples),
+    /// Move the transport to the edit selection just moved here. During a record pass the
+    /// transport stays put and recording goes on; the selection applies once the transport stops.
+    Cue(Samples),
+    /// A locate to zero that also stops the transport when it ends a record pass (a loop pass
+    /// too). The host decides when it handles the request, so a pass that a Record queued just
+    /// before is ended too.
+    /// A host whose transport is stopped once it has handled this also brings the timeline start
+    /// into view.
     ReturnToZero,
     PlaySelection,
     /// Play this range the way `Play` plays the edit selection, also while playing: a running transport starts over with
@@ -187,6 +204,13 @@ pub enum TransportRequest {
         note: Option<u8>,
         velocity: u8,
     },
+}
+
+impl TransportRequest {
+    /// Whether it moves the playhead to a place of its own, as a locate does.
+    pub fn moves_playhead(&self) -> bool {
+        matches!(self, Self::Locate(_) | Self::Step(_) | Self::GoToEnd(_) | Self::Cue(_) | Self::ReturnToZero)
+    }
 }
 
 /// Snapshot of the transport reported back by the host (playback position etc.).
@@ -485,6 +509,9 @@ struct HistoryEntry {
     /// Each setting spans the changes made by this step since its last manual override.
     before: undo_options::Options,
     after: undo_options::Options,
+    /// The tracks' MIDI settings the step itself changed, by name. Undo and Redo replace `before` and
+    /// `after` with what they found, so once one has run, the two no longer tell.
+    midi_moved: undo_options::MidiNames,
     /// The plugin-state generations that went with `doc` (see [`Engine::state_generations`]).
     gens: Arc<StateGenerations>,
     /// Tracks whose height edit separates this snapshot from its neighbor.
@@ -728,9 +755,77 @@ fn open_with_armed_input_monitoring_off(s: &mut Session) {
     }
 }
 
+/// Create a fresh project at 01:00:00:00. Loaded session documents retain their own start.
+pub(crate) fn new_session(name: impl Into<String>, sr: soundcraft_time::SampleRate) -> Session {
+    let mut session = Session::new(name, sr);
+    let hour = soundcraft_time::Timecode { negative: false, hours: 1, minutes: 0, seconds: 0, frames: 0 };
+    session.timecode_start = hour.to_samples(session.frame_rate, sr);
+    session
+}
+
+const MTC_FREEWHEEL: &str = "midi.mtc.freewheel_mode=";
+
+/// Recover malformed fields independently before accepting the project for chase.
+fn migrate_mtc_settings(s: &mut Session) -> Vec<String> {
+    let mut notes = Vec::new();
+    let frames_key = "midi.mtc.freewheel_frames";
+    if let Some(frames) = s.edit.values.get_mut(frames_key)
+        && (!(4.0..=40.0).contains(frames) || frames.fract() != 0.)
+    {
+        notes.push(format!("The session's Freewheel frames value ({frames_key} = {frames}) was out of range and was reset to 8."));
+        *frames = 8.;
+    }
+
+    let mut modes = s.edit.flags.iter().filter_map(|flag| flag.strip_prefix(MTC_FREEWHEEL));
+    let mode = modes.next();
+    let has_mode = mode.is_some();
+    if let Some(mode) = mode
+        && (!matches!(mode, "none" | "frames" | "jam_sync") || modes.next().is_some())
+    {
+        notes.push(format!("The session's Freewheel mode (midi.mtc.freewheel_mode = {mode:.80}) was invalid or ambiguous and was reset to Frames."));
+        s.edit.flags.retain(|flag| !flag.starts_with(MTC_FREEWHEEL));
+        s.edit.flags.insert(format!("{MTC_FREEWHEEL}frames"));
+    }
+    if s.edit.flags.remove("midi.mtc.jam_sync") && !has_mode {
+        s.edit.flags.insert(format!("{MTC_FREEWHEEL}jam_sync"));
+    }
+
+    let limit = s.sample_rate.samples(3600.);
+    let external_key = "sync.external_offset";
+    if let Some(offset) = s.edit.values.get_mut(external_key)
+        && (!offset.is_finite() || offset.fract() != 0. || offset.abs() > limit as f64)
+    {
+        notes.push(format!("The session's External Timecode Offset ({external_key} = {offset} samples) was invalid and was reset to 0."));
+        *offset = 0.;
+    }
+    let legacy_key = "midi.mtc.external_offset_frames";
+    let Some(&frames) = s.edit.values.get(legacy_key) else { return notes };
+    // Convert only bounded integral frame counts and apply the final limit in samples,
+    // as Session Setup does for fractional frame rates.
+    let samples = (frames.fract() == 0. && frames.abs() <= 5_184_000.)
+        .then(|| s.frame_rate.samples_at_frame(frames as i64, s.sample_rate))
+        .filter(|samples| samples.unsigned_abs() <= limit as u64);
+    let Some(samples) = samples.map(|samples| samples as f64) else {
+        notes.push(format!("The session's legacy reader offset ({legacy_key} = {frames} frames) was invalid and was reset to 0."));
+        s.edit.values.remove(legacy_key);
+        return notes;
+    };
+    let existing = s.edit.value(external_key, 0.);
+    if existing != 0. && samples != 0. && existing != samples {
+        notes.push("The session has conflicting timecode offsets. Chase uses the External Timecode Offset.".into());
+    } else {
+        if existing == 0. {
+            s.edit.values.insert(external_key.into(), samples);
+        }
+        s.edit.values.remove(legacy_key);
+        notes.push("Migrated the MTC reader offset to External Timecode Offset.".into());
+    }
+    notes
+}
+
 impl Default for Engine {
     fn default() -> Self {
-        let mut s = Session::default();
+        let mut s = new_session("Untitled", soundcraft_time::SampleRate::HZ_48000);
         new_session_view(&mut s);
         Engine::new(s)
     }
@@ -766,6 +861,36 @@ pub(crate) enum OfferedMovie {
 }
 
 impl Engine {
+    /// Number of missing timecode frames tolerated before the chase reader reports loss.
+    pub fn mtc_freewheel_frames(&self) -> u8 {
+        self.session().edit.value("midi.mtc.freewheel_frames", 8.).clamp(4., 40.) as u8
+    }
+
+    /// Keep rolling through timecode loss in this session.
+    pub fn mtc_jam_sync(&self) -> bool {
+        self.mtc_freewheel_mode() == "jam_sync"
+    }
+
+    pub fn has_conflicting_timecode_offsets(&self) -> bool {
+        let s = self.session();
+        let old = s.edit.value("midi.mtc.external_offset_frames", 0.) as i64;
+        let external = s.edit.value("sync.external_offset", 0.) as i64;
+        old != 0 && external != 0 && external != s.frame_rate.samples_at_frame(old, s.sample_rate)
+    }
+
+    pub fn mtc_freewheel_mode(&self) -> &'static str {
+        self.session()
+            .edit
+            .flags
+            .iter()
+            .find_map(|flag| match flag.strip_prefix(MTC_FREEWHEEL) {
+                Some("jam_sync") => Some("jam_sync"),
+                Some("none") => Some("none"),
+                _ => None,
+            })
+            .unwrap_or("frames")
+    }
+
     pub fn new(mut session: Session) -> Self {
         install_panic_hook();
         no_input::upgrade_legacy_inputs(&mut session);
@@ -773,6 +898,7 @@ impl Engine {
         open_with_zoom_toggle_off(&mut session);
         open_with_view_in_range(&mut session);
         open_with_armed_input_monitoring_off(&mut session);
+        let messages = migrate_mtc_settings(&mut session);
         let doc = Arc::new(session);
         Engine {
             #[cfg(any(unix, windows))]
@@ -822,8 +948,8 @@ impl Engine {
             merge_start: None,
             merge_capture: None,
             journaled: 0,
-            messages: Vec::new(),
-            messages_total: 0,
+            messages_total: messages.len() as u64,
+            messages,
             last_selection: None,
             imports: Vec::new(),
             movie: None,
@@ -1049,6 +1175,9 @@ impl Engine {
     /// ([`folders::normalize_folder_order`]). Earlier versions could save linked edit and timeline
     /// selections that differ: they open as one.
     pub fn replace_session(&mut self, mut s: Session) {
+        for note in migrate_mtc_settings(&mut s) {
+            self.message(note);
+        }
         no_input::upgrade_legacy_inputs(&mut s);
         folders::normalize_folder_order(&mut s);
         open_with_zoom_toggle_off(&mut s);
@@ -1273,9 +1402,10 @@ impl Engine {
         self.undo.drain(..excess - from_redo);
     }
 
-    /// Restore the previous document while retaining current edit mode, tool, view, Options settings and live input flags.
+    /// Restore the previous document while retaining current edit mode, tool, view, Options, tracks' MIDI, MIDI and click
+    /// settings and live input flags.
     pub fn undo(&mut self) -> bool {
-        let Some(h) = self.undo.pop() else { return false };
+        let Some(mut h) = self.undo.pop() else { return false };
         // The newest step is now another edit's: the gesture's next tick starts a step of its own.
         self.merge_key = None;
         self.merge_start = None;
@@ -1286,20 +1416,21 @@ impl Engine {
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
-        let (before, after) = self.keep_options(&cur, &h.before, &h.after);
+        let (before, after) = self.keep_options(&cur, &h.before, &h.after, &mut h.midi_moved);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
-        self.redo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after, height_boundaries: h.height_boundaries });
+        self.redo.push(HistoryEntry { doc: cur, gens, before, after, ..h });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
     }
 
-    /// Restore the next document while retaining current edit mode, tool, view, Options settings and live input flags.
+    /// Restore the next document while retaining current edit mode, tool, view, Options, tracks' MIDI, MIDI and click
+    /// settings and live input flags.
     pub fn redo(&mut self) -> bool {
-        let Some(h) = self.redo.pop() else { return false };
+        let Some(mut h) = self.redo.pop() else { return false };
         // The newest step is now another edit's: the gesture's next tick starts a step of its own.
         self.merge_key = None;
         self.merge_start = None;
@@ -1308,22 +1439,22 @@ impl Engine {
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
-        let (after, before) = self.keep_options(&cur, &h.after, &h.before);
+        let (after, before) = self.keep_options(&cur, &h.after, &h.before, &mut h.midi_moved);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
-        self.undo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after, height_boundaries: h.height_boundaries });
+        self.undo.push(HistoryEntry { doc: cur, gens, before, after, ..h });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
     }
 
     /// Undo and Redo never change the Edit tool, the Edit mode or its settings (Shuffle Lock above all),
-    /// nor the MIDI Editor's view, tool and the other tracks it shows.
+    /// nor the MIDI Editor's view, tool and the other tracks it shows, nor how Input Quantize is set.
     fn keep_edit_mode(&mut self, from: &Session) {
         use edit::{RELATIVE_GRID, SHUFFLE_LOCK, SNAP_TO_GRID};
-        let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID];
+        let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID, "midi.input_quantize"];
         let values = cmd::MIDI_EDITOR_KEPT_BY_UNDO;
         let reference = cmd::midi_reference_kept_by_undo(from, &self.doc);
         let ed = &self.doc.edit;
@@ -1349,9 +1480,12 @@ impl Engine {
         }
     }
 
-    /// The `options.*` commands make no undo step, so Undo and Redo keep each Options setting as
-    /// it is now, unless the step itself changed it (Create Click Track turns Click on) and it is
-    /// still as the step left it: then it moves with the step. The step goes from `from` to `to`.
+    /// The `options.*` commands, the MIDI and click setup, MIDI Track Offsets and MIDI Real-Time
+    /// Properties make no undo step, so Undo and Redo keep each of these settings as it is now,
+    /// unless the step itself changed it. Then it moves with the step: a track's MIDI settings
+    /// always, the others (Create Click Track turns Click on) only while they are still as the step
+    /// left them. The step goes from `from` to `to`; `midi_moved` collects the tracks' MIDI settings
+    /// it changed.
     /// Return the actual destination and source so reversing this step only reverses settings
     /// it moved. A manual override preserved here must survive the return trip too.
     fn keep_options(
@@ -1359,9 +1493,10 @@ impl Engine {
         now: &Session,
         to: &undo_options::Options,
         from: &undo_options::Options,
+        midi_moved: &mut undo_options::MidiNames,
     ) -> (undo_options::Options, undo_options::Options) {
         let current = undo_options::Options::of(&now.edit);
-        let want = to.across(from, &current);
+        let want = to.across(from, &current, midi_moved, now, &self.doc);
         // Copy only when some setting has to change, so shared snapshots stay shared.
         if undo_options::Options::of(&self.doc.edit) != want {
             want.apply(&mut Arc::make_mut(&mut self.doc).edit);
@@ -1454,7 +1589,15 @@ impl Engine {
         // The clips that the edit took out leave no Clip Effects behind. Undo has them in `before`.
         clip_effects::forget_gone(&before, &mut self.doc);
         let (from, to) = (undo_options::Options::of(&before.edit), undo_options::Options::of(&self.doc.edit));
-        self.undo.push(HistoryEntry { label: label.to_string(), doc: before, gens, before: from, after: to, height_boundaries: Vec::new() });
+        self.undo.push(HistoryEntry {
+            label: label.to_string(),
+            doc: before,
+            gens,
+            before: from,
+            after: to,
+            midi_moved: Default::default(),
+            height_boundaries: Vec::new(),
+        });
         let excess = self.undo.len().saturating_sub(self.history_limit);
         if let Some(key) = self.merge_capture.take() {
             // A gesture's first step: keep what it displaces, for a cancel to put back.
@@ -1553,10 +1696,7 @@ impl Engine {
         // then calls `end_merge`. Ending it here would put those points in the step after.
         let locates = !spec.undoable
             && self.merge_hold.is_some()
-            && self
-                .transport_requests
-                .get(side_effects.2.len()..)
-                .is_some_and(|new| new.iter().any(|r| matches!(r, TransportRequest::Locate(_) | TransportRequest::ReturnToZero)));
+            && self.transport_requests.get(side_effects.2.len()..).is_some_and(|new| new.iter().any(|r| r.moves_playhead()));
         if copied && !locates {
             // Only a command that asks for the document ends a gesture, so Stop doesn't split the pass it ends. One that
             // left it equal does too: it is in the journal, and a cancel must not go back to before it.

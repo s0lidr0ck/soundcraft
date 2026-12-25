@@ -94,7 +94,7 @@ fn session_setup_names_its_lists_and_applies_a_rate_picked_by_keyboard() {
     press(&mut h, Key::ArrowDown);
     press(&mut h, Key::Enter);
     let picked = match &h.state().dialogs.open {
-        Some(Dialog::Session { frame_rate, .. }) => frame_rate.clone(),
+        Some(Dialog::Session(setup)) => setup.frame_rate.clone(),
         other => panic!("Session Setup closed early: {other:?}"),
     };
     assert_ne!(picked, before, "the arrow key and Enter picked another rate");

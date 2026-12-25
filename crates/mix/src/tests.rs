@@ -1114,6 +1114,40 @@ fn a_program_change_in_an_overlapping_clip_reaches_the_instrument_before_the_not
     assert!(index_of(&heard, "midi C0 24") < index_of(&heard, "on 60"), "{heard:?}");
 }
 
+#[test]
+fn a_note_ringing_past_its_clip_ends_before_the_controllers_and_notes_of_the_same_sample() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
+    let note = |pitch, start, length| Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start, length };
+    // The first clip is over at sample 12 000. Its note ends at tick 960, or a note of its pitch ends it there.
+    for length in [960, 1920] {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.order"));
+        let ringing = Sequence { notes: vec![note(60, 0, length)], ..Sequence::default() };
+        let mut next = Sequence { notes: vec![note(60, 480, 240), note(64, 480, 240)], ..Sequence::default() };
+        for (kind, value) in [(CtrlKind::Program, 24), (CtrlKind::Cc(64), 127)] {
+            next.ctrls.push(CtrlEvent { tick: 480, channel: 0, kind, value });
+        }
+        for (start, len, seq) in [(0, 12_000, ringing), (12_000, 48_000, next)] {
+            let cid = s.new_clip_id();
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "m", start, len, seq));
+        }
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let order = Order { inner: soundcraft_dsp::create("gain").unwrap(), seen: Arc::clone(&seen) };
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.order".into(), ch: 2, plugin: Box::new(order) }]);
+        // Tick 960 of the session is sample 24 000, 192 samples into this block.
+        render_block(&mut eng, &s, 23_808);
+        let heard: Vec<String> = seen.lock().unwrap().iter().filter(|(offset, _)| *offset == 192).map(|(_, what)| what.clone()).collect();
+        let off = index_of(&heard, "off 60");
+        for ctrl in ["midi C0 24", "midi B0 64"] {
+            let ctrl = index_of(&heard, ctrl);
+            assert!(off < ctrl && ctrl < index_of(&heard, "on 60") && ctrl < index_of(&heard, "on 64"), "{length}: {heard:?}");
+        }
+    }
+}
+
 /// An instrument replaced while a clip note sounds (moved or copied in, say) is struck with it.
 #[test]
 fn a_replaced_instrument_takes_up_the_notes_held() {
@@ -1243,6 +1277,128 @@ fn real_time_properties_reach_the_instrument() {
     eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.keys".into(), ch: 2, plugin: Box::new(keys) }]);
     render_block(&mut eng, &s, 0);
     assert_eq!(*heard.lock().unwrap(), vec![(72, 80)]);
+}
+
+/// Every note on/off and controller an instrument heard, at its timeline sample.
+struct Wire {
+    inner: Box<dyn Plugin>,
+    block: Arc<std::sync::atomic::AtomicI64>,
+    heard: Arc<std::sync::Mutex<Vec<(i64, [u8; 3])>>>,
+}
+
+impl Wire {
+    fn push(&self, offset: usize, msg: [u8; 3]) {
+        let at = self.block.load(std::sync::atomic::Ordering::Relaxed) + offset as i64;
+        self.heard.lock().unwrap().push((at, msg));
+    }
+}
+
+impl Plugin for Wire {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.inner.process(io, frames);
+    }
+    fn note_on(&mut self, offset: usize, note: u8, velocity: u8) {
+        self.push(offset, [0x90, note, velocity]);
+    }
+    fn note_off(&mut self, offset: usize, note: u8) {
+        self.push(offset, [0x80, note, 0]);
+    }
+    fn midi(&mut self, offset: usize, msg: [u8; 3]) {
+        if msg != [0xB0, 121, 0] {
+            self.push(offset, msg);
+        }
+    }
+}
+
+/// The external MIDI output reads clips through `clip_events` in windows of its own size. The
+/// instrument, fed block by block, must hear the same events at the same places, with Real-Time
+/// Properties and the MIDI Track Offset applied, including events on block boundaries, and the
+/// same chased controllers when it starts. The walk reports a note already sounding at the start
+/// too: the instrument strikes it there (its note chase).
+#[test]
+fn the_shared_clip_walk_matches_what_the_instrument_plays_block_by_block() {
+    for (rtp, offset) in [(false, 0.0), (true, -700.0), (true, 1300.0)] {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.wire"));
+        let note = |pitch, velocity, start, length| soundcraft_midi::Note { pitch, velocity, release_velocity: 64, channel: 0, start, length };
+        let cc = |tick, kind, value| soundcraft_midi::CtrlEvent { tick, channel: 0, kind, value };
+        let mut seq = soundcraft_midi::Sequence::default();
+        // Ticks 64 apart are 512 samples at 120 bpm and 48 kHz: starts on block boundaries.
+        seq.notes.extend([note(60, 30, 0, 64), note(62, 90, 64, 200), note(64, 127, 130, 7), note(60, 60, 64, 64)]);
+        seq.ctrls.extend([cc(10, CtrlKind::Cc(7), 100), cc(128, CtrlKind::Program, 5), cc(300, CtrlKind::PitchBend, 900)]);
+        let cid = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "m", 0, 48_000, seq));
+        if rtp {
+            s.edit.values.insert(format!("rtp.{}.transpose", t.0), 5.0);
+            s.edit.values.insert(format!("rtp.{}.velocity", t.0), -10.0);
+            s.edit.values.insert(format!("rtp.{}.duration", t.0), 150.0);
+        }
+        s.edit.values.insert(format!("midi.offset.{}", t.0), offset);
+        let block = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let wire = Wire { inner: soundcraft_dsp::create("gain").unwrap(), block: Arc::clone(&block), heard: Arc::clone(&heard) };
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.wire".into(), ch: 2, plugin: Box::new(wire) }]);
+        for b in 0..24 {
+            block.store(b * 512, std::sync::atomic::Ordering::Relaxed);
+            render_block(&mut eng, &s, b * 512);
+        }
+        let track = s.track(t).unwrap();
+        let shift = midi_offset(&s, track);
+        // Playing from 0 first chases what the offset moved before it.
+        let mut walked = Vec::new();
+        chase_events(&s, track, -shift, |message| walked.push((0, message)));
+        clip_events(&s, track, -shift, 24 * 512 - shift, |event| match event {
+            ClipEvent::Note { on, off, pitch, velocity } => {
+                walked.push(((on + shift).max(0), [0x90, pitch, velocity]));
+                walked.push((off + shift, [0x80, pitch, 0]));
+            }
+            ClipEvent::Ctrl { at, message, .. } => walked.push((at + shift, message)),
+        });
+        walked.retain(|(at, _)| (0..24 * 512).contains(at));
+        let mut played = heard.lock().unwrap().clone();
+        played.sort();
+        walked.sort();
+        assert!(!walked.is_empty());
+        assert_eq!(played, walked, "rtp {rtp}, offset {offset}");
+    }
+}
+
+/// The chase sends each controller's last value. Channel-mode messages (CC 120-127, such as
+/// Reset All Controllers) are not values to restore: chased in number order they would go out
+/// after the controllers and wipe them, whenever they were recorded. They are left out.
+#[test]
+fn the_chase_leaves_out_channel_mode_messages_so_they_cannot_wipe_the_chased_controllers() {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let cc = |tick, n, value| soundcraft_midi::CtrlEvent { tick, channel: 0, kind: CtrlKind::Cc(n), value };
+    let mut seq = soundcraft_midi::Sequence::default();
+    // Reset All Controllers, then the volume: the device should end up with the volume.
+    seq.ctrls.extend([cc(0, 121, 0), cc(10, 7, 100), cc(20, 123, 0), cc(30, 120, 0)]);
+    let cid = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "m", 0, 48_000, seq));
+    let mut chased = Vec::new();
+    let sent = chase_events(&s, s.track(t).unwrap(), 40_000, |message| chased.push(message));
+    assert!(chased.contains(&[0xB0, 7, 100]), "{chased:?}");
+    assert!(chased.iter().all(|m| !(m[0] & 0xF0 == 0xB0 && m[1] >= 120)), "no channel-mode message is chased: {chased:?}");
+    assert_eq!(sent >> 120, 0, "nor reported as chased");
 }
 
 fn render_block(eng: &mut MixEngine, s: &Session, pos: i64) -> f32 {
@@ -2617,7 +2773,7 @@ fn playback_keeps_its_render_buffers_where_they_are() {
             assert_eq!(places(&eng), before, "a reset clears in place");
         }
         eng.render(&s, b * 512, 512, &mut out);
-        most_held = most_held.max(eng.strips[&inst].held.len());
+        most_held = most_held.max(eng.strips[&inst].held.pitches().len());
         assert_eq!(places(&eng), before, "block {b}");
     }
     assert_eq!(most_held, 12, "the notes sounded after the first blocks");

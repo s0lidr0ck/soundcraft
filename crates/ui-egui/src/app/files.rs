@@ -5,6 +5,11 @@ impl SoundApp {
     /// as bytes). Screenshot requests admitted for the old document must never receive the new
     /// one's pixels, so every replacement path bumps the epoch.
     pub(crate) fn document_replaced(&mut self) {
+        if self.engine.has_conflicting_timecode_offsets() {
+            self.ui.status =
+                crate::localization::text("The session has conflicting timecode offsets. Chase uses the External Timecode Offset.").to_owned();
+        }
+        self.sync_migration_pending = true;
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
         self.pending_send_pre_fader.clear();
         self.editor_instrument_params.clear();
@@ -213,12 +218,13 @@ impl SoundApp {
         if !keep_current {
             self.close_autosave();
         }
-        match soundcraft_engine::autosave::recover_with_status(&mut self.engine, left) {
-            Ok((missing, keep_plan)) => {
+        match soundcraft_engine::autosave::recover_reporting(&mut self.engine, left) {
+            Ok(soundcraft_engine::autosave::Recovered { missing, keep_plan, midi_unread, midi_gaps }) => {
                 if keep_current {
                     self.release_autosave(true);
                 }
                 self.document_replaced();
+                let offset_warning = self.engine.has_conflicting_timecode_offsets().then(|| self.ui.status.clone());
                 // One with a take on a drive that isn't connected is kept to be recovered again.
                 if self.write_autosave() && keep_plan.is_none() {
                     soundcraft_engine::autosave::discard(left);
@@ -246,8 +252,19 @@ impl SoundApp {
                             "A take recorded into a Media Folder that isn't connected stays on disk: save your work, reconnect that folder and restart SoundCraft, then recover “{name}” again to place it.",
                             name = left.name
                         ),
+                        PlanKept::MidiUnread => crate::localized_format!(
+                            "Recorded MIDI that couldn't be read stays on disk: save your work and restart SoundCraft, then recover “{name}” again to place it.",
+                            name = left.name
+                        ),
                     };
                     status = format!("{status} {kept}");
+                }
+                if !midi_unread.is_empty() && keep_plan != Some(soundcraft_engine::autosave::PlanKept::MidiUnread) {
+                    let lost = crate::localization::text("Some of the recorded MIDI couldn't be read.");
+                    status = format!("{status} {lost}");
+                }
+                if let Some(gap) = super::midi::midi_take_problem(midi_gaps, 0, true) {
+                    status = format!("{status} {gap}.");
                 }
                 // The session file may have been saved since this autosave, so the recovery has no
                 // file of its own and saving it can't replace that newer work.
@@ -258,6 +275,9 @@ impl SoundApp {
                 // The take of the session left behind won't be placed, and the user is told so too.
                 if let Some(note) = take_note {
                     status = format!("{status} {note}");
+                }
+                if let Some(warning) = offset_warning {
+                    status = format!("{status} {warning}");
                 }
                 self.ui.status = status;
             }

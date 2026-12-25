@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"name": e.session().name, "tracks": e.session().tracks.len(), "missing": missing}))
         }),
         cmd!(noundo "session.close", "Close Session", ["File"], Some("Cmd+Shift+W"), "{}", always, |e, _| {
-            let mut s = Session::default();
+            let mut s = crate::new_session("Untitled", SampleRate::HZ_48000);
             crate::new_session_view(&mut s);
             e.replace_session(s);
             e.path = None;
@@ -451,7 +451,7 @@ fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let mut s = match str_param(p, "template").map(str::trim) {
         None | Some("" | "blank") => {
-            let mut s = Session::new(name.clone(), sr);
+            let mut s = crate::new_session(name.clone(), sr);
             crate::new_session_view(&mut s);
             s
         }
@@ -722,7 +722,7 @@ fn bounce_range(e: &Engine, id: &str, p: &Value) -> Result<soundcraft_time::Rang
         return Ok(r);
     }
     let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
-    let end = e.session().content_end().max(1);
+    let end = crate::io::sounding_end(e.session()).max(1);
     if !given("start") || given("end") || given("length") {
         return Ok(soundcraft_time::Range::new(0, end));
     }

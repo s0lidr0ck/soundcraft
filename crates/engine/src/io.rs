@@ -44,8 +44,8 @@ pub use import::{decode_into, decode_link};
 use import::{place_soundtrack, prepare_movie_bytes};
 pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
-    MAX_MIDI_TAKE_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs,
-    records_midi,
+    MAX_MIDI_TAKE_EVENTS, MidiPass, MidiRecordInput, MidiRecording, MidiTake, MidiTakeBuilder, MidiTakeEvent, add_midi_recording,
+    add_midi_recording_from, midi_record_inputs, place_midi_recording, records_midi,
 };
 #[cfg(test)]
 pub(crate) use record::{FAIL_TAKE_READS, REFUSE_PUBLICATION};
@@ -54,8 +54,12 @@ pub use record::{
     take_file_samples, take_header, take_into, take_part,
 };
 pub(crate) use record::{place_recording_reporting, take_file, take_names};
-pub use render::{FailedPlugin, commit_track, consolidate, merge_to_stereo, name_part, refuse_longer, render_clip_gain, render_limit, sanitize_name};
-pub(crate) use render::{note_failed_plugins, refuse_missing_audio, refuse_missing_clip, render_track_checked, report_failed_plugins};
+pub use render::{
+    FailedPlugin, commit_track, consolidate, merge_to_stereo, name_part, refuse_longer, render_clip_gain, render_limit, sanitize_name, sounding_end,
+};
+pub(crate) use render::{
+    last_ring_tick, note_failed_plugins, refuse_missing_audio, refuse_missing_clip, render_track_checked, report_failed_plugins,
+};
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
 pub(crate) use session::save_session_copy_to;

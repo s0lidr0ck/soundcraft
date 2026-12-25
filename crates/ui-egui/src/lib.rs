@@ -29,12 +29,14 @@ pub mod fonts;
 pub mod framework;
 pub mod icons;
 pub mod import;
+pub mod input_quantize;
 pub mod keymap;
 pub mod localization;
 pub mod look;
 #[cfg(any(unix, windows))]
 pub mod media_catalog;
 pub mod menus;
+pub mod midi_sync;
 pub mod mix_window;
 mod name_fit;
 pub mod os_window;
@@ -221,6 +223,9 @@ pub struct UiState {
     pub media_catalog: soundcraft_engine::managed::Settings,
     /// The audio device choice (Setup › Playback Engine), kept with the preferences: per machine.
     pub audio: soundcraft_playback::AudioConfig,
+    /// The MIDI output ports' native bindings, the MIDI Beat Clock routing and the delay
+    /// compensation choices, kept per machine.
+    pub midi_sync: midi_sync::MidiSync,
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
     /// window then always shows Edit.
     pub mix_separate: bool,
@@ -231,6 +236,7 @@ pub struct UiState {
     pub show_tempo_ops: bool,
     pub show_time_ops: bool,
     pub show_midi_ops: bool,
+    pub show_input_quantize: bool,
     pub show_rtp: bool,
     pub show_midi_offsets: bool,
     pub show_score: bool,
@@ -259,6 +265,9 @@ pub struct UiState {
     pub ui_scale: f32,
     /// MIDI input ports switched off in Setup, by name (all others are used).
     pub midi_inputs_off: Vec<String>,
+    pub gen_mtc: bool,
+    pub mtc_input_port: Option<String>,
+    pub mtc_output_port: Option<String>,
 }
 
 impl UiState {
@@ -342,6 +351,7 @@ impl Default for UiState {
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),
+            midi_sync: Default::default(),
             mix_separate: false,
             show_io_setup: false,
             show_shortcuts: false,
@@ -350,6 +360,7 @@ impl Default for UiState {
             show_tempo_ops: false,
             show_time_ops: false,
             show_midi_ops: false,
+            show_input_quantize: false,
             show_rtp: false,
             show_midi_offsets: false,
             show_score: false,
@@ -369,6 +380,9 @@ impl Default for UiState {
             window_maximized: false,
             ui_scale: 1.0,
             midi_inputs_off: Vec::new(),
+            gen_mtc: false,
+            mtc_input_port: None,
+            mtc_output_port: None,
         }
     }
 }
@@ -579,6 +593,19 @@ pub(crate) struct DeferredOpen {
     generation: u64,
 }
 
+struct UnavailableOutput {
+    name: String,
+    system: Option<String>,
+    // A stalled callback may resume. A stream explicitly invalidated by CPAL must be reopened.
+    stalled_at_report: Option<u64>,
+    // Dismiss our idle warning on recovery only if it still occupies the status line.
+    idle_status: Option<String>,
+}
+
+/// What a test puts in place of making the audio input ready for a record pass.
+#[cfg(test)]
+type ArmInTest = Box<dyn FnOnce() -> Result<Vec<soundcraft_engine::io::Take>, String>>;
+
 pub struct SoundApp {
     pub engine: Engine,
     /// The Plugin Manager.s table, search and settings.
@@ -598,27 +625,60 @@ pub struct SoundApp {
     record_start: Samples,
     /// How far behind `record_start` the player was hearing when the pass was punched in on the
     /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
-    /// MIDI take starts that much earlier: MIDI is placed where it was heard.
+    /// MIDI take (and its preview while the pass records) starts that much earlier: MIDI is
+    /// placed where it was heard.
     record_heard_lag: Samples,
     /// Punch range to trim the take to (pre/post-roll recordings), or the loop range the passes
     /// start at when loop recording.
     punch: Option<Range>,
+    /// The edit selection was moved during the record pass (a marker recall, Tab): Stop leaves
+    /// the insertion there instead of where the transport stopped.
+    selection_cued: bool,
+    /// The edit selection when the record pass started. One changed by the end of the pass (a
+    /// drag in the track area) counts as moved: Stop leaves it there too.
+    record_selection: Option<Range>,
     recorder_failed: bool,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
+    /// What the status line was told when the audio output or input stopped, until the devices are
+    /// opened again. MIDI news leaves the line alone while it still says this.
+    audio_problem: Option<String>,
     /// Key presses of this pass that wait for the panels (`shortcuts::run_after_panels`).
     presses_after_panels: Vec<shortcuts::Press>,
     /// No frame has looked for the output device's answer yet: the status line may hold notices
     /// from before the first frame.
     before_first_frame: bool,
+    unavailable_output: Option<UnavailableOutput>,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
+    pub(crate) mtc_online: bool,
+    mtc_chasing: bool,
+    mtc_status: &'static str,
+    mtc_warning: Option<String>,
+    applied_mtc_output: Option<(Option<(String, i64)>, bool)>,
     /// When the MIDI ports were last looked for (app uptime, seconds).
     midi_scan_at: f64,
+    /// The MIDI output ports tracks can play to, once listed (an error where there are none to
+    /// list), and when they were last listed (app uptime, seconds).
+    pub midi_output_ports: Option<Result<Vec<String>, String>>,
+    midi_output_scan_at: f64,
+    /// A MIDI output menu was shown this frame: the port list is kept fresh for it.
+    midi_output_menu_open: bool,
+    /// Lists the MIDI output ports with one MIDI client kept between listings.
+    midi_output_scanner: soundcraft_playback::MidiOutputScanner,
+    /// The ports and compensation the audio engine's MIDI output last accepted.
+    applied_midi_output: Option<(Vec<String>, bool)>,
+    /// The MIDI output failure shown in the status line: the untranslated message, and the
+    /// text inserted for it in the language of that moment, which is what a later update removes.
+    last_midi_sync_error: Option<(String, String)>,
     /// MIDI played during the current record pass.
     midi_take: Vec<soundcraft_playback::midi::RecordedMidi>,
     /// Recorded MIDI events of the current pass that were dropped before they got here.
     midi_take_lost: u64,
+    /// What the current pass has recorded so far, as the Edit window draws it.
+    midi_preview: app::MidiPreview,
+    /// Where the playhead of the current pass is, as noted beside the autosave.
+    midi_playhead: app::PassPlayhead,
     /// Per-track routes and the recording filter captured when this pass started.
     midi_take_inputs: Vec<soundcraft_engine::io::MidiRecordInput>,
     /// The loop the transport is playing round, when it was started with one.
@@ -628,6 +688,9 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// Stands in for opening the audio input and making the take files at the next Record.
+    #[cfg(test)]
+    arm_in_test: Option<ArmInTest>,
     pub ui: UiState,
     /// The status text of the last invalid-parameter error from a document edit command, which
     /// a session replacement should clear. A later command error, an explicit status or a
@@ -788,6 +851,10 @@ pub struct SoundApp {
     shown_plugin_windows: Vec<(TrackId, usize)>,
     /// `Engine::state_generation_count` as of the last session handed to the player.
     last_gen_count: u64,
+    /// An old project's Beat Clock routing is still to be imported (once per document).
+    sync_migration_pending: bool,
+    /// The Beat Clock routing the audio engine's MIDI output last accepted.
+    applied_midi_sync: Option<midi_sync::MidiSync>,
     fonts_ready: bool,
     fonts_installed: bool,
     /// Whether the system fonts are loaded next to the bundled ones; set before the first frame.

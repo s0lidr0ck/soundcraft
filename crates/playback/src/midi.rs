@@ -46,7 +46,7 @@ pub(crate) const INCOMING: usize = 1024;
 const RECORDED: usize = 16_384;
 
 /// A fixed-size queue of stamped events for one reader and one writer at a time. Lock-free.
-struct Ring {
+pub(crate) struct Ring {
     stamps: Vec<AtomicI64>,
     events: Vec<AtomicU32>,
     write: AtomicUsize,
@@ -54,7 +54,7 @@ struct Ring {
 }
 
 impl Ring {
-    fn new(capacity: usize) -> Ring {
+    pub(crate) fn new(capacity: usize) -> Ring {
         let n = capacity.next_power_of_two();
         Ring {
             stamps: (0..n).map(|_| AtomicI64::new(0)).collect(),
@@ -65,7 +65,7 @@ impl Ring {
     }
 
     /// False when full (the event is dropped).
-    fn push(&self, stamp: i64, event: u32) -> bool {
+    pub(crate) fn push(&self, stamp: i64, event: u32) -> bool {
         let n = self.events.len();
         let w = self.write.load(Ordering::Relaxed);
         if w.wrapping_sub(self.read.load(Ordering::Acquire)) >= n {
@@ -78,10 +78,14 @@ impl Ring {
         true
     }
 
-    fn pop(&self) -> Option<(i64, u32)> {
+    pub(crate) fn pop(&self) -> Option<(i64, u32)> {
+        self.pop_until(self.write.load(Ordering::Acquire))
+    }
+
+    fn pop_until(&self, end: usize) -> Option<(i64, u32)> {
         let n = self.events.len();
         let r = self.read.load(Ordering::Relaxed);
-        if r == self.write.load(Ordering::Acquire) {
+        if r == end {
             return None;
         }
         let out = (self.stamps.get(r % n)?.load(Ordering::Relaxed), self.events.get(r % n)?.load(Ordering::Relaxed));
@@ -144,15 +148,27 @@ fn lost_entry(port: u8) -> u32 {
     pack(&LiveMidi { offset: 0, port, status: RecordedMidi::LOST, data1: 0, data2: 0 })
 }
 
+pub(crate) type TransportWaker = Arc<dyn Fn(crate::mtc_input::ChaseEvent) + Send + Sync>;
+
 /// The path of MIDI events from the device threads to the audio thread, and of recorded events
 /// from the audio thread to the UI.
 pub struct MidiFeed {
+    mtc: Mutex<crate::mtc_input::Reader>,
+    sync_wake: Mutex<Option<TransportWaker>>,
+    mtc_online: AtomicBool,
+    mtc_relocates: AtomicU64,
+    mtc_wake: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     ports: Arc<MidiPorts>,
     incoming: Ring,
     /// Device threads write one at a time. Holds the ports ([`midi_port_bit`]) whose loss from
     /// a full queue is not written into the queue yet.
     writers: Mutex<u64>,
     recorded: Ring,
+    /// Only accepted takes are visible to the UI. The audio writer may stage a punch-in
+    /// in this same ring while its start command is pending.
+    recorded_visible: AtomicUsize,
+    pending_lost: AtomicU32,
+    pending_gap: AtomicBool,
     /// When the feed was made. Not on the web: there is no MIDI input there, and no clock in std.
     #[cfg(not(target_arch = "wasm32"))]
     epoch: Instant,
@@ -167,6 +183,8 @@ pub struct MidiFeed {
     lost_at: Vec<AtomicI64>,
     /// Events dropped on the way to the audio thread so far.
     dropped: AtomicU64,
+    /// Events dropped from live playback by an overflowing audio-thread queue.
+    unplayed: AtomicU64,
     /// Recorded events the UI thread never got, until it asks.
     recorded_lost: AtomicU32,
     /// The last recorded event was dropped: the next one is preceded by a [`RecordedMidi::LOST`].
@@ -180,6 +198,9 @@ pub struct MidiFeed {
     pass_end: AtomicI64,
     /// When the last record pass was begun ([`Self::begin_pass`]); `i64::MIN` before the first.
     pass_begin: AtomicI64,
+    /// Where the transport starts for the last pass begun, when it was begun from stop
+    /// ([`Self::begin_pass_from`]); `i64::MIN` for one begun while the transport was running.
+    pass_start: AtomicI64,
     /// A pass was begun whose start command the audio thread has not read yet.
     begin_pending: AtomicBool,
     /// When each port last had an event dropped by the full queue, by the place of its bit in
@@ -190,6 +211,8 @@ pub struct MidiFeed {
     stop_at: AtomicI64,
     /// Where the render position stood then: how far the transport had got.
     stop_rendered: AtomicI64,
+    /// The transport had not started for that pass.
+    stop_unstarted: AtomicBool,
     stop_pass: AtomicU64,
     /// A clock set by a test in place of the real one (`i64::MIN`: the real one).
     #[cfg(test)]
@@ -199,10 +222,18 @@ pub struct MidiFeed {
 impl Default for MidiFeed {
     fn default() -> Self {
         MidiFeed {
+            mtc: Mutex::default(),
+            mtc_wake: Default::default(),
+            sync_wake: Mutex::default(),
+            mtc_online: false.into(),
+            mtc_relocates: 0.into(),
             ports: Arc::new(MidiPorts::default()),
             incoming: Ring::new(INCOMING),
             writers: Mutex::new(0),
             recorded: Ring::new(RECORDED),
+            recorded_visible: AtomicUsize::new(0),
+            pending_lost: AtomicU32::new(0),
+            pending_gap: AtomicBool::new(false),
             #[cfg(not(target_arch = "wasm32"))]
             epoch: Instant::now(),
             connected: AtomicUsize::new(0),
@@ -210,16 +241,19 @@ impl Default for MidiFeed {
             lost: AtomicU64::new(0),
             lost_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
             dropped: AtomicU64::new(0),
+            unplayed: AtomicU64::new(0),
             recorded_lost: AtomicU32::new(0),
             record_gap: AtomicBool::new(false),
             captures_done: AtomicU64::new(0),
             passes: AtomicU64::new(0),
             pass_end: AtomicI64::new(i64::MAX),
             pass_begin: AtomicI64::new(i64::MIN),
+            pass_start: AtomicI64::new(i64::MIN),
             begin_pending: AtomicBool::new(false),
             overflow_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
             stop_at: AtomicI64::new(0),
             stop_rendered: AtomicI64::new(0),
+            stop_unstarted: AtomicBool::new(false),
             stop_pass: AtomicU64::new(0),
             #[cfg(test)]
             test_clock: AtomicI64::new(i64::MIN),
@@ -272,16 +306,104 @@ impl MidiFeed {
     /// bytes are masked to 7 bits, and bytes past the message are ignored. Nothing downstream
     /// (the engine, instruments, the recorded take) sees anything else.
     pub fn receive(&self, port: u8, bytes: &[u8]) {
-        self.receive_from(None, port, bytes);
+        self.receive_from(None, port, bytes, self.now());
     }
 
     /// [`Self::receive`] for a connection that can be shut off: once `open` is false
     /// ([`Self::close_port`]) the message is discarded.
     pub fn receive_while_open(&self, open: &AtomicBool, port: u8, bytes: &[u8]) {
-        self.receive_from(Some(open), port, bytes);
+        self.receive_from(Some(open), port, bytes, self.now());
     }
 
-    fn receive_from(&self, open: Option<&AtomicBool>, port: u8, bytes: &[u8]) {
+    /// Register the host wakeup once per feed. Idle chase requires no repaint timer.
+    pub fn set_mtc_wakeup(&self, make: impl FnOnce() -> Box<dyn Fn() + Send + Sync>) {
+        self.mtc_wake.get_or_init(make);
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    pub(crate) fn set_sync_waker(&self, wake: TransportWaker) {
+        *self.sync_wake.lock().unwrap_or_else(PoisonError::into_inner) = Some(wake);
+    }
+    fn wake_mtc_output(&self, reader: &crate::mtc_input::Reader) {
+        if let Some(event) = reader.pending
+            && let Some(wake) = self.sync_wake.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
+        {
+            wake(event);
+        }
+    }
+    fn wake_mtc_host(&self) {
+        if let Some(wake) = self.mtc_wake.get() {
+            wake();
+        }
+    }
+
+    /// Select one currently open port for chase. Switching it discards queued positions.
+    pub fn set_mtc_source(&self, source: Option<u8>) {
+        let mut reader = self.mtc.lock().unwrap_or_else(PoisonError::into_inner);
+        if reader.source != source {
+            reader.reset(source);
+            self.mtc_online.store(source.is_some(), Ordering::Release);
+        }
+    }
+
+    pub fn set_mtc_options(&self, rate: soundcraft_time::FrameRate, freewheel_frames: u8, jam_sync: bool, external_offset_samples: i64) {
+        let mut r = self.mtc.lock().unwrap_or_else(PoisonError::into_inner);
+        r.set_options(crate::mtc_input::Options {
+            rate,
+            freewheel: if freewheel_frames == 0 { 0 } else { freewheel_frames.clamp(4, 40) },
+            jam: jam_sync,
+            offset: external_offset_samples,
+        });
+    }
+    pub fn mtc_input_status(&self) -> (Option<crate::mtc_input::Position>, Option<crate::mtc_input::RateMismatch>) {
+        self.mtc.lock().unwrap_or_else(PoisonError::into_inner).incoming_status()
+    }
+    pub fn mtc_diagnostics(&self) -> crate::mtc_input::ChaseStats {
+        let mut result = self.mtc.lock().unwrap_or_else(PoisonError::into_inner).diagnostics_at(self.now());
+        result.hard_relocates = self.mtc_relocates.load(Ordering::Relaxed);
+        result
+    }
+    pub(crate) fn mtc_relocated(&self) {
+        self.mtc_relocates.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn mtc_online(&self) -> bool {
+        self.mtc_online.load(Ordering::Acquire)
+    }
+    /// True while quarter frames are arriving or the reader is rolling/freewheeling.
+    /// A concurrent input transition also defers device recovery until the next UI poll.
+    pub fn mtc_transport_active(&self) -> bool {
+        self.mtc.try_lock().map_or(true, |reader| reader.transport_in_motion(self.now()))
+    }
+    // A contended MIDI callback leaves the audio transport untouched for one block.
+    pub(crate) fn tracking_mtc(&self) -> Option<(crate::mtc_input::Tracking, i64)> {
+        let mut reader = self.mtc.try_lock().ok()?;
+        Some((reader.tracking(self.now()), reader.options.offset))
+    }
+
+    pub fn take_mtc(&self) -> Option<crate::mtc_input::ChaseEvent> {
+        self.take_mtc_with_lock().map(|(event, _)| event)
+    }
+
+    pub fn take_mtc_with_lock(&self) -> Option<(crate::mtc_input::ChaseEvent, u64)> {
+        let mut reader = self.mtc.lock().unwrap_or_else(PoisonError::into_inner);
+        reader.take(self.now()).map(|event| (event, reader.stats.locks))
+    }
+
+    pub(crate) fn is_mtc_lock(&self, lock: u64) -> bool {
+        self.mtc.try_lock().is_ok_and(|reader| reader.stats.locks == lock)
+    }
+
+    fn receive_from(&self, open: Option<&AtomicBool>, port: u8, bytes: &[u8], at_us: i64) {
+        // The selected MTC reader frames messages across callbacks and ignores interleaved
+        // real-time bytes. Channel recording still handles the original port message below.
+        if self.mtc_online() {
+            let arrival = self.now();
+            let mut reader = self.mtc.lock().unwrap_or_else(PoisonError::into_inner);
+            if reader.source == Some(port) && open.is_none_or(|gate| gate.load(Ordering::Acquire)) && reader.receive(bytes, at_us, arrival) {
+                self.wake_mtc_output(&reader);
+                drop(reader);
+                self.wake_mtc_host();
+            }
+        }
         let Some(&status) = bytes.first().filter(|s| (0x80..0xF0).contains(*s)) else { return };
         // Program change and channel pressure have one data byte, the rest two.
         let needs = if matches!(status & 0xF0, 0xC0 | 0xD0) { 2 } else { 3 };
@@ -297,6 +419,8 @@ impl MidiFeed {
             if open.is_some_and(|o| !o.load(Ordering::Acquire)) {
                 return;
             }
+            // Synchronization uses the wire timestamp. Recording is ordered against
+            // take boundaries under this writer lock, including a delayed native callback.
             let now = self.now();
             // Losses from a full queue go into the queue first, where they happened: ahead of
             // the first event that fits again. Each mark carries the time its port's events
@@ -332,15 +456,34 @@ impl MidiFeed {
     /// its device thread delivers from now on is discarded. Dropping the connection afterwards
     /// may or may not wait for that thread (the system decides): it no longer matters.
     pub fn close_port(&self, open: &AtomicBool, port: u8) {
-        let _writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
-        open.store(false, Ordering::Release);
-        self.port_lost(port);
+        let notify = {
+            let _writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+            open.store(false, Ordering::Release);
+            self.mark_port_lost(port)
+        };
+        if notify {
+            self.wake_mtc_host();
+        }
     }
 
     /// Events of `port` did not (or will not) reach the audio thread: it releases what the port
     /// holds. Called when the queue is full and when a port closes.
     pub fn port_lost(&self, port: u8) {
+        if self.mark_port_lost(port) {
+            self.wake_mtc_host();
+        }
+    }
+
+    fn mark_port_lost(&self, port: u8) -> bool {
         self.port_lost_at(port, self.now());
+        let mut reader = self.mtc.lock().unwrap_or_else(PoisonError::into_inner);
+        if reader.source == Some(port) {
+            reader.loss();
+            self.wake_mtc_output(&reader);
+            true
+        } else {
+            false
+        }
     }
 
     /// [`Self::port_lost`] at the time `now`.
@@ -387,6 +530,15 @@ impl MidiFeed {
         self.dropped.load(Ordering::Relaxed)
     }
 
+    /// Events lost to a full live playback queue, including pending events cleared for its ports.
+    pub fn unplayed(&self) -> u64 {
+        self.unplayed.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_unplayed(&self, count: usize) {
+        self.unplayed.fetch_add(count as u64, Ordering::Relaxed);
+    }
+
     /// How many events arrived so far, and the last one.
     pub fn activity(&self) -> (u32, Option<LiveMidi>) {
         let a = self.activity.load(Ordering::Relaxed);
@@ -431,16 +583,21 @@ impl MidiFeed {
     /// Put a recorded entry in the queue to the UI thread. One that does not fit is counted, and
     /// the next that fits is preceded by a [`RecordedMidi::LOST`] for all ports.
     fn record_entry(&self, at: Samples, entry: u32) {
-        if self.record_gap.load(Ordering::Relaxed) {
+        let pending = self.begin_pending();
+        let (gap, losses) = if pending { (&self.pending_gap, &self.pending_lost) } else { (&self.record_gap, &self.recorded_lost) };
+        if gap.load(Ordering::Relaxed) {
             if !self.recorded.push(at, lost_entry(u8::MAX)) {
-                self.recorded_lost.fetch_add(1, Ordering::Relaxed);
+                losses.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            self.record_gap.store(false, Ordering::Relaxed);
+            gap.store(false, Ordering::Relaxed);
         }
         if !self.recorded.push(at, entry) {
-            self.recorded_lost.fetch_add(1, Ordering::Relaxed);
-            self.record_gap.store(true, Ordering::Relaxed);
+            losses.fetch_add(1, Ordering::Relaxed);
+            gap.store(true, Ordering::Relaxed);
+        }
+        if !pending {
+            self.recorded_visible.store(self.recorded.write.load(Ordering::Relaxed), Ordering::Release);
         }
     }
 
@@ -448,9 +605,27 @@ impl MidiFeed {
     /// While the transport is already running, what arrives from here on belongs to the pass,
     /// also when the audio thread takes it in before it reads that command.
     pub fn begin_pass(&self) {
-        // The time first: whoever sees the pass as begun also sees when.
+        self.begin_pass_at(i64::MIN);
+    }
+
+    /// UI thread: like [`Self::begin_pass`], for a pass that starts the transport at `start`.
+    /// The audio thread may take a while to start it: what is played meanwhile belongs to the
+    /// pass and goes to its start.
+    pub fn begin_pass_from(&self, start: Samples) {
+        self.begin_pass_at(start);
+    }
+
+    fn begin_pass_at(&self, start: i64) {
+        // Place and time first: whoever sees the pass as begun also sees where and when.
+        self.pass_start.store(start, Ordering::Release);
         self.pass_begin.store(self.now(), Ordering::Release);
         self.begin_pending.store(true, Ordering::Release);
+    }
+
+    /// UI thread: the pass just begun does not start after all (its audio could not be made
+    /// ready), and the audio thread was not told of it.
+    pub fn cancel_pass(&self) {
+        self.begin_pending.store(false, Ordering::Release);
     }
 
     /// Audio thread: since when arriving events belong to the pass that was last begun. It
@@ -465,9 +640,29 @@ impl MidiFeed {
         self.begin_pending.load(Ordering::Acquire)
     }
 
+    /// Audio thread: where the transport starts for the pass last begun; `None` when it was
+    /// running already.
+    pub(crate) fn pass_start(&self) -> Option<Samples> {
+        Some(self.pass_start.load(Ordering::Acquire)).filter(|at| *at != i64::MIN)
+    }
+
     /// Audio thread: the command that starts the pass was read.
-    pub(crate) fn pass_begun(&self) {
-        self.begin_pending.store(false, Ordering::Release);
+    pub(crate) fn finish_pending_start(&self, accepted: bool) {
+        if !self.begin_pending.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let losses = self.pending_lost.swap(0, Ordering::Relaxed);
+        let gap = self.pending_gap.swap(false, Ordering::Relaxed);
+        if accepted {
+            self.recorded_lost.fetch_add(losses, Ordering::Relaxed);
+            // The take starts here: a gap left by the end of the previous take does not belong to
+            // it. Its loss stays counted in `recorded_lost`.
+            self.record_gap.store(gap, Ordering::Relaxed);
+            self.recorded_visible.store(self.recorded.write.load(Ordering::Relaxed), Ordering::Release);
+        } else {
+            // No consumer has seen the tentative suffix. Rewind only the producer cursor.
+            self.recorded.write.store(self.recorded_visible.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
     }
 
     /// UI thread: a record pass ends. Returns its number, to stop the recording with
@@ -510,9 +705,11 @@ impl MidiFeed {
     /// pass that ran to the end of its range from one stopped just before (the heard position
     /// alone cannot: it is held at the first position heard, and lags by the output latency at the
     /// transport speed of the capture).
-    pub(crate) fn capture_done(&self, pass: u64, at: Samples, rendered: Samples) {
+    /// `unstarted`: the transport had not started for the pass.
+    pub(crate) fn capture_done(&self, pass: u64, at: Samples, rendered: Samples, unstarted: bool) {
         self.stop_at.store(at, Ordering::Release);
         self.stop_rendered.store(rendered, Ordering::Release);
+        self.stop_unstarted.store(unstarted, Ordering::Release);
         self.stop_pass.store(pass, Ordering::Release);
         // The last pass that was ended: its cutoff goes, before the UI can see the answer and
         // begin another pass.
@@ -537,6 +734,13 @@ impl MidiFeed {
         (self.captured(pass) && self.stop_pass.load(Ordering::Acquire) == pass).then(|| self.stop_rendered.load(Ordering::Acquire))
     }
 
+    /// UI thread: whether the last pass, begun from stop ([`Self::begin_pass_from`]), was
+    /// confirmed as ended before the audio thread had started the transport for it.
+    pub fn stopped_before_it_ran(&self) -> bool {
+        let pass = self.passes.load(Ordering::Acquire);
+        self.stopped_rendered_at(pass).is_some() && self.stop_unstarted.load(Ordering::Acquire)
+    }
+
     /// Whether the audio thread has seen the end of `pass` ([`Self::end_pass`]) and has written
     /// down all that was played up to it: collect the take ([`Self::take_recorded`]) once this
     /// is true.
@@ -554,8 +758,9 @@ impl MidiFeed {
     }
 
     /// The audio engine that owed the passes ended so far is gone (another one takes the feed):
-    /// nothing is owed any more.
+    /// nothing is owed any more, and a pass it never heard of does not begin in the next one.
     pub fn forgive_passes(&self) {
+        self.begin_pending.store(false, Ordering::Release);
         self.pass_end.store(i64::MAX, Ordering::Release);
         self.captures_done.fetch_max(self.passes.load(Ordering::Acquire), Ordering::AcqRel);
     }
@@ -568,7 +773,8 @@ impl MidiFeed {
 
     /// UI thread: move the recorded events so far to the end of `out`.
     pub fn take_recorded(&self, out: &mut Vec<RecordedMidi>) {
-        while let Some((at, e)) = self.recorded.pop() {
+        let end = self.recorded_visible.load(Ordering::Acquire);
+        while let Some((at, e)) = self.recorded.pop_until(end) {
             let e = unpack(e);
             out.push(RecordedMidi { at, port: e.port, status: e.status, data1: e.data1, data2: e.data2 });
         }
@@ -585,6 +791,38 @@ pub struct MidiPort {
     pub open: bool,
 }
 
+/// Devices that went away or came back since the UI last asked ([`MidiInputs::take_news`]), by
+/// port name. A port the user switched off is not among them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PortNews {
+    /// Ports that were open and are no longer listed: the device was unplugged or closed.
+    pub gone: Vec<String>,
+    /// Ports in an earlier `gone` that are listed and open again.
+    pub back: Vec<String>,
+}
+
+impl PortNews {
+    pub fn is_empty(&self) -> bool {
+        self.gone.is_empty() && self.back.is_empty()
+    }
+
+    /// A port went away: it is news as gone, not as back.
+    fn gone(&mut self, name: &str) {
+        self.back.retain(|b| b != name);
+        if !self.gone.iter().any(|g| g == name) {
+            self.gone.push(name.to_string());
+        }
+    }
+
+    /// A port came back: it is news as back, not as gone.
+    fn back(&mut self, name: &str) {
+        self.gone.retain(|g| g != name);
+        if !self.back.iter().any(|b| b == name) {
+            self.back.push(name.to_string());
+        }
+    }
+}
+
 /// The MIDI input ports of this machine and the connections to the enabled ones.
 pub struct MidiInputs {
     feed: Arc<MidiFeed>,
@@ -595,6 +833,10 @@ pub struct MidiInputs {
     backend: backend::Backend,
     /// A given list of port names stands in for the system's (see [`MidiInputs::with_port_names`]).
     stand_in: Option<Vec<String>>,
+    /// Ports that went away while open and have not come back, by name.
+    missing: Vec<String>,
+    /// What changed since [`MidiInputs::take_news`] was last called.
+    news: PortNews,
 }
 
 impl MidiInputs {
@@ -607,6 +849,8 @@ impl MidiInputs {
             error: None,
             backend: backend::Backend::default(),
             stand_in: None,
+            missing: Vec::new(),
+            news: PortNews::default(),
         };
         m.rescan();
         m
@@ -624,6 +868,8 @@ impl MidiInputs {
             error: None,
             backend: backend::Backend::default(),
             stand_in: Some(names),
+            missing: Vec::new(),
+            news: PortNews::default(),
         };
         m.rescan();
         m
@@ -685,6 +931,7 @@ impl MidiInputs {
             Ok(ports) => {
                 self.ports = ports;
                 self.error = None;
+                self.follow_devices(&before);
             }
             Err(e) => {
                 if self.error.as_deref() != Some(e.as_str()) {
@@ -699,6 +946,44 @@ impl MidiInputs {
         }
         self.feed.set_connected(self.ports.iter().filter(|p| p.open).count());
         before != self.ports
+    }
+
+    /// The devices that went away or came back since the last call (for the status line), and
+    /// none of them again until something else changes.
+    pub fn take_news(&mut self) -> PortNews {
+        std::mem::take(&mut self.news)
+    }
+
+    /// Note which ports went away since the scan that found `before`, and which of the ports that
+    /// went away earlier are back. A port that is still listed did not go away, whether or not it
+    /// is open: switched off by the user, or failing to open (that is said where it fails).
+    fn follow_devices(&mut self, before: &[MidiPort]) {
+        for b in before.iter().filter(|b| b.open) {
+            if !self.ports.iter().any(|p| p.name == b.name) {
+                log::warn!("MIDI input {}: disconnected", b.name);
+                if !self.missing.contains(&b.name) {
+                    self.missing.push(b.name.clone());
+                }
+                self.news.gone(&b.name);
+            }
+        }
+        let ports = &self.ports;
+        let mut back = Vec::new();
+        self.missing.retain(|name| match ports.iter().find(|p| p.name == *name) {
+            // Listed and open: back. Listed but switched off: the user's choice, nothing to say.
+            Some(p) if p.open || !p.enabled => {
+                if p.open {
+                    back.push(name.clone());
+                }
+                false
+            }
+            // Not listed yet, or listed and not open yet (it may still fail): still missing.
+            _ => true,
+        });
+        for name in back {
+            log::info!("MIDI input {name}: connected again");
+            self.news.back(&name);
+        }
     }
 
     /// Close every connection and open them again (after a device was replugged in place).
@@ -724,7 +1009,8 @@ fn closed_ports<'a>(before: &'a [MidiPort], after: &'a [MidiPort]) -> impl Itera
 #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 /// A port name without the parts that change between sessions or say things twice. ALSA names
 /// read `Client:Port name 28:0`: the address goes, and so does a client name the port repeats.
-fn tidy_port_name(raw: &str) -> String {
+/// The MIDI output list names its ports the same way (`sync_output::ports`).
+pub(crate) fn tidy_port_name(raw: &str) -> String {
     let mut s = raw.trim();
     if let Some((head, tail)) = s.rsplit_once(' ')
         && let Some((client, port)) = tail.split_once(':')
@@ -741,6 +1027,53 @@ fn tidy_port_name(raw: &str) -> String {
         s = port.trim();
     }
     if s.is_empty() { "MIDI input".to_string() } else { s.to_string() }
+}
+
+/// The ALSA clients SoundCraft makes: one per input connection ([`backend`], with a port "in"
+/// that takes input) and one per output connection (`sync_output::ports`, with a port of the
+/// client's name that gives output).
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(crate) const INPUT_CLIENT: &str = "SoundCraft";
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(crate) const OUTPUT_CLIENT: &str = "SoundCraft MIDI output";
+
+/// Whether `raw`, as midir names an ALSA port (`client:port client_id:port_id`), is a port of a
+/// client SoundCraft made ([`INPUT_CLIENT`], [`OUTPUT_CLIENT`]). The ALSA sequencer lists those
+/// ports to every program, SoundCraft included: the port an input connection receives on would
+/// be offered as an output, and the port an output connection sends from as an input, each a
+/// MIDI loop straight back into SoundCraft. Neither list offers them. A CoreMIDI or WinMM name
+/// has no sequencer address and is never one: those systems do not list a connection's own port.
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(crate) fn own_alsa_port(raw: &str) -> bool {
+    let Some((head, tail)) = raw.trim().rsplit_once(' ') else { return false };
+    let address = tail
+        .split_once(':')
+        .is_some_and(|(client, port)| !client.is_empty() && !port.is_empty() && client.bytes().chain(port.bytes()).all(|b| b.is_ascii_digit()));
+    address && [INPUT_CLIENT, OUTPUT_CLIENT].iter().any(|c| head.strip_prefix(c).is_some_and(|rest| rest.starts_with(':')))
+}
+
+/// Whether a port the system lists is offered in SoundCraft's port lists: all of them but
+/// SoundCraft's own ALSA ports ([`own_alsa_port`]).
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(crate) fn offered_port(raw: &str) -> bool {
+    !(cfg!(target_os = "linux") && own_alsa_port(raw))
+}
+
+/// The names a list of ports goes by before repeated names get their number: each tidied
+/// ([`tidy_port_name`]), and the ALSA loopback port plain "Midi Through" while it is the only
+/// one, "Midi Through 0", "Midi Through 1" otherwise. The MIDI input and output lists both name
+/// their ports this way, so one ALSA port that is in both has one name.
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(crate) fn port_base_names<'a>(raw: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let tidy: Vec<String> = raw.into_iter().map(tidy_port_name).collect();
+    let through = tidy.iter().filter(|n| through_number(n).is_some()).count();
+    tidy.into_iter()
+        .map(|base| match through_number(&base) {
+            Some(_) if through == 1 => "Midi Through".to_string(),
+            Some(n) => format!("Midi Through {n}"),
+            None => base,
+        })
+        .collect()
 }
 
 /// Close the connections in `open` (`(identity, name, connection)`) whose port is not in `listed`
@@ -781,24 +1114,17 @@ fn through_number(name: &str) -> Option<&str> {
 /// happens to the others: with two keyboards called "Keys", unplugging the first leaves the
 /// second as "Keys (2)", connected, and the tracks that listen to it still do.
 ///
-/// A new port gets its tidy name, made unique among the names in use: a second "Keys" becomes
-/// "Keys (2)". The system's loopback port is plain "Midi Through" while it is the only one,
-/// "Midi Through 0", "Midi Through 1" otherwise. `known` holds `(identity, name)` and loses the
+/// A new port gets its tidy name ([`port_base_names`]), made unique among the names in use: a
+/// second "Keys" becomes "Keys (2)". `known` holds `(identity, name)` and loses the
 /// ports that went away.
 #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn assign_names(known: &mut Vec<(String, String)>, found: &[(String, String)]) -> Vec<String> {
     known.retain(|(identity, _)| found.iter().any(|(f, _)| f == identity));
-    let tidy: Vec<String> = found.iter().map(|(_, raw)| tidy_port_name(raw)).collect();
-    let through = tidy.iter().filter(|n| through_number(n).is_some()).count();
-    for ((identity, _), base) in found.iter().zip(tidy) {
+    let bases = port_base_names(found.iter().map(|(_, raw)| raw.as_str()));
+    for ((identity, _), base) in found.iter().zip(bases) {
         if known.iter().any(|(k, _)| k == identity) {
             continue;
         }
-        let base = match through_number(&base) {
-            Some(_) if through == 1 => "Midi Through".to_string(),
-            Some(n) => format!("Midi Through {n}"),
-            None => base,
-        };
         let mut name = base.clone();
         let mut n = 2;
         while known.iter().any(|(_, used)| *used == name) {
@@ -845,7 +1171,7 @@ impl FailedPorts {
 
 /// The names a first scan gives the ports with these system names, in order.
 #[cfg(test)]
-fn unique_names(raw: impl IntoIterator<Item = String>) -> Vec<String> {
+pub(crate) fn unique_names(raw: impl IntoIterator<Item = String>) -> Vec<String> {
     let found: Vec<(String, String)> = raw.into_iter().enumerate().map(|(i, r)| (i.to_string(), r)).collect();
     assign_names(&mut Vec::new(), &found)
 }
@@ -857,7 +1183,7 @@ mod backend {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    const CLIENT: &str = "SoundCraft";
+    const CLIENT: &str = super::INPUT_CLIENT;
 
     #[derive(Default)]
     pub(super) struct Backend {
@@ -901,14 +1227,19 @@ mod backend {
                 Some(s) => s,
                 None => MidiInput::new(CLIENT).map_err(|e| format!("MIDI is not available: {e}"))?,
             };
-            let found: Vec<MidiInputPort> = scanner.ports();
-            let listed: Vec<(String, String)> = found
-                .iter()
-                .map(|p| {
-                    let raw = scanner.port_name(p).unwrap_or_default();
-                    (identity(p, &raw), raw)
+            // SoundCraft's own ALSA ports are left out ([`super::offered_port`]).
+            let (found, listed): (Vec<MidiInputPort>, Vec<(String, String)>) = scanner
+                .ports()
+                .into_iter()
+                .filter_map(|p| {
+                    let raw = scanner.port_name(&p).unwrap_or_default();
+                    if !super::offered_port(&raw) {
+                        return None;
+                    }
+                    let id = identity(&p, &raw);
+                    Some((p, (id, raw)))
                 })
-                .collect();
+                .unzip();
             let names = assign_names(&mut self.names, &listed);
             self.scanner = Some(scanner);
             // A connection belongs to its port, not to a name: it stays while that port is there
@@ -947,14 +1278,26 @@ mod backend {
 
     fn connect(name: &str, port: &MidiInputPort, feed: &Arc<MidiFeed>) -> Result<(Gate, MidiInputConnection<()>), String> {
         let mut input = MidiInput::new(CLIENT).map_err(|e| e.to_string())?;
-        // Clock, SysEx and active sensing are not used; do not wake up for them.
-        input.ignore(Ignore::All);
+        // Quarter-frame and full-frame SysEx carry MTC. The feed routes them separately from notes and controllers.
+        input.ignore(Ignore::ActiveSense);
         let index = feed.ports().assign(name);
         let feed = Arc::clone(feed);
         let gate: Gate = Arc::new(AtomicBool::new(true));
         let open = Arc::clone(&gate);
-        let connection =
-            input.connect(port, "in", move |_, bytes, ()| feed.receive_while_open(&open, index, bytes), ()).map_err(|e| e.to_string())?;
+        let connection = input
+            .connect(
+                port,
+                "in",
+                {
+                    let mut timeline = crate::sync_input::DriverTime::default();
+                    move |stamp, bytes, ()| {
+                        let at_us = timeline.map(stamp, feed.now());
+                        feed.receive_from(Some(&open), index, bytes, at_us);
+                    }
+                },
+                (),
+            )
+            .map_err(|e| e.to_string())?;
         Ok((gate, connection))
     }
 }
@@ -1002,6 +1345,31 @@ mod tests {
     }
 
     #[test]
+    fn review_channel_event_stamp_follows_the_recording_cutoff() {
+        let feed = MidiFeed::default();
+        feed.set_clock(250);
+        feed.receive_from(None, 0, &[0x90, 64, 100], 90);
+        assert_eq!(feed.next().unwrap().0, 250, "queue publication is after the cutoff even if the driver timestamp is older");
+    }
+
+    #[test]
+    fn review_closing_mtc_port_calls_host_wakeup_outside_the_writer_lock() {
+        let feed = Arc::new(MidiFeed::default());
+        feed.set_mtc_source(Some(2));
+        let weak = Arc::downgrade(&feed);
+        let notified = Arc::new(AtomicBool::new(false));
+        let observed = notified.clone();
+        feed.set_mtc_wakeup(|| {
+            Box::new(move || {
+                assert!(weak.upgrade().unwrap().hold_writers().is_some());
+                observed.store(true, Ordering::Relaxed);
+            })
+        });
+        feed.close_port(&AtomicBool::new(true), 2);
+        assert!(notified.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn port_names_lose_addresses_and_repeated_client_names() {
         for (raw, want) in [
             ("Launchkey MK3:Launchkey MK3 MIDI 1 28:0", "Launchkey MK3 MIDI 1"),
@@ -1019,6 +1387,30 @@ mod tests {
             unique_names(["Midi Through:Midi Through Port-0 14:0".to_string(), "Midi Through:Midi Through Port-1 14:1".into()]),
             ["Midi Through 0", "Midi Through 1"]
         );
+    }
+
+    #[test]
+    fn soundcrafts_own_alsa_ports_are_told_from_other_ports() {
+        // midir names an ALSA port `client:port client_id:port_id`. Each input connection is a
+        // client "SoundCraft" with a port "in" that takes input, so the output list shows it;
+        // each output connection is a client "SoundCraft MIDI output" with a port of that name
+        // that gives output, so the input list shows it.
+        assert!(own_alsa_port("SoundCraft:in 128:0"));
+        assert!(own_alsa_port("SoundCraft MIDI output:SoundCraft MIDI output 129:0"));
+        // Other clients, a test device of ours included, are anyone's.
+        for raw in [
+            "Midi Through:Midi Through Port-0 14:0",
+            "SoundCraft test device:soundcraft-test-1 130:0",
+            "VMPK Output:out 130:0",
+            "SoundCraftX:in 131:0",
+        ] {
+            assert!(!own_alsa_port(raw), "{raw}");
+        }
+        // CoreMIDI and WinMM names have no sequencer address: never taken for ours, so those
+        // lists stay as they were, whatever a device calls itself.
+        for raw in ["SoundCraft", "SoundCraft:in", "SoundCraft MIDI output", "MIDIOUT2 (SoundCraft)", "IAC Driver Bus 1", ""] {
+            assert!(!own_alsa_port(raw), "{raw}");
+        }
     }
 
     #[test]
@@ -1077,6 +1469,40 @@ mod tests {
         f.receive(0, &[0xD0, 0x40]);
         let got: Vec<(u8, u8, u8)> = std::iter::from_fn(|| f.next()).map(|(_, e)| (e.status, e.data1, e.data2)).collect();
         assert_eq!(got, [(0x9F, 0x7F, 0x00), (0xC2, 0x05, 0x19), (0xD0, 0x40, 0x00)]);
+    }
+
+    #[test]
+    fn a_device_that_goes_away_or_comes_back_is_news_and_a_switch_is_not() {
+        let names = |list: &[&str]| list.iter().map(|n| (*n).to_string()).collect::<Vec<_>>();
+        let mut m = MidiInputs::with_port_names(Vec::new(), names(&["Keys", "Pad"]));
+        assert!(m.take_news().is_empty(), "the devices found at the start are not news");
+        // Pad is switched off: not gone.
+        m.set_enabled("Pad", false);
+        assert!(m.take_news().is_empty(), "a port the user switched off did not go away");
+        // Keys is unplugged; Pad, switched off, goes away too.
+        m.set_port_names(Vec::new());
+        m.rescan();
+        assert_eq!(m.take_news(), PortNews { gone: names(&["Keys"]), back: Vec::new() });
+        assert!(m.take_news().is_empty(), "said once");
+        m.rescan();
+        assert!(m.take_news().is_empty(), "still gone is not news");
+        // Pad comes back switched off: nothing to say. Keys comes back: back.
+        m.set_port_names(names(&["Pad", "Keys"]));
+        m.rescan();
+        assert_eq!(m.take_news(), PortNews { gone: Vec::new(), back: names(&["Keys"]) });
+        // Gone and back again between two looks: the last thing that happened is the news.
+        m.set_port_names(names(&["Pad"]));
+        m.rescan();
+        m.set_port_names(names(&["Pad", "Keys"]));
+        m.rescan();
+        assert_eq!(m.take_news(), PortNews { gone: Vec::new(), back: names(&["Keys"]) });
+        m.set_port_names(names(&["Pad"]));
+        m.rescan();
+        assert_eq!(m.take_news(), PortNews { gone: names(&["Keys"]), back: Vec::new() });
+        // A new device that was never there before is not "back".
+        m.set_port_names(names(&["Pad", "Drums"]));
+        m.rescan();
+        assert!(m.take_news().is_empty());
     }
 
     #[test]
@@ -1249,6 +1675,26 @@ mod tests {
         assert_eq!(std::iter::from_fn(|| f.next()).count(), INCOMING);
         f.receive(2, &[0x90, 61, 100]);
         assert_eq!((f.dropped(), f.take_lost()), (3, 0), "the queue works again");
+    }
+
+    #[test]
+    fn a_gap_at_the_end_of_one_take_does_not_cut_a_note_in_the_next() {
+        let f = MidiFeed::default();
+        let e = LiveMidi { offset: 0, port: 1, status: 0x90, data1: 60, data2: 100 };
+        for at in 0..RECORDED.next_power_of_two() + 1 {
+            f.record(at as i64, &e);
+        }
+        let mut out = Vec::new();
+        f.take_recorded(&mut out);
+        assert_eq!(f.take_recorded_lost(), 1);
+        // The next take's first note arrives while its start is still tentative.
+        f.begin_pass();
+        f.record(500, &LiveMidi { data1: 64, ..e });
+        f.finish_pending_start(true);
+        f.record(600, &LiveMidi { status: 0x80, data1: 64, ..e });
+        out.clear();
+        f.take_recorded(&mut out);
+        assert_eq!(out.iter().map(|r| (r.at, r.status)).collect::<Vec<_>>(), [(500, 0x90), (600, 0x80)]);
     }
 
     #[test]

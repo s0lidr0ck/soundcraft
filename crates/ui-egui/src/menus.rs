@@ -88,12 +88,15 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.tempo_ops", "Tempo Operations", "", None),
     ("window.time_ops", "Time Operations", "", None),
     ("window.midi_ops", "MIDI Operations", "", None),
+    ("window.input_quantize", "Input Quantize", "", None),
     ("window.rtp", "MIDI Real-Time Properties", "", None),
     ("window.midi_track_offsets", "MIDI Track Offsets", "", None),
     ("window.import_aaf", "Import Session Data (AAF)", "", None),
     ("window.playback_engine", "Playback Engine", "", None),
     ("ui.audio_device", "Audio Device", "", None),
     ("ui.audio_load", "Audio Load", "", None),
+    ("setup.mtc", "MTC input", "", None),
+    ("setup.mtc_output", "MTC generator output", "", None),
     ("window.io_setup", "I/O Setup", "", None),
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
     ("ui.shortcut", "Set Keyboard Shortcut", "", None),
@@ -112,6 +115,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.theme.export", "Export Look", "", None),
     ("ui.theme.import", "Import Look", "", None),
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
+    ("ui.midi_output_compensation", "Delay Compensation for External MIDI Notes", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
     ("ui.agent_settings", "Agent Settings", "", None),
@@ -212,6 +216,9 @@ const DIALOG_COMMANDS: &[&str] = &[
     "edit.fades_create",
     "setup.session",
     "setup.midi_input_filter",
+    "setup.external_timecode_offset",
+    "setup.peripherals",
+    "setup.midi_beat_clock",
     "event.quantize",
     "event.transpose",
     "edit.strip_silence",
@@ -650,6 +657,7 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("options.tab_to_transient") => e.tab_to_transient,
         Some("options.automation_follows_edit") => e.automation_follows_edit,
         Some("options.markers_follow_edit") => e.markers_follow_edit,
+        Some("options.transport_online") => app.mtc_online,
         Some("options.click") => e.click,
         Some("options.delay_compensation") => e.delay_compensation,
         Some("options.low_latency_monitoring") => e.flag("options.low_latency_monitoring"),
@@ -790,6 +798,7 @@ pub(crate) const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Event > Tempo Operations > Tempo Operations Window", "window.tempo_ops"),
     ("Event > Time Operations > Time Operations Window", "window.time_ops"),
     ("Event > MIDI Operations > MIDI Operations Window", "window.midi_ops"),
+    ("Event > MIDI Operations > Input Quantize...", "window.input_quantize"),
     ("Event > MIDI Real-Time Properties", "window.rtp"),
     ("Event > MIDI Track Offsets", "window.midi_track_offsets"),
     ("Event > Step Sequencer", "window.step_grid"),
@@ -893,6 +902,11 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         app.ui.audiosuite = p.get("process").and_then(Value::as_str).map(str::to_string);
         return;
     }
+    if id == "setup.midi_beat_clock" {
+        app.migrate_midi_sync();
+        app.dialogs.open_beat_clock(&app.ui.midi_sync);
+        return;
+    }
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return;
     }
@@ -984,6 +998,10 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
     if refuse_while_recording(app, id).is_some() {
         return true;
     }
+    if id == "setup.midi_beat_clock" {
+        app.migrate_midi_sync();
+        return app.dialogs.open_beat_clock(&app.ui.midi_sync);
+    }
     (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) || menu_only(app, id) || crate::dialogs::ask_to_save(app, id, &json!({}))
 }
 
@@ -1024,18 +1042,35 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"value": true, "track": track.0, "slot": slot}))
 }
 
-/// The commands that are kept beside the window they act on: a plugin's window, the Video window, and Keyboard
-/// Shortcuts with `ui.shortcut`. `None` for any other id.
+/// The commands that are kept beside the window they act on: a plugin's window, the Video window, Keyboard
+/// Shortcuts with `ui.shortcut`, and MIDI Beat Clock. `None` for any other id.
 fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     crate::plugin_windows::command(app, id, p)
         .or_else(|| crate::video_window::command(app, id, p))
         .or_else(|| crate::panels::keyboard_shortcuts::command(app, id, p))
         .or_else(|| (id == "ui.shortcut").then(|| crate::keymap::command(app, p)))
+        .or_else(|| matches!(id, "setup.midi_beat_clock" | "setup.midi_sync_status").then(|| app.sync_command(id, p)))
+}
+
+/// The commands for MIDI Time Code in and out. `None` for any other id.
+fn timecode_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    match id {
+        "options.transport_online" => {
+            let value = p.get("value").cloned().unwrap_or_else(|| json!(!app.mtc_online));
+            Some(app.mtc_command(&json!({"online": value})).map(|state| json!({"flag": "options.transport_online", "value": state["online"]})))
+        }
+        "setup.mtc" => Some(app.mtc_command(p)),
+        "setup.mtc_output" => Some(app.mtc_output_command(p)),
+        _ => None,
+    }
 }
 
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id == "ui.agent_settings" {
         return Some(agent_settings(app, p));
+    }
+    if let Some(r) = timecode_command(app, id, p) {
+        return Some(r);
     }
     if id == "window.import_aaf" {
         return Some(crate::aaf_import::command(app, p));
@@ -1178,6 +1213,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.tempo_ops" => toggle(&mut app.ui.show_tempo_ops),
         "window.time_ops" => toggle(&mut app.ui.show_time_ops),
         "window.midi_ops" => toggle(&mut app.ui.show_midi_ops),
+        "window.input_quantize" => toggle(&mut app.ui.show_input_quantize),
         "window.rtp" => toggle(&mut app.ui.show_rtp),
         "window.midi_track_offsets" => toggle(&mut app.ui.show_midi_offsets),
         "window.playback_engine" => toggle(&mut app.ui.show_playback_engine),
@@ -1352,6 +1388,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.reduce_visual_effects = mode;
             json!({"mode": mode.id()})
         }
+        "ui.midi_output_compensation" => return Some(app.midi_output_compensation_command(p)),
         "ui.undo_levels" => {
             if let Some(levels) = p.get("levels").and_then(Value::as_u64) {
                 app.ui.undo_levels = usize::try_from(levels).unwrap_or(64).clamp(1, 64);

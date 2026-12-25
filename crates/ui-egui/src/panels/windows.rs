@@ -356,15 +356,7 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
         if let Some(p) = clicked
             && let Some(cid) = crate::midi_editor::target_clip(app)
         {
-            // Step input: add the note at the insertion point (relative to the clip) and advance.
-            let s = app.engine.session();
-            let (clip_start, at) = (s.find_clip(cid).map_or(0, |(_, c)| c.start), s.edit.selection.start);
-            let rel = s.tempo.samples_to_ticks(at, s.sample_rate) - s.tempo.samples_to_ticks(clip_start, s.sample_rate);
-            let len = soundcraft_time::TICKS_PER_QUARTER / 2;
-            let _ = app.run("midi.note_add", json!({"clip": cid.0, "pitch": p, "start_ticks": rel.max(0), "length_ticks": len}));
-            let s = app.engine.session();
-            let next = s.tempo.tick_to_samples(s.tempo.samples_to_ticks(at, s.sample_rate) + len, s.sample_rate);
-            let _ = app.run("transport.locate", json!({"at": next}));
+            step_input(app, cid, p);
         }
         ui.label(
             egui::RichText::new(crate::localization::text("Click keys to step-enter notes into the selected MIDI clip at the insertion point."))
@@ -372,6 +364,19 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
         );
     });
     app.ui.show_midi_keyboard = open;
+}
+
+/// Step input from the MIDI keyboard: add note `pitch` to clip `cid` at the insertion point and move
+/// the insertion past it, as an edit of the insertion (during a record pass recording goes on).
+pub(crate) fn step_input(app: &mut SoundApp, cid: soundcraft_model::ClipId, pitch: u8) {
+    let s = app.engine.session();
+    let (clip_start, at) = (s.find_clip(cid).map_or(0, |(_, c)| c.start), s.edit.selection.start);
+    let rel = s.tempo.samples_to_ticks(at, s.sample_rate) - s.tempo.samples_to_ticks(clip_start, s.sample_rate);
+    let len = soundcraft_time::TICKS_PER_QUARTER / 2;
+    let _ = app.run("midi.note_add", json!({"clip": cid.0, "pitch": pitch, "start_ticks": rel.max(0), "length_ticks": len}));
+    let s = app.engine.session();
+    let next = s.tempo.tick_to_samples(s.tempo.samples_to_ticks(at, s.sample_rate) + len, s.sample_rate);
+    let _ = app.run("transport.locate", json!({"at": next, "cue": true}));
 }
 
 fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
@@ -587,6 +592,9 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.reduce_visual_effects = app.ui.reduce_visual_effects;
     st.show_frame_time = app.ui.show_frame_time;
     st.undo_levels = app.ui.undo_levels.clamp(1, 64);
+    // The MIDI output ports' bindings and delay compensation belong to this machine, not to a
+    // window layout.
+    st.midi_sync = app.ui.midi_sync.clone();
     st.sends_default = app.ui.sends_default;
     // The palette's Hold and what it colours aren't saved with a configuration, so recalling one keeps them, as
     // `ui.set` does.
@@ -743,6 +751,16 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
         ui.colored_label(
             ui.visuals().warn_fg_color,
             format!("{dropped} MIDI event(s) arrived faster than they could be played and were dropped; held notes of that device were released."),
+        );
+    }
+    let unplayed = m.feed().unplayed();
+    if unplayed > 0 {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            crate::localized_format!(
+                "{count} MIDI event(s) could not play live after the playback queue filled. Held notes on affected inputs were released.",
+                count = unplayed,
+            ),
         );
     }
     if let Some(e) = last
@@ -963,11 +981,18 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         if cfg!(not(target_arch = "wasm32")) {
             disk_cache_row(app, ui);
         }
-        if ui.button(crate::localization::text("Reconnect audio device")).clicked() {
+        if ui
+            .add_enabled(app.timing_reconnect_allowed(), egui::Button::new(crate::localization::text("Reconnect audio device")))
+            .on_disabled_hover_text(crate::localization::text("Stop playback or recording before reconnecting this output."))
+            .clicked()
+        {
             app.reconnect_audio();
         }
         ui.separator();
         midi_inputs(app, ui);
+        if ui.button(crate::localization::text("Synchronization")).clicked() {
+            app.dialogs.open_for_command(&app.engine, "setup.peripherals");
+        }
     });
     if refresh {
         audio_systems(ctx, true, waiting);

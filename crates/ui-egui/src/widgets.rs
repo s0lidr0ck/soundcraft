@@ -239,6 +239,19 @@ pub fn icon_button(ui: &mut Ui, size: egui::Vec2, icon: &str, on: bool, tip: &st
     resp.on_hover_text(tip)
 }
 
+/// Whether a transport key acts this frame: once, when a press that started on it is let go over
+/// it, however long it was held, or when the keyboard or a screen reader presses it.
+///
+/// egui counts a press held longer than its click window as no click at all, so `clicked()` alone
+/// would let a held key do nothing. Sensing drags too turns such a press into a drag, which ends
+/// on the release; letting go off the key cancels it, as with a click. Only the primary button
+/// acts, as with a click.
+pub fn acts_on_release(resp: &Response) -> bool {
+    let resp = resp.interact(Sense::click_and_drag());
+    resp.clicked()
+        || (resp.drag_stopped_by(egui::PointerButton::Primary) && resp.interact_pointer_pos().is_some_and(|p| resp.interact_rect.contains(p)))
+}
+
 /// A compact close/delete button: craft-ui's icon button with the shared close icon.
 ///
 /// The cross is a drawn icon, not a typeset U+2715, which egui's bundled face lacks. `label` is the accessible name;
@@ -301,6 +314,15 @@ pub(crate) struct SelectorLabels<'a> {
     pub tooltip: &'a str,
 }
 
+/// `text` laid out on one line at most `width` wide, ending in "…" where it does not fit.
+pub(crate) fn one_line(painter: &egui::Painter, text: &str, font: egui::FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width.max(1.0));
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    painter.layout_job(job)
+}
+
 /// A selector whose accessible name is unique (for example per track), with its current value
 /// published separately in the accessibility tree.
 pub(crate) fn selector_box_named(ui: &mut Ui, width: f32, height: f32, text: &str, color: Color32, labels: SelectorLabels<'_>) -> Response {
@@ -320,11 +342,7 @@ pub(crate) fn selector_box_named(ui: &mut Ui, width: f32, height: f32, text: &st
     let tr = Rect::from_min_max(pos2(r.max.x - height * 0.8, r.min.y), r.max);
     icons::draw(ui.painter(), tr.shrink(height * 0.15), "triangle_down", t.text_dim);
     let text_rect = Rect::from_min_max(r.min + vec2(3.0, 1.0), pos2(tr.left() - 2.0, r.bottom() - 1.0));
-    let mut job = egui::text::LayoutJob::simple(text.to_owned(), regular((height * 0.62).clamp(8.0, 12.0)), color, text_rect.width().max(1.0));
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    job.wrap.overflow_character = Some('…');
-    let galley = ui.painter().layout_job(job);
+    let galley = one_line(ui.painter(), text, regular((height * 0.62).clamp(8.0, 12.0)), color, text_rect.width());
     let pos = text_rect.center() - galley.size() * 0.5;
     ui.painter().with_clip_rect(r.shrink(1.0)).galley(pos, galley, color);
     resp.on_hover_text(tooltip)
@@ -1152,6 +1170,23 @@ mod tests {
         kittest::{NodeT, Queryable},
     };
 
+    /// A selector's text that does not fit ends in an ellipsis within the key, not cut off at both edges.
+    #[test]
+    fn one_line_text_ends_in_an_ellipsis_within_its_width() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter();
+            let long = "IAC Driver Bus 1 with a very long name ch 2 (unavailable)";
+            let galley = super::one_line(painter, long, crate::theme::bold(10.0), egui::Color32::WHITE, 80.0);
+            assert!(galley.size().x <= 80.0, "{} wide", galley.size().x);
+            assert_eq!(galley.rows.len(), 1);
+            assert!(galley.elided && galley.rows[0].glyphs.last().is_some_and(|g| g.chr == '…'), "no ellipsis");
+            let short = super::one_line(painter, "UM-ONE ch 1", crate::theme::bold(10.0), egui::Color32::WHITE, 80.0);
+            assert!(!short.elided);
+        });
+        output.textures_delta.clear();
+    }
+
     fn press<S>(h: &mut Harness<'_, S>, pos: Pos2, pressed: bool) {
         h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
         h.run_steps(2);
@@ -1740,5 +1775,92 @@ fn show_menu(resp: &Response, popup: egui::Popup<'_>, popup_id: egui::Id, by_key
         && in_menu(ctx, menu, f)
     {
         ctx.data_mut(|d| d.insert_temp(focus_inside, f));
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use egui::{Event, Modifiers, PointerButton, Pos2, vec2};
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    /// A Rewind key as the toolbar and the Transport window draw it, counting how often it acts.
+    fn key() -> Harness<'static, usize> {
+        let mut h = Harness::new_ui_state(
+            |ui, acted: &mut usize| {
+                let resp = super::icon_button(ui, vec2(38.0, 22.0), "rewind", false, "Rewind");
+                if super::acts_on_release(&resp) {
+                    *acted += 1;
+                }
+            },
+            0,
+        );
+        h.input_mut().time = Some(0.0);
+        h.run();
+        h
+    }
+
+    /// One frame `secs` after the last, with `event` in it.
+    fn after(h: &mut Harness<'static, usize>, secs: f64, event: Event) {
+        let t = h.input().time.unwrap_or(0.0) + secs;
+        h.input_mut().time = Some(t);
+        h.event(event);
+        h.step();
+    }
+
+    /// Press on `from`, wait `secs` in steps of a tenth, let go on `to`; returns how often it acted.
+    fn press(from: Pos2, to: impl FnOnce(Pos2) -> Pos2, secs: f64) -> usize {
+        press_with(PointerButton::Primary, from, to, secs)
+    }
+
+    /// [`press`] with `button`.
+    fn press_with(button: PointerButton, from: Pos2, to: impl FnOnce(Pos2) -> Pos2, secs: f64) -> usize {
+        let mut h = key();
+        let at = h.get_by_label("Rewind").rect().center();
+        let from = if from == Pos2::ZERO { at } else { from };
+        after(&mut h, 0.1, Event::PointerMoved(from));
+        after(&mut h, 0.1, Event::PointerButton { pos: from, button, pressed: true, modifiers: Modifiers::NONE });
+        for _ in 0..(secs / 0.1).round() as usize {
+            after(&mut h, 0.1, Event::PointerMoved(from));
+        }
+        let to = to(at);
+        after(&mut h, 0.1, Event::PointerMoved(to));
+        after(&mut h, 0.1, Event::PointerButton { pos: to, button, pressed: false, modifiers: Modifiers::NONE });
+        for _ in 0..3 {
+            after(&mut h, 0.1, Event::PointerMoved(to));
+        }
+        *h.state()
+    }
+
+    /// A transport key acts once when let go over it, however long it was held; a press let go off
+    /// the key does nothing, and one that started elsewhere does nothing either.
+    #[test]
+    fn a_transport_key_acts_once_on_release_however_long_it_was_held() {
+        for secs in [0.0, 0.5, 0.9, 2.0, 5.0] {
+            assert_eq!(press(Pos2::ZERO, |at| at, secs), 1, "held {secs} s");
+            assert_eq!(press(Pos2::ZERO, |at| at + vec2(0.0, 200.0), secs), 0, "held {secs} s, let go off the key");
+        }
+        assert_eq!(press(Pos2::new(300.0, 300.0), |at| at, 2.0), 0, "a press that started off the key");
+    }
+
+    /// Only the primary button acts: a secondary or middle press let go over the key does nothing,
+    /// however long it was held, as with a click.
+    #[test]
+    fn a_transport_key_ignores_other_buttons() {
+        for button in [PointerButton::Secondary, PointerButton::Middle] {
+            for secs in [0.0, 2.0] {
+                assert_eq!(press_with(button, Pos2::ZERO, |at| at, secs), 0, "{button:?}, held {secs} s");
+            }
+        }
+    }
+
+    /// Enter on the focused key acts once, as a click does.
+    #[test]
+    fn a_focused_transport_key_acts_on_enter() {
+        let mut h = key();
+        h.get_by_label("Rewind").focus();
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(*h.state(), 1);
     }
 }

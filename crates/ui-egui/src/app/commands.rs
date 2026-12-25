@@ -222,6 +222,11 @@ impl SoundApp {
 
     fn run_following(&mut self, id: &str, mut params: Value, follow_notes: bool) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
+        if id == "transport.record" && self.mtc_online {
+            let reason = crate::localization::text("Take MTC chase offline before recording").to_string();
+            self.ui.status = reason.clone();
+            return Err(reason);
+        }
         // Every direct control command takes this path. Do not let one adopt media or open
         // another writer onto the reserved destination while the modal's worker is publishing.
         // Releasing a sounding MIDI note is not a document edit or a file write. A timed
