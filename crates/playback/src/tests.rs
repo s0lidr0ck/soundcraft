@@ -1,5 +1,6 @@
 use super::*;
 
+mod ahead;
 #[path = "../../clap-host/tests/common/mod.rs"]
 mod clap_fixture;
 
@@ -813,7 +814,10 @@ fn audio_output_state(format: soundcraft_model::ChannelFormat, channels: Vec<Vec
         preview: Default::default(),
     });
     let (tx, rx) = channel();
-    let st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
+    let mut st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
+    // With tracks rendered ahead, the first callback waits for them as long as it takes, however
+    // short it is. What it plays then must still be the clip from its first sample.
+    st.ahead_patience = Some(std::time::Duration::from_secs(20));
     tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
     st
 }

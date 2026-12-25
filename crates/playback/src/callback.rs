@@ -165,6 +165,9 @@ pub(crate) struct Publication {
     /// Empty meters for the new tracks, for `unsent` and for the snapshot the UI reads.
     pub(crate) meters: [HashMap<TrackId, StripMeter>; 2],
     old_meters: Vec<StripMeter>,
+    /// Sessions the tracks rendered ahead are done with. Has its room from the control side.
+    #[cfg(not(target_arch = "wasm32"))]
+    old_shared: Vec<Arc<Session>>,
 }
 
 impl Publication {
@@ -195,6 +198,8 @@ impl Publication {
             parts,
             mix,
             meters,
+            #[cfg(not(target_arch = "wasm32"))]
+            old_shared: MixEngine::room_for_old_sessions(),
         }
     }
 }
@@ -319,6 +324,11 @@ pub(crate) struct AudioState {
     /// MIDI in, for tests of what happens right there.
     #[cfg(test)]
     pub(crate) before_capture: Option<Box<dyn FnMut() + Send>>,
+    /// After a start or a jump: frames playback may still be held for the tracks rendered ahead.
+    hold: i64,
+    /// Another patience with tracks rendered ahead, for tests that must not depend on time.
+    #[cfg(test)]
+    pub(crate) ahead_patience: Option<std::time::Duration>,
     /// Retired plugin instances go back to the UI thread to be dropped there.
     #[cfg(test)]
     garbage: Sender<Vec<Box<dyn Plugin>>>,
@@ -356,6 +366,32 @@ pub(crate) const MIDI_EVENTS: usize = 256;
 /// lost input for the ports concerned (see `capture_midi`).
 pub(crate) const MIDI_WAITING: usize = 2 * midi::INCOMING;
 
+/// The longest a start or a jump waits for the tracks rendered ahead; then it plays what there is.
+const MAX_HOLD_SECONDS: f64 = 0.1;
+
+/// `SOUNDCRAFT_AHEAD=<helpers>,<blocks ahead>` renders tracks ahead on helper threads; off without it. With `,all`
+/// after that also the tracks that otherwise stay on the audio thread for their plug-ins, to measure those.
+#[cfg(not(target_arch = "wasm32"))]
+fn ahead_config() -> Option<soundcraft_mix::AheadConfig> {
+    let asked = std::env::var("SOUNDCRAFT_AHEAD").ok()?;
+    let mut parts = asked.split(',');
+    let mut number = || parts.next()?.trim().parse().ok();
+    Some(soundcraft_mix::AheadConfig { helpers: number()?, blocks: number()? })
+}
+
+/// Makes ahead what the engine of [`new_engine`] needs.
+#[cfg(not(target_arch = "wasm32"))]
+fn new_maker() -> PartsMaker {
+    let mut maker = PartsMaker::default();
+    maker.set_ahead(ahead_config().filter(|c| c.helpers > 0).map_or(0, |c| c.blocks.max(1)));
+    maker
+}
+
+#[cfg(target_arch = "wasm32")]
+fn new_maker() -> PartsMaker {
+    PartsMaker::default()
+}
+
 fn new_engine(sr: f32) -> MixEngine {
     let mut m = MixEngine::new(sr, BLOCK);
     m.midi = Vec::with_capacity(MIDI_EVENTS);
@@ -363,6 +399,16 @@ fn new_engine(sr: f32) -> MixEngine {
     m.set_external_instances(true);
     m.metronome = true;
     m.measure_loudness(true);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(cfg) = ahead_config() {
+        // One core is safer than helpers other programs can hold up.
+        if let Err(e) = m.start_ahead(cfg, soundcraft_mix::helper_priority) {
+            log::warn!("playing on one core: the system refused the helper threads audio priority: {e}");
+        }
+        if std::env::var("SOUNDCRAFT_AHEAD").is_ok_and(|v| v.ends_with(",all")) {
+            m.keep_on_audio_thread(|_| false);
+        }
+    }
     m
 }
 
@@ -430,6 +476,9 @@ impl AudioState {
             before_commands: None,
             #[cfg(test)]
             before_capture: None,
+            hold: 0,
+            #[cfg(test)]
+            ahead_patience: None,
             unsent: MeterSnapshot::default(),
             #[cfg(test)]
             forget_shared: Vec::new(),
@@ -558,6 +607,7 @@ impl AudioState {
                     self.midi_reach = Samples::MIN;
                     self.midi_stopped = None;
                     self.playing = true;
+                    self.hold = self.session.sample_rate.samples(MAX_HOLD_SECONDS);
                     self.drop_waiting();
                     self.mix.reset();
                 }
@@ -578,6 +628,7 @@ impl AudioState {
                     self.midi_wraps = 0;
                     self.midi_reach = Samples::MIN;
                     self.pos = at;
+                    self.hold = self.session.sample_rate.samples(MAX_HOLD_SECONDS);
                     self.heard_from = at;
                     self.drop_waiting();
                     self.mix.reset();
@@ -676,6 +727,8 @@ impl AudioState {
             self.mix.set_auditions(a);
         }
         self.mix.swap_retired(&mut publication.retired);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.mix.swap_old_sessions(&mut publication.old_shared);
         let Publication { gone, meters: [unsent, _], old_meters, .. } = publication;
         self.unsent.forget(gone, old_meters);
         self.unsent.expect(unsent);
@@ -691,6 +744,11 @@ impl AudioState {
             hook();
         }
         self.mix.ensure_synced(&self.session);
+        if !self.mix.is_synced(&self.session) {
+            // A helper is in the middle of a track: its next block syncs, and the callback after it
+            // returns what that retired.
+            return;
+        }
         // The UI can briefly hold this slot while discovering it was consumed.
         // Leave retirement storage with the mix and keep the slot owned until next time.
         if let Ok(mut publication) = slot.try_lock() {
@@ -1094,6 +1152,10 @@ impl AudioState {
                 }
             }
         }
+        if self.rounds_ahead == 0 {
+            // The silence before a start that waited for its tracks is not from before that start.
+            self.pos = self.pos.max(self.heard_from);
+        }
         self.shared.position.store(self.pos, Ordering::Relaxed);
     }
 
@@ -1146,11 +1208,36 @@ impl AudioState {
                 ring.pop_into(&mut self.mix.input, n, self.session.sample_rate.hz());
             }
         }
-        self.due_midi(n);
         self.mix.monitor_only = !self.playing;
         self.mix.recording = self.recording;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.mix.set_ahead_plan(self.looped, self.end);
+            // A quarter of the time the block lasts at the speed it plays at.
+            let lasts = n as f64 / (self.session.sample_rate.as_f64() * self.speed());
+            let patience = std::time::Duration::from_secs_f64(lasts / 4.0);
+            #[cfg(test)]
+            let patience = self.ahead_patience.unwrap_or(patience);
+            self.mix.set_ahead_patience(patience);
+            // A recording never waits: what is played starts it.
+            if self.hold > 0 && self.playing && !self.recording && !self.mix.prepare_ahead(&self.session, self.next, n, patience * 2) {
+                self.hold -= n as i64;
+                for c in &mut self.pending {
+                    c.iter_mut().take(n).for_each(|x| *x = 0.0);
+                }
+                self.queue(n);
+                return;
+            }
+            if self.playing {
+                self.hold = 0;
+            }
+        }
+        self.due_midi(n);
         self.mix.punch = self.punch;
+        #[cfg(target_arch = "wasm32")]
         self.mix.render(&self.session, self.next, n, &mut self.pending);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.mix.render_shared(&self.session, self.next, n, &mut self.pending);
         // The block played the auditions.
         self.mix.audition.clear();
         self.mix.audition_lost = false;
@@ -1779,7 +1866,7 @@ impl Side {
             coalescible: None,
             before: None,
             tracks: HashSet::new(),
-            maker: PartsMaker::default(),
+            maker: new_maker(),
             may_retire: 0,
             #[cfg(test)]
             failed: Vec::new(),
