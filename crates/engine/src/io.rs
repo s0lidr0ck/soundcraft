@@ -3948,7 +3948,16 @@ pub(crate) mod access_for_tests {
         let [old, new, aside] = ["old", "new", "aside"].map(|name| folder.join(name));
         std::fs::write(&old, "").unwrap();
         std::fs::write(&new, "").unwrap();
+        let run = |program: &str, args: &[&str]| {
+            let out = std::process::Command::new(program).args(args).output().unwrap();
+            format!("== {program} {args:?}: {}\n{}{}", out.status, String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+        };
+        let (in_folder, in_old) = (folder.to_str().unwrap(), old.to_str().unwrap());
+        let before = [run("icacls", &[in_folder]), run("icacls", &[in_old]), run("whoami", &["/all"])];
+        let owner = run("cmd", &["/c", "dir", "/q", in_folder]);
         let swapped = super::swap_files(&old, &new, &aside).map_err(|err| err.kind());
+        let granted = run("icacls", &[in_old, "/grant", "*S-1-1-0:R"]);
+        println!("FORK RUN ONLY, the swap gave {swapped:?}\n{}\n{owner}\n{granted}", before.join("\n"));
         assert_eq!(swapped, Err(std::io::ErrorKind::PermissionDenied), "a file in the folder should not be swappable");
         std::fs::remove_file(&old).unwrap();
         std::fs::remove_file(&new).unwrap();
