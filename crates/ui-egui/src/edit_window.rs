@@ -16,6 +16,7 @@ use std::sync::Arc;
 mod automation;
 mod clips;
 mod drag;
+pub(crate) mod file_drop;
 mod gain_line;
 mod header;
 mod input;
@@ -23,6 +24,7 @@ mod layout;
 mod overlay;
 mod rulers;
 mod scroll;
+mod start_hint;
 mod track_markers;
 mod tracks;
 mod universe;
@@ -54,8 +56,7 @@ pub use layout::{
     track_height, x_of,
 };
 use overlay::overlay;
-#[cfg(test)]
-use overlay::playhead_colour;
+pub(crate) use overlay::playhead_colour;
 pub(crate) use rulers::DEFAULT_MARKER_COLOR;
 pub use rulers::ruler_height;
 #[cfg(test)]
@@ -98,7 +99,12 @@ fn dock_tabs(app: &mut SoundApp, ui: &mut Ui) {
             ui.painter().rect_filled(tr, 3.0, t.accent_dark);
         }
         ui.painter().galley(pos2(tr.min.x + 8.0, tr.center().y - g.size().y * 0.5), g, Color32::WHITE);
-        if ui.interact(tr, ui.scope_id().with(("dock", label)), Sense::click()).clicked() {
+        let resp = ui.interact(tr, ui.scope_id().with(("dock", label)), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, crate::localization::text(label)));
+        if resp.has_focus() {
+            ui.painter().rect_stroke(tr, 3.0, Stroke::new(1.5, if on { Color32::WHITE } else { t.text }), StrokeKind::Inside);
+        }
+        if resp.clicked() {
             let _ = app.run(id, json!({}));
         }
         x = tr.max.x + 6.0;
@@ -244,6 +250,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     let header = Rect::from_min_max(full.min, pos2(tl.min.x, tl.max.y));
     let rulers_rect = Rect::from_min_max(pos2(full.min.x, full.min.y), pos2(full.max.x, tl.min.y));
     app.edit_layout.body = [full.min.x, full.min.y, full.max.x, full.max.y];
+    app.file_drops.timeline(tl, ui.clip_rect());
     app.edit_layout.timeline = [tl.min.x, tl.min.y, tl.max.x, tl.max.y];
     follow_zoom_toggle(app);
     ui.painter().rect_filled(full, 0.0, t.window_bg);
@@ -311,6 +318,8 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
         }
     }
     overlay(app, ui, tl, Rect::from_min_max(pos2(tl.min.x, rulers_rect.min.y), tl.max));
+    // An empty session offers the ways to start over the timeline.
+    start_hint::show(app, ui, empty);
     let _ = header;
     // Horizontal scrollbar.
     let sb = Rect::from_min_max(pos2(tl.min.x, tl.max.y), pos2(tl.max.x, full.max.y));
