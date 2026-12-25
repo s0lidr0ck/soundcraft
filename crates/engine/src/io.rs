@@ -3943,6 +3943,9 @@ pub(crate) mod access_for_tests {
             icacls(&folder, &["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)M"), "*S-1-3-4:(OI)(CI)M"]),
             "icacls could not set the access list"
         );
+        // On some machines a new folder has entries of its own for the administrators and the system, and they let an
+        // administrator change the list all the same.
+        assert!(icacls(&folder, &["/remove:g", "*S-1-5-32-544", "*S-1-5-18"]), "icacls could not take the administrators out");
         // Tried the way a save does it, which is what the tests need: another program may be let through where the
         // swap isn't.
         let [old, new, aside] = ["old", "new", "aside"].map(|name| folder.join(name));
