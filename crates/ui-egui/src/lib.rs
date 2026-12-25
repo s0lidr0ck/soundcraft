@@ -433,6 +433,8 @@ pub(crate) struct WritePass {
     /// What the pass held for a send that another send took the slot of, by track, slot and the generation the send
     /// had: Undo can bring that send back, and the pass then goes on with it.
     pub(crate) parked: std::collections::HashMap<(TrackId, usize, u64), SendPass>,
+    /// Lanes touched only because a held control of their group carried them along: Undo of the ride ends it for them.
+    pub(crate) carried: HashSet<(TrackId, String)>,
     /// The pass has written a point: the pass and what is dragged during it stay one undo step
     /// until Stop, through rounds where nothing is touched.
     pub(crate) wrote: bool,
@@ -446,6 +448,7 @@ pub(crate) struct SendPass {
     pub(crate) began: Option<soundcraft_time::Samples>,
     pub(crate) returning: Vec<(soundcraft_model::AutomationLane, soundcraft_time::Samples)>,
     pub(crate) touched: bool,
+    pub(crate) carried: bool,
 }
 
 impl SendPass {

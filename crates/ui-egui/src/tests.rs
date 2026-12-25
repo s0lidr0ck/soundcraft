@@ -4969,3 +4969,123 @@ fn undo_of_a_stopped_group_move_gives_the_members_back_to_their_curves() {
         assert_eq!(app.engine.session().track(snare).unwrap().lane(&lane).unwrap().points.len(), 1, "{param}: nothing is written while stopped");
     }
 }
+
+/// Undo while a grouped fader or a linked send is still held gives the other members back to their curves, not to the
+/// level stored under them, and the next move takes them on from there.
+#[test]
+fn undo_during_a_held_group_ride_returns_the_members_to_their_curves() {
+    use soundcraft_model::AutoParam;
+    for (mode, send, let_go_first) in [
+        ("touch", false, false),
+        ("latch", false, false),
+        ("latch", false, true),
+        ("touch", true, false),
+        ("latch", true, false),
+        ("latch", true, true),
+    ] {
+        let (param, lane) = if send { ("send_f_level", AutoParam::SendLevel(5)) } else { ("volume", AutoParam::Volume) };
+        let (mut app, kick, sec) = kick_ride(mode);
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.run("mix.new_bus", json!({"name": "Ride"})).unwrap();
+        for t in [kick, snare] {
+            app.run("mix.send", json!({"track": t.0, "slot": 5, "bus": "Ride", "level_db": 3.0})).unwrap();
+            app.run("mix.volume", json!({"tracks": [t.0], "db": 3.0})).unwrap();
+            app.run("automation.clear", json!({"track": t.0, "param": param})).unwrap();
+            app.run("automation.set_point", json!({"track": t.0, "param": param, "at": 0, "value": -20.0})).unwrap();
+            app.run("mix.automation_mode", json!({"tracks": [t.0], "mode": mode})).unwrap();
+        }
+        app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": [param]})).unwrap();
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 20);
+        app.pointer_down = true;
+        let ride = |app: &mut SoundApp, db| {
+            if send {
+                crate::mix_window::move_send_fader(app, kick, 5, db);
+            } else {
+                crate::mix_window::move_track_fader(app, kick, -20.0, db);
+            }
+        };
+        let curve = |app: &SoundApp| app.engine.session().track(snare).unwrap().lane(&lane).unwrap().clone();
+        let case = format!("{mode} {param}, let go first: {let_go_first}");
+        let before = curve(&app);
+        ride(&mut app, -25.0);
+        play_frames(&mut app, 10);
+        assert_ne!(curve(&app), before, "{case}: ridden");
+        if let_go_first {
+            let_go(&mut app);
+        }
+        app.run("edit.undo", json!({})).unwrap();
+        play_frames(&mut app, 10);
+        assert_eq!(curve(&app), before, "{case}: nothing is written after Undo");
+        // Undone once more right after a move, before anything of it is written.
+        let stored = |app: &SoundApp| {
+            let mixer = &app.engine.session().track(snare).unwrap().mixer;
+            if send { mixer.sends[5].as_ref().unwrap().level_db } else { mixer.volume_db }
+        };
+        app.pointer_down = true;
+        ride(&mut app, -25.0);
+        app.run("edit.undo", json!({})).unwrap();
+        play_frames(&mut app, 10);
+        assert_eq!(curve(&app), before, "{case}: nor after Undo of a move alone");
+        ride(&mut app, -26.0);
+        let moved = stored(&app);
+        play_frames(&mut app, 10);
+        let ridden = app.engine.transport.position - sec / 10;
+        let_go(&mut app);
+        play_frames(&mut app, 20);
+        let stop = stop_pass(&mut app);
+        let plays = curve(&app);
+        assert!(moved < -20.0 && (plays.value_at(ridden, 0.0) - moved).abs() < 0.5, "{case}: the next move rides on from the curve: {moved}");
+        for at in [sec, stop + sec] {
+            assert!((plays.value_at(at, 0.0) - -20.0).abs() < 0.5, "{case}: the curve around the ride stays: {}", plays.value_at(at, 0.0));
+        }
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(curve(&app), before, "{case}: Undo after Stop");
+        app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(curve(&app), plays, "{case}: and Redo");
+    }
+}
+
+/// An Undo that leaves the start of the ride in the song goes on with it, so letting go still returns to the old curve.
+/// Undo of the whole ride and Redo of it write nothing for the member, also with the fader held.
+#[test]
+fn undo_during_a_held_group_ride_ends_only_a_ride_it_takes_back() {
+    let volume = soundcraft_model::AutoParam::Volume;
+    let (mut app, kick, sec) = kick_ride("read"); // the held fader itself writes nothing, which keeps Redo
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    app.run("automation.clear", json!({"track": "Snare", "param": "volume"})).unwrap();
+    app.run("mix.volume", json!({"tracks": ["Snare"], "db": 3.0})).unwrap();
+    app.run("automation.set_point", json!({"track": "Snare", "at": 0, "value": -20.0})).unwrap();
+    app.run("mix.automation_mode", json!({"tracks": ["Snare"], "mode": "touch"})).unwrap();
+    app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["volume"]})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 20);
+    let curve = |app: &SoundApp| app.engine.session().track(snare).unwrap().lane(&volume).unwrap().clone();
+    let before = curve(&app);
+    app.pointer_down = true;
+    crate::mix_window::move_track_fader(&mut app, kick, -10.0, -15.0);
+    play_frames(&mut app, 10);
+    let ridden = curve(&app);
+    for (command, expected) in [("edit.undo", &before), ("edit.redo", &ridden)] {
+        app.run(command, json!({})).unwrap();
+        play_frames(&mut app, 10);
+        assert_eq!(&curve(&app), expected, "{command}");
+    }
+    app.run("edit.undo", json!({})).unwrap();
+
+    crate::mix_window::move_track_fader(&mut app, kick, -10.0, -15.0);
+    play_frames(&mut app, 10);
+    let level = app.engine.session().track(snare).unwrap().mixer.volume_db;
+    app.run("mix.mute", json!({"tracks": ["Bass"]})).unwrap();
+    play_frames(&mut app, 10);
+    app.run("edit.undo", json!({})).unwrap();
+    play_frames(&mut app, 10);
+    let at = app.engine.transport.position - sec / 10;
+    let_go(&mut app);
+    play_frames(&mut app, 20);
+    let stop = stop_pass(&mut app);
+    assert!((curve(&app).value_at(at, 0.0) - level).abs() < 0.5, "the ride goes on: {}, not {level}", curve(&app).value_at(at, 0.0));
+    assert!((curve(&app).value_at(stop, 0.0) - -20.0).abs() < 0.5, "and ends on the old curve: {}", curve(&app).value_at(stop, 0.0));
+}
