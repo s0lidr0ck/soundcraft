@@ -2,7 +2,7 @@
 //! point. By keyboard, the arrows move egui's focus across strings and frets and Enter writes the
 //! focused fret, which is announced; a click on a fret writes it too. Notes already in the clip are
 //! marked on the neck, and a narrow panel scrolls the neck to the focused fret.
-use egui::accesskit::{Live, Role};
+use egui::accesskit::{Live, Role, Toggled};
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::{
     Harness,
@@ -419,4 +419,48 @@ fn a_short_editor_scrolls_the_body_up_to_a_fret_focused_above_it() {
         "and the body scrolls it back into view: {after:?}, body from {} in {editor:?}",
         body_top(&h)
     );
+}
+
+/// The three views are of one clip: a note written on the neck is a step of the Step Sequencer and a
+/// note of the piano roll, and one taken out in the Step Sequencer is gone from the other two.
+#[test]
+fn the_piano_roll_the_step_sequencer_and_the_fretboard_show_and_edit_the_same_notes() {
+    fn show(h: &mut Harness<'_, SoundApp>, view: &str) {
+        h.get_by_role_and_label(Role::RadioButton, view).click();
+        h.run_steps(3);
+    }
+    // Middle C is C4 on the neck and C3 in the other two views, so the names differ by an octave.
+    let name = soundcraft_midi::note_name(fret_pitch(4, 2).unwrap());
+    let roll = |h: &Harness<'_, SoundApp>| {
+        h.query_all_by_role(Role::ListBoxOption)
+            .filter_map(|n| n.accesskit_node().label())
+            .filter(|l| l.contains("velocity") && l.starts_with(&name))
+            .count()
+    };
+    let on = |h: &Harness<'_, SoundApp>| {
+        h.query_all_by_role(Role::Cell)
+            .filter(|n| n.accesskit_node().toggled() == Some(Toggled::True))
+            .filter_map(|n| n.accesskit_node().label())
+            .collect::<Vec<_>>()
+    };
+    let (mut h, clip) = harness();
+    fret_button(&h, 4, 2).click();
+    h.run_steps(3);
+    assert!(written(&h, 4, 2));
+
+    show(&mut h, "Piano roll");
+    assert_eq!(roll(&h), 1);
+    show(&mut h, "Step Sequencer");
+    let cells = on(&h);
+    assert!(cells.len() == 1 && cells[0].contains(&name) && cells[0].ends_with("step 1"), "{cells:?}");
+
+    h.get_by_role_and_label(Role::Cell, &cells[0]).scroll_to_me();
+    h.run_steps(10);
+    h.get_by_role_and_label(Role::Cell, &cells[0]).click();
+    h.run_steps(3);
+    assert!(pitches(&h, clip).is_empty());
+    show(&mut h, "Piano roll");
+    assert_eq!(roll(&h), 0);
+    show(&mut h, "Fretboard");
+    assert!(!written(&h, 4, 2));
 }
