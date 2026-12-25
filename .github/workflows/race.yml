@@ -1,0 +1,68 @@
+name: Stream race on a Mac
+# One test of soundcraft-mix, many times: the fix with 32 tries, and the same with 8.
+on:
+  push:
+    branches: [test/stream-race-32]
+permissions:
+  contents: read
+concurrency:
+  group: stream-race-32
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+jobs:
+  race:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: race
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: s0lidr0ck/soundcraft
+          ref: 3c0fc2bd61f58b1f69f4a852718b2b234f7388b8
+          persist-credentials: false
+          path: src
+      - name: Build both
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          uname -m; sysctl -n hw.ncpu machdep.cpu.brand_string; rustc -V
+          cd src
+          for v in tries-32 tries-8; do
+            git checkout -q -- .
+            sed -i '' "s/^const VIEW_TRIES: usize = 32;/const VIEW_TRIES: usize = ${v#tries-};/" crates/mix/src/stream.rs
+            grep -n "^const VIEW_TRIES: usize = ${v#tries-};" crates/mix/src/stream.rs
+            touch crates/mix/src/stream.rs
+            cargo test -p soundcraft-mix --lib --no-run --message-format=json >"../$v.json"
+            exe="$(jq -r 'select(.executable != null and .target.name == "soundcraft_mix") | .executable' "../$v.json" | tail -1)"
+            [ -x "$exe" ]
+            cp "$exe" "../$v.bin"
+          done
+          cd ..; shasum -a 256 *.bin
+      - name: Run each 2,000 times
+        run: |
+          set -uo pipefail
+          t=stream::tests::a_reader_racing_publications_always_finds_a_cached_block
+          root="$PWD"; cd src/crates/mix
+          for v in tries-32 tries-8; do echo 0 >"$root/$v.failed"; : >"$root/$v.log"; done
+          # In turns of 200, so both meet the same machine.
+          for round in 1 2 3 4 5 6 7 8 9 10; do
+            for v in tries-32 tries-8; do
+              n="$(cat "$root/$v.failed")"
+              for _ in $(seq 200); do
+                "$root/$v.bin" --exact "$t" >"$root/one.log" 2>&1 || { n=$((n + 1)); grep -E 'left:|raced' "$root/one.log" >>"$root/$v.log"; }
+                grep -qE '1 passed|1 failed' "$root/one.log" || { echo "the test did not run"; cat "$root/one.log"; exit 1; }
+              done
+              echo "$n" >"$root/$v.failed"
+              echo "$(date +%T) after $((round * 200)) runs: $v failed $n"
+            done
+          done
+          for v in tries-32 tries-8; do echo "RESULT $v: $(cat "$root/$v.failed") of 2000 failed"; head -40 "$root/$v.log"; done
