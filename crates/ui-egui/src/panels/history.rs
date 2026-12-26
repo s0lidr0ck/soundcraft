@@ -73,7 +73,11 @@ pub(crate) fn undo_history(app: &mut SoundApp, ui: &mut Ui) {
         ui.add(egui::Label::new(line));
     }
     if let Some(i) = picked {
-        let undos = n.saturating_sub(i + 1);
+        // An edit in a plugin's window that was still waiting is a step of its own, above the ones shown. A full history
+        // must not drop its oldest step for it, or `i` would be another step. The next frame trims it.
+        let limit = std::mem::replace(&mut app.engine.history_limit, usize::MAX);
+        app.take_waiting_edits();
+        let undos = app.engine.undo_history().len().saturating_sub(i + 1);
         // Going back to a step leaves out what waits to come after it.
         if undos > 0 {
             app.drop_waiting_picks();
@@ -81,5 +85,6 @@ pub(crate) fn undo_history(app: &mut SoundApp, ui: &mut Ui) {
         for _ in 0..undos {
             let _ = app.run("edit.undo", json!({}));
         }
+        app.engine.history_limit = limit;
     }
 }
