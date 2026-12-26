@@ -296,6 +296,8 @@ pub(crate) struct AudioState {
     /// lets them be published (see [`super::latency::HeardStamps::record_beside`]).
     pending_beside: Option<super::latency::Beside>,
     input: Option<Arc<record::InputRing>>,
+    /// `input` is captured on the interface the output opened on, as [`Cmd::Input`] said.
+    one_interface: bool,
     /// The monitor input went unread (stopped, nothing monitored) since it was last read: what it
     /// holds may be older than the device period, so the first callback that reads it again keeps
     /// only the newest input ([`record::InputRing::keep_latest`]).
@@ -474,6 +476,7 @@ impl AudioState {
             record_after: None,
             pending_beside: None,
             input: None,
+            one_interface: false,
             input_unread: false,
             recording: false,
             punch: None,
@@ -517,9 +520,10 @@ impl AudioState {
             let Ok(c) = self.rx.try_recv() else { break };
             answered += u64::from(matches!(c, Cmd::Play { .. } | Cmd::Stop | Cmd::Locate(_)));
             match c {
-                Cmd::Input(r) => {
+                Cmd::Input(r, direct) => {
                     r.swap_block(&mut self.mix.input);
                     self.input = Some(r);
+                    self.one_interface = direct;
                 }
                 Cmd::Midi(f) => {
                     self.mix.midi_ports = Some(Arc::clone(f.ports()));
@@ -1250,6 +1254,7 @@ impl AudioState {
         self.due_midi(n);
         self.mix.monitor_only = !self.playing;
         self.mix.recording = self.recording;
+        self.mix.direct_monitor_available = self.one_interface && self.shared.one_device.load(Ordering::Relaxed);
         self.mix.punch = self.punch;
         self.mix.render(&self.session, self.next, n, &mut self.pending);
         // The block played the auditions.
@@ -2100,13 +2105,13 @@ impl Side {
         self.feeds.retain(|f| Arc::strong_count(f) != 1);
     }
 
-    pub(crate) fn send_input(&mut self, tx: &Sender<Cmd>, ring: Arc<record::InputRing>) {
+    pub(crate) fn send_input(&mut self, tx: &Sender<Cmd>, ring: Arc<record::InputRing>, direct: bool) {
         self.seal_publication();
         ring.prepare_block();
         if !self.inputs.iter().any(|r| Arc::ptr_eq(r, &ring)) {
             self.inputs.push(Arc::clone(&ring));
         }
-        let _ = tx.send(Cmd::Input(ring));
+        let _ = tx.send(Cmd::Input(ring, direct));
     }
 
     pub(crate) fn send_midi(&mut self, tx: &Sender<Cmd>, feed: Arc<midi::MidiFeed>) {
