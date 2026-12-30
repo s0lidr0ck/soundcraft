@@ -79,6 +79,8 @@ impl SoundApp {
         let edits = matches!(id, "edit.undo" | "edit.redo") || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable);
         if replacing || edits || ["session.save", "file.bounce", "file.export", "edit.copy"].iter().any(|p| id.starts_with(p)) {
             self.settle_take_tail();
+            // A long take the tail left is finished on a thread: it is waited for too.
+            self.finish_waiting_pass();
         }
     }
 
@@ -630,6 +632,7 @@ impl SoundApp {
         if !releasing_audition && let Some(result) = bounce::publication_command(self, id) {
             return result;
         }
+        self.finish_waiting_pass_for(id);
         self.finish_picks_for(id)?;
         // A command that names a plugin needs to know it, and answers with how it went: it waits for the plugin's try. The
         // window's own picks come here only after it (`pick_tried`).
@@ -654,6 +657,7 @@ impl SoundApp {
         }
         if crate::export::is_detached(id) {
             self.settle_take_tail();
+            self.finish_waiting_pass();
             return self.run_detached_export(id, &params);
         }
         self.count_device_inputs(id, &params);
