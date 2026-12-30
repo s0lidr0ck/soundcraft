@@ -606,6 +606,58 @@ fn a_midi_clip_put_in_a_slower_part_in_shuffle_mode_keeps_its_notes_and_covers_n
     }
 }
 
+/// In Shuffle mode the automation goes with the notes too, and the clip that gets pushed along keeps its own, also when the
+/// clip in front of it got shorter.
+#[test]
+fn automation_stays_with_the_notes_and_off_the_next_clip_in_shuffle_mode() {
+    let volume = |e: &Engine, at: i64| {
+        let track = e.session().track_by_name("Keys").unwrap();
+        track.automation.iter().find(|l| l.param == AutoParam::Volume).unwrap().value_at(at, 0.0)
+    };
+    for how in ["move", "copy", "paste"] {
+        for (bpm, ticks) in [(60, false), (60, true), (240, false), (240, true)] {
+            let (mut e, [_, second]) = two_bars(ticks);
+            e.execute("event.tempo", &json!({"bpm": bpm, "at": SLOW})).unwrap();
+            for start in [SLOW, SLOW + 4 * SECOND] {
+                e.execute("midi.new_clip", &json!({"track": "Keys", "start": start, "length": 4 * SECOND})).unwrap();
+            }
+            e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+            let next = clips(&e, SLOW + 4 * SECOND)[0].clone();
+            let beat = SECOND / 2;
+            for n in 0..4 {
+                for at in [2 * SECOND + n * beat, 2 * SECOND + (n + 1) * beat - 1] {
+                    e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": -3 * (n + 1)})).unwrap();
+                }
+            }
+            for (at, db) in [(0, -20.0), (SECOND, -30.0), (4 * SECOND - 1, -24.0)] {
+                e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": next.start + at, "value": db})).unwrap();
+            }
+            e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+            if how == "paste" {
+                e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": 2 * SECOND, "end": 4 * SECOND})).unwrap();
+                e.execute("edit.paste", &json!({"tracks": ["Keys"], "at": next.start})).unwrap();
+            } else {
+                e.execute("edit.move_clips", &json!({"clips": [second], "to": next.start, "copy": how == "copy"})).unwrap();
+            }
+            let all = clips(&e, 0);
+            let at = all.iter().position(|c| c.id == next.id).unwrap();
+            let (put, pushed) = (&all[at - 1], &all[at]);
+            for n in 0..4 {
+                let middle = put.start + (2 * n + 1) * put.length / 8;
+                assert!(
+                    (volume(&e, middle) - -3.0 * (n + 1) as f32).abs() < 0.1,
+                    "{how} to {bpm}, ticks: {ticks}: note {n} at {}",
+                    volume(&e, middle)
+                );
+            }
+            for (from, db) in [(0, -20.0), (SECOND, -30.0), (4 * SECOND - 1, -24.0)] {
+                let now = volume(&e, pushed.start + from);
+                assert!((now - db).abs() < 0.1, "{how} to {bpm}, ticks: {ticks}: {now} was {db}");
+            }
+        }
+    }
+}
+
 /// Its copies are a bar each, so at the slower tempo they are longer than the clip they came from. Unloop still takes all
 /// of them away, and the last one that was cut short.
 #[test]
