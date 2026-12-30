@@ -866,6 +866,9 @@ pub struct Engine {
     /// What plugins were doing when an earlier run ended without quitting (`plugins.last_crash`). The desktop
     /// app fills it at launch.
     pub plugin_crashes: Vec<soundcraft_dsp::plugin_activity::Note>,
+    /// The session that was playing through installed plugins when an earlier run ended without quitting, for
+    /// `plugins.last_crash`. The desktop app fills it at launch.
+    pub crashed_playing: Option<String>,
     doc: Arc<Session>,
     undo: Vec<HistoryEntry>,
     /// How many undo steps were ever made.
@@ -1185,6 +1188,7 @@ impl Engine {
             defer_catalog: false,
             src_quality: SrcQuality::default(),
             plugin_crashes: Vec::new(),
+            crashed_playing: None,
             saved: Arc::clone(&doc),
             protect_recovered_streams: false,
             recovered: None,
@@ -1731,6 +1735,15 @@ impl Engine {
     pub fn switched_off_plugins(&self) -> Vec<String> {
         let names: std::collections::BTreeSet<String> = cmd::clap::held_by_track(&self.doc).into_iter().map(|(_, name)| name).collect();
         names.into_iter().collect()
+    }
+
+    /// Whether audio would run through an installed plugin of the session now: one that isn't inactive or kept
+    /// switched off. A plugin that isn't installed counts too, nothing is loaded to find out.
+    pub fn plays_installed_plugins(&self) -> bool {
+        self.doc.tracks.iter().filter(|t| !t.inactive).any(|t| {
+            let mut plugins = t.instrument.iter().chain(t.mixer.inserts.iter().flatten().filter(|i| i.active));
+            plugins.any(|i| soundcraft_mix::is_third_party(&i.plugin) && cmd::clap::held_name(&i.plugin).is_none())
+        })
     }
 
     /// Those of [`Engine::switched_off_plugins`] on one track, and whether each is its instrument. None for a track
