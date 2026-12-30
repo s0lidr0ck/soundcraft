@@ -95,12 +95,12 @@ fn track_new_makes_a_basic_folder_that_leaves_the_mix_alone() {
     for params in [json!({"kind": "basic_folder", "name": "Drums"}), json!({"rows": [{"kind": "basic_folder", "name": "Drums"}]})] {
         let mut e = Engine::default();
         let kick = dc_track(e.session_mut(), "Kick", 0.25);
-        let (alone, buses) = (peak(e.session()), e.session().buses.len());
+        let (alone, buses) = (peak(e.session()), e.session().busses.len());
         let made = e.execute("track.new", &params).unwrap();
         let drums = TrackId(made["tracks"][0].as_u64().unwrap());
         let folder = e.session().track(drums).unwrap();
         assert_eq!((folder.kind, folder.name.as_str(), &folder.mixer.input), (TrackKind::BasicFolder, "Drums", &Route::None), "{params}");
-        assert_eq!(e.session().buses.len(), buses, "{params}: no bus");
+        assert_eq!(e.session().busses.len(), buses, "{params}: no bus");
 
         e.execute("track.move_to_folder", &json!({"folder": drums.0, "tracks": [kick.0]})).unwrap();
         let member = e.session().track(kick).unwrap();
