@@ -416,6 +416,15 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
             let y = r.min.y + 12.5 + i as f32 * 12.0;
             ui.painter().text(pos2(r.min.x + 219.0, y), Align2::RIGHT_CENTER, crate::localization::text(label), regular(11.0), t.counter_label);
             paint_numerals(ui.painter(), pos2(r.max.x - 8.0, y), val, 10.5, t.counter_text);
+            // Start and End can be typed in: a click opens the field.
+            if let Some(field) = [crate::dialogs::CounterField::SelectionStart, crate::dialogs::CounterField::SelectionEnd].get(i) {
+                let row = Rect::from_min_max(pos2(r.min.x + 222.0, y - 6.0), pos2(r.max.x - 4.0, y + 6.0));
+                let resp = ui.interact(row, ui.scope_id().with(("selection_counter", i)), Sense::click());
+                show_focus(ui.painter(), row, &resp);
+                if resp.clicked() {
+                    field.open(app);
+                }
+            }
         }
         // Sub counter row.
         let y = r.max.y - 12.0;
@@ -480,6 +489,9 @@ fn solo_key_cue(r: Rect, lit: bool) -> Option<Rect> {
 /// `view.sub_counter`) with it.
 fn format_menu(app: &mut SoundApp, resp: &egui::Response, current: TimeFormat, command: &str) {
     egui::Popup::menu(resp).show(|ui| {
+        if command == "view.main_counter" && ui.button(crate::localization::text("Enter position…")).clicked() {
+            crate::dialogs::CounterField::Position.open(app);
+        }
         for f in TimeFormat::ALL {
             if ui.selectable_label(current == f, crate::localization::text(f.label())).clicked() {
                 let _ = app.run(command, json!({"format": f.id()}));

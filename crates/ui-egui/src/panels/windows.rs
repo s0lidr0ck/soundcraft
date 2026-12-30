@@ -1400,13 +1400,20 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
         if cfg!(not(target_arch = "wasm32")) {
             disk_cache_row(app, ui);
         }
-        if ui.button(crate::localization::text("Reconnect audio device")).clicked() {
+        if ui
+            .add_enabled(app.timing_reconnect_allowed(), egui::Button::new(crate::localization::text("Reconnect audio device")))
+            .on_disabled_hover_text(crate::localization::text("Stop playback or recording before reconnecting this output."))
+            .clicked()
+        {
             app.reconnect_audio();
         }
         ui.separator();
         let midi = ui.scope(|ui| midi_inputs(app, ui)).response;
         if scroll_target == Some(crate::PlaybackEngineSection::MidiInputs) {
             ui.scroll_to_rect(midi.rect, Some(egui::Align::Min));
+        }
+        if ui.button(crate::localization::text("Synchronization")).clicked() {
+            app.dialogs.open_for_command(&app.engine, "setup.peripherals");
         }
     });
     if refresh {

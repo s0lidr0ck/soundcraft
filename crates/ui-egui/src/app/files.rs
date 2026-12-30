@@ -6,6 +6,11 @@ impl SoundApp {
     /// as bytes). Screenshot requests admitted for the old document must never receive the new
     /// one's pixels, so every replacement path bumps the epoch.
     pub(crate) fn document_replaced(&mut self) {
+        if self.engine.has_conflicting_timecode_offsets() {
+            self.ui.status =
+                crate::localization::text("The session has conflicting timecode offsets. Chase uses the External Timecode Offset.").to_owned();
+        }
+        self.sync_migration_pending = true;
         self.recovery_retention = RecoveryRetention::Normal;
         self.audio_health_report = None;
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
@@ -452,6 +457,7 @@ impl SoundApp {
                     self.release_autosave(true);
                 }
                 self.document_replaced();
+                let offset_warning = self.engine.has_conflicting_timecode_offsets().then(|| self.ui.status.clone());
                 if by_command {
                     self.recovery_retention = RecoveryRetention::UnsavedCommand;
                 }
@@ -512,6 +518,9 @@ impl SoundApp {
                 // The take of the session left behind won't be placed, and the user is told so too.
                 if let Some(note) = take_note {
                     status = format!("{status} {note}");
+                }
+                if let Some(warning) = offset_warning {
+                    status = format!("{status} {warning}");
                 }
                 self.ui.say(status);
                 Ok(answer)

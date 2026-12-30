@@ -13,6 +13,8 @@ mod control;
 mod files;
 mod input;
 mod midi;
+mod mtc;
+mod mtc_output;
 pub(crate) use midi::RetroBuffer;
 mod playback;
 pub(crate) mod plugin_watch;
@@ -45,6 +47,11 @@ impl SoundApp {
             engine.defer_catalog = true;
             engine
         };
+        let mut ui = UiState::default();
+        if engine.has_conflicting_timecode_offsets() {
+            ui.status =
+                crate::localization::text("The session has conflicting timecode offsets. Chase uses the External Timecode Offset.").to_owned();
+        }
         let mut app = SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
@@ -91,8 +98,14 @@ impl SoundApp {
             audio_problem: None,
             presses_after_panels: Vec::new(),
             before_first_frame: true,
+            unavailable_output: None,
             signal: Default::default(),
             midi_inputs: None,
+            mtc_online: false,
+            mtc_chasing: false,
+            mtc_status: "Offline",
+            mtc_warning: None,
+            applied_mtc_output: None,
             midi_scan_at: 0.0,
             midi_output_ports: None,
             midi_output_scan_at: 0.0,
@@ -117,7 +130,7 @@ impl SoundApp {
             take_notice: None,
             take_just_ended: false,
             take_unsaved: false,
-            ui: UiState::default(),
+            ui,
             playback_engine_section: super::PlaybackEngineSection::default(),
             playback_engine_section_request: None,
             document_command_status: None,
@@ -225,6 +238,8 @@ impl SoundApp {
             held_auditions: Vec::new(),
             shown_plugin_windows: Vec::new(),
             last_gen_count: 0,
+            applied_midi_sync: None,
+            sync_migration_pending: true,
             fonts_ready: false,
             fonts_installed: false,
             system_fonts: true,
@@ -346,8 +361,12 @@ impl SoundApp {
             player.set_auditions(self.engine.auditions());
             self.last_audition_rev = self.engine.auditions_rev();
             self.player = Some(player);
-            // The new player's MIDI output starts with no ports.
+            // The new player's MIDI, timecode and Beat Clock outputs start with no ports.
             self.applied_midi_output = None;
+            self.applied_mtc_output = None;
+            self.service_mtc_output();
+            self.applied_midi_sync = None;
+            self.service_midi_sync();
         }
     }
 
@@ -525,11 +544,15 @@ impl SoundApp {
         if let Some(left) = self.poll_take_tail() {
             ctx.request_repaint_after(left);
         }
+        self.migrate_midi_sync();
+        self.service_midi_sync();
         self.watch_output();
         self.watch_input();
         self.watch_signal();
         // Stop the old playback before sending a replacement session to the audio thread.
+        self.service_mtc_chase();
         self.handle_transport(dt);
+        self.service_mtc_output();
         // A Stop just handled can have started a punch's tail: its frame is asked for now, or an
         // idle or hidden window would finish the take only at the next idle tick, up to a second on.
         if let Some(left) = self.poll_take_tail() {
@@ -561,6 +584,17 @@ impl SoundApp {
         self.write_automation();
         self.autosave();
         self.service_midi(self.uptime);
+        if self.mtc_online
+            && let Some(inputs) = &self.midi_inputs
+        {
+            inputs.feed().set_mtc_wakeup(|| {
+                let ctx = ctx.clone();
+                Box::new(move || ctx.request_repaint())
+            });
+            if self.mtc_chasing {
+                ctx.request_repaint_after(std::time::Duration::from_millis(300));
+            }
+        }
         self.service_midi_output(self.uptime);
         self.update_midi_preview();
         // Not while the output device's answer is outstanding: the input opens on this thread,
@@ -748,6 +782,7 @@ impl SoundApp {
         }
         // Here and not in the Edit window, which isn't drawn while the Mix window is shown.
         crate::waveform::sweep(&ctx);
+        self.show_output_warning(ui);
         // With the Mix window in its own native window, the main window keeps Edit.
         if !self.ui.mix_separate && self.ui.window != MainWindow::Edit {
             ctx.input(|i| self.edit_layout.release_presses(i));

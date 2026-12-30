@@ -261,7 +261,8 @@ pub struct UiState {
     pub media_catalog: soundcraft_engine::managed::Settings,
     /// The audio device choice (Setup › Playback Engine), kept with the preferences: per machine.
     pub audio: soundcraft_playback::AudioConfig,
-    /// The MIDI output ports' native bindings and delay compensation, kept per machine.
+    /// The MIDI output ports' native bindings, the MIDI Beat Clock routing and the delay
+    /// compensation choices, kept per machine.
     pub midi_sync: midi_sync::MidiSync,
     /// Record offset in session samples (Setup › Playback Engine): added to where every audio take
     /// is placed, for a driver whose reported latency is off. Positive places takes later.
@@ -323,6 +324,9 @@ pub struct UiState {
     pub ui_scale: f32,
     /// MIDI input ports switched off in Setup, by name (all others are used).
     pub midi_inputs_off: Vec<String>,
+    pub gen_mtc: bool,
+    pub mtc_input_port: Option<String>,
+    pub mtc_output_port: Option<String>,
     /// Preferences › Processing › Sample Rate Conversion Quality, by id (`ui.src_quality`): how
     /// audio imported or recorded at another rate is converted to the session's.
     pub src_quality: String,
@@ -475,6 +479,9 @@ impl Default for UiState {
             window_maximized: false,
             ui_scale: 1.0,
             midi_inputs_off: Vec::new(),
+            gen_mtc: false,
+            mtc_input_port: None,
+            mtc_output_port: None,
             src_quality: soundcraft_dsp::offline::SrcQuality::default().id().into(),
         }
     }
@@ -772,6 +779,15 @@ pub(crate) struct DeferredOpen {
     generation: u64,
 }
 
+struct UnavailableOutput {
+    name: String,
+    system: Option<String>,
+    // A stalled callback may resume. A stream explicitly invalidated by CPAL must be reopened.
+    stalled_at_report: Option<u64>,
+    // Dismiss our idle warning on recovery only if it still occupies the status line.
+    idle_status: Option<String>,
+}
+
 /// What a test puts in place of making the audio input ready for a record pass.
 #[cfg(test)]
 type ArmInTest = Box<dyn FnOnce() -> Result<Vec<soundcraft_engine::io::Take>, String>>;
@@ -938,10 +954,16 @@ pub struct SoundApp {
     /// No frame has looked for the output device's answer yet: the status line may hold notices
     /// from before the first frame.
     before_first_frame: bool,
+    unavailable_output: Option<UnavailableOutput>,
     /// What SoundCraft measured about the input's signal (see `SoundApp::watch_signal`).
     signal: app::SignalWatch,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
+    pub(crate) mtc_online: bool,
+    mtc_chasing: bool,
+    mtc_status: &'static str,
+    mtc_warning: Option<String>,
+    applied_mtc_output: Option<(Option<(String, i64)>, bool)>,
     /// When the MIDI ports were last looked for (app uptime, seconds).
     midi_scan_at: f64,
     /// The MIDI output ports tracks can play to, once listed (an error where there are none to
@@ -1222,6 +1244,10 @@ pub struct SoundApp {
     shown_plugin_windows: Vec<(TrackId, usize)>,
     /// `Engine::state_generation_count` as of the last session handed to the player.
     last_gen_count: u64,
+    /// An old project's Beat Clock routing is still to be imported (once per document).
+    sync_migration_pending: bool,
+    /// The Beat Clock routing the audio engine's MIDI output last accepted.
+    applied_midi_sync: Option<(midi_sync::MidiSync, bool)>,
     fonts_ready: bool,
     fonts_installed: bool,
     /// Whether the system fonts are loaded next to the bundled ones; set before the first frame.

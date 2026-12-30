@@ -751,16 +751,19 @@ impl SoundApp {
         if let Some(m) = &self.midi_inputs {
             m.feed().set_keyboard_open(self.ui.show_midi_keyboard);
         }
-        let Some(p) = &self.player else {
+        // Timecode is followed, and the Playback Engine window lists the inputs, without an audio device too.
+        if self.player.is_none() && !self.mtc_online && !self.ui.show_playback_engine {
             self.say_midi_news();
             return;
-        };
+        }
         match &mut self.midi_inputs {
             None => {
                 let m = MidiInputs::open(self.ui.midi_inputs_off.clone());
                 // The window may be open already: the audio thread gets a feed that says so.
                 m.feed().set_keyboard_open(self.ui.show_midi_keyboard);
-                p.set_midi(std::sync::Arc::clone(m.feed()));
+                if let Some(p) = &self.player {
+                    p.set_midi(std::sync::Arc::clone(m.feed()));
+                }
                 self.midi_inputs = Some(m);
                 self.midi_scan_at = now;
             }

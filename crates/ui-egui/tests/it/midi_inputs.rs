@@ -183,14 +183,51 @@ fn recording_harness() -> (Harness<'static, SoundApp>, u64, u64) {
     (h, synth, vox)
 }
 
+/// A take needs a running audio engine, even a MIDI-only one. No device is opened here, and
+/// until this is called the app has no engine, so an audio pass is refused on any machine.
+fn start_engine(h: &mut Harness<'_, SoundApp>) {
+    let session = h.state().engine.session_arc();
+    let states = h.state().engine.state_generations();
+    // Reconnecting an output that does not exist runs the silent clock on every host.
+    let config = soundcraft_playback::AudioConfig::default();
+    let player = soundcraft_playback::Player::reconnect_output(session, states, &config, "SoundCraft test: no audio output");
+    assert!(player.silent, "the harness must not open a host audio device");
+    player.set_midi(std::sync::Arc::clone(h.state().midi_inputs.as_ref().unwrap().feed()));
+    h.state_mut().set_player(Some(player));
+    h.run_steps(2);
+}
+
+/// Wait until the engine has confirmed the end of the last pass: a new one is refused before.
+fn engine_done(h: &Harness<'_, SoundApp>) {
+    let feed = std::sync::Arc::clone(h.state().midi_inputs.as_ref().unwrap().feed());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while feed.pass_owed() {
+        assert!(std::time::Instant::now() < deadline, "the engine never finished the pass");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 fn arm(h: &mut Harness<'_, SoundApp>, track: u64, on: bool) {
     h.state_mut().run("mix.record_arm", serde_json::json!({"tracks": [track], "value": on})).unwrap();
     h.run_steps(2);
 }
 
+/// The inputs can be open with no audio engine (timecode chase, Playback Engine). A pass then would keep nothing that is played.
+#[test]
+fn a_midi_pass_without_an_audio_engine_is_refused_with_the_reason() {
+    let (mut h, synth, _) = recording_harness();
+    arm(&mut h, synth, true);
+    h.get_by_label("transport.record").click();
+    h.run_steps(3);
+    let app = h.state();
+    assert!(!app.engine.transport.recording);
+    assert!(app.ui.status.starts_with("Cannot record MIDI"), "{}", app.ui.status);
+}
+
 #[test]
 fn a_pass_with_only_midi_tracks_starts_without_an_audio_input() {
     let (mut h, synth, _) = recording_harness();
+    start_engine(&mut h);
     arm(&mut h, synth, true);
     assert!(h.state().recorder.is_none(), "arming an instrument track does not open the audio input");
     h.get_by_label("transport.record").click();
@@ -213,6 +250,7 @@ fn a_mixed_pass_whose_audio_cannot_be_recorded_is_refused_with_the_reason() {
     assert!(status.starts_with("Cannot record: ") && status.contains("no audio input device"), "{status}");
     // Without the audio track in record, the same pass starts.
     arm(&mut h, vox, false);
+    start_engine(&mut h);
     h.get_by_label("transport.record").click();
     h.run_steps(3);
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
@@ -229,6 +267,7 @@ fn an_inactive_record_enabled_audio_track_does_not_stop_a_midi_pass() {
     h.run_steps(2);
     let s = h.state().engine.session();
     assert!(s.tracks.iter().any(|t| t.id.0 == vox && t.inactive && t.mixer.record_arm), "inactive and still record-enabled");
+    start_engine(&mut h);
     h.get_by_label("transport.record").click();
     h.run_steps(3);
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
@@ -242,6 +281,7 @@ fn an_inactive_record_enabled_audio_track_does_not_stop_a_midi_pass() {
 #[test]
 fn a_record_enabled_basic_folder_does_not_stop_a_midi_pass_after_reopening() {
     let (mut h, synth, _) = recording_harness();
+    start_engine(&mut h);
     let s = h.state_mut().engine.session_mut();
     let folder = s.add_track(soundcraft_model::TrackKind::BasicFolder, soundcraft_model::ChannelFormat::Stereo, Some("Keys Folder"));
     s.track_mut(soundcraft_model::TrackId(synth)).unwrap().folder = Some(folder);
@@ -294,6 +334,7 @@ fn a_midi_pass_does_not_start_while_the_previous_one_is_unconfirmed() {
     assert!(feed.pass_owed() && !feed.captured(pass), "the attempt did not clear the pending pass");
     // Once nothing is owed, the MIDI pass starts.
     arm(&mut h, vox, false);
+    start_engine(&mut h);
     arm(&mut h, synth, true);
     feed.forgive_passes();
     h.get_by_label("transport.record").click();
@@ -320,12 +361,14 @@ fn a_pass_with_only_a_basic_folder_record_enabled_does_not_blame_the_midi_device
 #[test]
 fn sysex_sent_after_a_pass_that_was_not_waited_for_is_not_kept() {
     let (mut h, synth, _) = recording_harness();
+    start_engine(&mut h);
     arm(&mut h, synth, true);
-    // This app has no audio engine: the pass starts, and at Stop nothing is waited for, so the
-    // feed is not told the pass ended (`end_pass`).
+    // The audio engine is gone by the time of Stop: nothing is waited for, so the feed is not
+    // told the pass ended (`end_pass`).
     h.get_by_label("transport.record").click();
     h.run_steps(3);
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
+    h.state_mut().set_player(None);
     h.state_mut().run("transport.stop", serde_json::json!({})).unwrap();
     h.run_steps(3);
     assert!(!h.state().engine.transport.recording);
@@ -458,6 +501,7 @@ fn midi_inputs_opened_with_the_window_open_play_its_keys_at_once() {
 #[test]
 fn the_midi_keyboard_window_counts_as_a_midi_source_for_recording() {
     let (mut h, synth, _) = recording_harness();
+    start_engine(&mut h);
     h.state_mut().midi_inputs.as_mut().unwrap().set_port_names(Vec::new());
     h.state_mut().midi_inputs.as_mut().unwrap().rescan();
     arm(&mut h, synth, true);
@@ -474,6 +518,7 @@ fn the_midi_keyboard_window_counts_as_a_midi_source_for_recording() {
     h.state_mut().ui.show_midi_keyboard = false;
     h.run_steps(3);
     assert!(!live(&h));
+    engine_done(&h);
     h.get_by_label("transport.record").click();
     h.run_steps(3);
     assert!(!h.state().engine.transport.recording);
@@ -593,6 +638,7 @@ fn a_held_press_after_a_quick_click_plays_again() {
 #[test]
 fn a_key_click_during_a_record_pass_does_not_step_enter() {
     let (mut h, synth, _) = recording_harness();
+    start_engine(&mut h);
     let clip = h.state_mut().run("midi.new_clip", serde_json::json!({"track": synth, "start": 0, "end": 96_000})).unwrap()["clip"].clone();
     h.state_mut().run("edit.select", serde_json::json!({"clips": [clip]})).unwrap();
     arm(&mut h, synth, true);
@@ -907,6 +953,7 @@ fn space(h: &mut Harness<'_, SoundApp>, pressed: bool) {
 #[test]
 fn space_on_a_focused_key_plays_it_while_recording() {
     let (mut h, synth, _) = recording_harness();
+    start_engine(&mut h);
     arm(&mut h, synth, true);
     h.state_mut().ui.show_midi_keyboard = true;
     h.run_steps(3);
@@ -938,6 +985,7 @@ fn space_on_a_focused_key_plays_it_while_recording() {
     h.state_mut().ui.show_midi_keyboard = true;
     h.run_steps(3);
     assert!(!button_focused(&h));
+    engine_done(&h);
     h.state_mut().run("transport.record", serde_json::json!({})).unwrap();
     h.run_steps(3);
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);

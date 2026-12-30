@@ -51,6 +51,7 @@ pub(crate) mod sampler;
 mod send_new_track;
 mod setup_more;
 mod steps;
+pub use setup_more::signed_offset;
 mod strip_silence;
 mod surround;
 mod tab;
@@ -521,10 +522,27 @@ fn samples_at_tick(s: &Session, tick: i64) -> Samples {
 
 /// A fixed sample amount with no single musical origin. Preserve its legacy input formats.
 pub(super) fn sample_amount_param(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Option<Samples>> {
+    fixed_amount(cmd, p, key)?;
+    sample_time_param(e, cmd, p, key)
+}
+
+/// Refuses a quarter-note or bar:beat `key`: its length depends on where it starts.
+fn fixed_amount(cmd: &str, p: &Value, key: &str) -> Result<()> {
     if musical_time(cmd, p, key)?.is_some() {
         return Err(bad(cmd, format!("`{key}` requires a fixed sample or time amount")));
     }
-    sample_time_param(e, cmd, p, key)
+    Ok(())
+}
+
+/// Parse a time span or absolute SMPTE label measured from midnight, independent
+/// of the session's timeline origin. Other counter formats retain their usual units.
+fn duration_param(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Option<Samples>> {
+    fixed_amount(cmd, p, key)?;
+    zero_based_param(e, cmd, p, key, e.session().frame_rate)
+}
+
+fn zero_based_param(e: &Engine, cmd: &str, p: &Value, key: &str, rate: soundcraft_time::FrameRate) -> Result<Option<Samples>> {
+    Ok(parse_position_param(e, cmd, p, key, Some(rate))?.map(|v| v.clamp(-MAX_POSITION, MAX_POSITION)))
 }
 
 fn range_length_param(e: &Engine, cmd: &str, p: &Value, start: Samples) -> Result<Option<Samples>> {
@@ -537,7 +555,7 @@ fn range_length_param(e: &Engine, cmd: &str, p: &Value, start: Samples) -> Resul
             Ok(Some(length.clamp(-MAX_POSITION, MAX_POSITION)))
         }
         Some(MusicalTime::Bar(_)) => Err(bad(cmd, "`length.bars` is a timeline position. Use `end.bars` or `length.beats`.")),
-        None => sample_time_param(e, cmd, p, "length"),
+        None => zero_based_param(e, cmd, p, "length", s.frame_rate),
     }
 }
 
@@ -546,6 +564,16 @@ fn sample_time_param(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Opti
 }
 
 pub(super) fn sample_time_param_raw(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Option<Samples>> {
+    parse_position_param(e, cmd, p, key, None)
+}
+
+fn parse_position_param(
+    e: &Engine,
+    cmd: &str,
+    p: &Value,
+    key: &str,
+    timecode_from_zero: Option<soundcraft_time::FrameRate>,
+) -> Result<Option<Samples>> {
     let Some(v) = p.get(key) else { return Ok(None) };
     let s = e.session();
     if let Some(n) = v.as_i64() {
@@ -563,6 +591,12 @@ pub(super) fn sample_time_param_raw(e: &Engine, cmd: &str, p: &Value, key: &str)
             Some((f, b)) if soundcraft_time::TimeFormat::from_id(f).is_some() => (soundcraft_time::TimeFormat::from_id(f), b),
             _ => (None, text),
         };
+        // Minutes:seconds with a fractional second identifies an elapsed time even
+        // when the main counter shows absolute timecode with a nonzero session start.
+        let fmt = fmt.or_else(|| {
+            let (_, seconds) = body.trim().split_once(':')?;
+            (seconds.contains('.') && !seconds.contains([':', ';'])).then_some(soundcraft_time::TimeFormat::MinSecs)
+        });
         let fmts: Vec<soundcraft_time::TimeFormat> = match fmt {
             Some(f) => vec![f],
             None => {
@@ -572,7 +606,15 @@ pub(super) fn sample_time_param_raw(e: &Engine, cmd: &str, p: &Value, key: &str)
             }
         };
         for f in fmts {
-            if let Ok(x) = s.parse_position(body, f) {
+            let parsed = match timecode_from_zero {
+                Some(rate) => soundcraft_time::parse_position(body, f, s.sample_rate, &s.tempo, rate, 0, 0),
+                None => s.parse_position(body, f),
+            };
+            if let Ok(x) = parsed {
+                if timecode_from_zero.is_none() && f == soundcraft_time::TimeFormat::Timecode && x < 0 {
+                    let start = s.format_position(0, f);
+                    return Err(bad(cmd, format!("{body} is before the session start ({start})")));
+                }
                 return Ok(Some(x));
             }
         }

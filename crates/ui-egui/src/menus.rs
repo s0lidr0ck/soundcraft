@@ -114,6 +114,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.playback_engine", "Playback Engine", "", None),
     ("ui.audio_device", "Audio Device", "", None),
     ("ui.audio_load", "Audio Load", "", None),
+    ("setup.mtc", "MTC input", "", None),
+    ("setup.mtc_output", "MTC generator output", "", None),
     ("midi.keyboard_send", "MIDI Keyboard Note", "", None),
     ("ui.tuner", "Tuner Input, Reference and Reading", "", None),
     ("window.io_setup", "I/O Setup", "", None),
@@ -242,6 +244,9 @@ const DIALOG_COMMANDS: &[&str] = &[
     "edit.fades_create",
     "setup.session",
     "setup.midi_input_filter",
+    "setup.external_timecode_offset",
+    "setup.peripherals",
+    "setup.midi_beat_clock",
     "event.add_key_change",
     "setup.current_timecode",
     "setup.current_feet_frames",
@@ -626,6 +631,7 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("options.tab_to_transient") => e.tab_to_transient,
         Some("options.automation_follows_edit") => e.automation_follows_edit,
         Some("options.markers_follow_edit") => e.markers_follow_edit,
+        Some("options.transport_online") => app.mtc_online,
         Some("options.click") => e.click,
         Some("options.delay_compensation") => e.delay_compensation,
         Some("options.low_latency_monitoring") => e.flag("options.low_latency_monitoring"),
@@ -902,6 +908,11 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         app.ui.audiosuite = p.get("process").and_then(Value::as_str).map(str::to_string);
         return;
     }
+    if id == "setup.midi_beat_clock" {
+        app.migrate_midi_sync();
+        app.dialogs.open_beat_clock(&app.ui.midi_sync);
+        return;
+    }
     if id == "event.meter" {
         let s = app.engine.session();
         let tick = s.tempo.samples_to_ticks(s.edit.selection.start, s.sample_rate);
@@ -1010,6 +1021,10 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
     if refuse_while_recording(app, id).is_some() {
         return true;
     }
+    if id == "setup.midi_beat_clock" {
+        app.migrate_midi_sync();
+        return app.dialogs.open_beat_clock(&app.ui.midi_sync);
+    }
     if id == "setup.preferences" {
         if preferences_menu_enabled(app) {
             let _ = app.run(id, json!({"value": true}));
@@ -1055,14 +1070,28 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"value": true, "track": track.0, "slot": slot}))
 }
 
-/// The commands that are kept beside the window they act on: a plugin's window, the Video window, and Keyboard
-/// Shortcuts with `ui.shortcut`; and `ui.src_quality`. `None` for any other id.
+/// The commands that are kept beside the window they act on: a plugin's window, the Video window, Keyboard
+/// Shortcuts with `ui.shortcut`, and MIDI Beat Clock; and `ui.src_quality`. `None` for any other id.
 fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     crate::plugin_windows::command(app, id, p)
         .or_else(|| crate::video_window::command(app, id, p))
         .or_else(|| crate::panels::keyboard_shortcuts::command(app, id, p))
         .or_else(|| (id == "ui.shortcut").then(|| crate::keymap::command(app, p)))
+        .or_else(|| matches!(id, "setup.midi_beat_clock" | "setup.midi_sync_status").then(|| app.sync_command(id, p)))
         .or_else(|| (id == "ui.src_quality").then(|| src_quality_command(app, p)))
+}
+
+/// The commands for MIDI Time Code in and out. `None` for any other id.
+fn timecode_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    match id {
+        "options.transport_online" => {
+            let value = p.get("value").cloned().unwrap_or_else(|| json!(!app.mtc_online));
+            Some(app.mtc_command(&json!({"online": value})).map(|state| json!({"flag": "options.transport_online", "value": state["online"]})))
+        }
+        "setup.mtc" => Some(app.mtc_command(p)),
+        "setup.mtc_output" => Some(app.mtc_output_command(p)),
+        _ => None,
+    }
 }
 
 /// Refuses a `ui.set` patch with a quality `ui.src_quality` doesn't take. Only a quality the patch sets: a stored one
@@ -1182,6 +1211,9 @@ fn run_delegated_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<R
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id == "ui.agent_settings" {
         return Some(agent_settings(app, p));
+    }
+    if let Some(r) = timecode_command(app, id, p) {
+        return Some(r);
     }
     if id == "window.import_aaf" {
         return Some(crate::aaf_import::command(app, p));

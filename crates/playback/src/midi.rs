@@ -101,7 +101,7 @@ pub const MAX_SYSEX_MESSAGES: u32 = 64_000;
 const _: () = assert!(MAX_SYSEX_MESSAGES as usize + INCOMING < 1 << 16);
 
 /// A fixed-size queue of stamped events for one reader and one writer at a time. Lock-free.
-struct Ring {
+pub(crate) struct Ring {
     stamps: Vec<AtomicI64>,
     /// A second time of each entry, for the queue that needs one ([`Ring::push_with`]).
     extras: Vec<AtomicI64>,
@@ -111,7 +111,7 @@ struct Ring {
 }
 
 impl Ring {
-    fn new(capacity: usize) -> Ring {
+    pub(crate) fn new(capacity: usize) -> Ring {
         let n = capacity.next_power_of_two();
         Ring {
             stamps: (0..n).map(|_| AtomicI64::new(0)).collect(),
@@ -123,7 +123,7 @@ impl Ring {
     }
 
     /// False when full (the event is dropped).
-    fn push(&self, stamp: i64, event: u32) -> bool {
+    pub(crate) fn push(&self, stamp: i64, event: u32) -> bool {
         self.push_with(stamp, 0, event)
     }
 
@@ -148,15 +148,16 @@ impl Ring {
         n.saturating_sub(self.write.load(Ordering::Relaxed).wrapping_sub(self.read.load(Ordering::Acquire)))
     }
 
-    fn pop(&self) -> Option<(i64, u32)> {
-        self.pop_with().map(|(stamp, _, event)| (stamp, event))
+    pub(crate) fn pop(&self) -> Option<(i64, u32)> {
+        self.pop_until(self.write.load(Ordering::Acquire)).map(|(stamp, _, event)| (stamp, event))
     }
 
-    /// [`Ring::pop`] with the second time the entry was pushed with.
-    fn pop_with(&self) -> Option<(i64, i64, u32)> {
+    /// [`Ring::pop`] with the second time the entry was pushed with, but no entry from the
+    /// place `end` on: those are not the reader's to take yet.
+    fn pop_until(&self, end: usize) -> Option<(i64, i64, u32)> {
         let n = self.events.len();
         let r = self.read.load(Ordering::Relaxed);
-        if r == self.write.load(Ordering::Acquire) {
+        if r == end {
             return None;
         }
         let out = (
@@ -277,6 +278,7 @@ fn lost_entry(port: u8) -> u32 {
     pack(&LiveMidi { offset: 0, port, status: RecordedMidi::LOST, data1: 0, data2: 0 })
 }
 
+pub(crate) type TransportWaker = Arc<dyn Fn(crate::mtc_input::ChaseEvent) + Send + Sync>;
 /// The SysEx messages of a record pass, collected by the UI thread
 /// ([`MidiFeed::take_recorded_sysex`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -379,6 +381,11 @@ impl SysexStore {
 /// The path of MIDI events from the device threads to the audio thread, and of recorded events
 /// from the audio thread to the UI.
 pub struct MidiFeed {
+    mtc: Mutex<crate::mtc_input::Reader>,
+    sync_wake: Mutex<Option<TransportWaker>>,
+    mtc_online: AtomicBool,
+    mtc_relocates: AtomicU64,
+    mtc_wake: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     ports: Arc<MidiPorts>,
     incoming: Ring,
     /// Device threads write one at a time. Holds the ports ([`midi_port_bit`]) whose loss from
@@ -393,6 +400,11 @@ pub struct MidiFeed {
     /// Ports whose last connection was closed, or is being closed ([`midi_port_bit`]).
     closed: AtomicU64,
     recorded: Ring,
+    /// Only accepted takes are visible to the UI. The audio writer may stage a punch-in
+    /// in this same ring while its start command is pending.
+    recorded_visible: AtomicUsize,
+    pending_lost: AtomicU32,
+    pending_gap: AtomicBool,
     /// Played outside a record pass while the transport ran, at the timeline position heard
     /// ([`Self::take_retro`]). Full: the newest events are dropped and counted in `retro_lost`.
     retro_played: Ring,
@@ -461,6 +473,11 @@ pub struct MidiFeed {
 impl Default for MidiFeed {
     fn default() -> Self {
         MidiFeed {
+            mtc: Mutex::default(),
+            mtc_wake: Default::default(),
+            sync_wake: Mutex::default(),
+            mtc_online: false.into(),
+            mtc_relocates: 0.into(),
             ports: Arc::new(MidiPorts::default()),
             incoming: Ring::new(INCOMING),
             writers: Mutex::new(0),
@@ -468,6 +485,9 @@ impl Default for MidiFeed {
             heard: AtomicU64::new(0),
             closed: AtomicU64::new(0),
             recorded: Ring::new(RECORDED),
+            recorded_visible: AtomicUsize::new(0),
+            pending_lost: AtomicU32::new(0),
+            pending_gap: AtomicBool::new(false),
             retro_played: Ring::new(RETRO),
             retro_lost: AtomicU32::new(0),
             #[cfg(not(target_arch = "wasm32"))]
@@ -567,16 +587,110 @@ impl MidiFeed {
     /// bytes are masked to 7 bits, and bytes past the message are ignored. Nothing downstream
     /// (the engine, instruments, the recorded take) sees anything else.
     pub fn receive(&self, port: u8, bytes: &[u8]) {
-        self.receive_from(None, port, bytes);
+        self.receive_from(None, port, bytes, self.now());
     }
 
     /// [`Self::receive`] for a connection that can be shut off: once `open` is false
     /// ([`Self::close_port`]) the message is discarded.
     pub fn receive_while_open(&self, open: &AtomicBool, port: u8, bytes: &[u8]) {
-        self.receive_from(Some(open), port, bytes);
+        self.receive_from(Some(open), port, bytes, self.now());
     }
 
-    fn receive_from(&self, open: Option<&AtomicBool>, port: u8, bytes: &[u8]) {
+    /// Register the host wakeup once per feed. Idle chase requires no repaint timer.
+    pub fn set_mtc_wakeup(&self, make: impl FnOnce() -> Box<dyn Fn() + Send + Sync>) {
+        self.mtc_wake.get_or_init(make);
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    pub(crate) fn set_sync_waker(&self, wake: TransportWaker) {
+        *self.sync_wake.lock().unwrap_or_else(PoisonError::into_inner) = Some(wake);
+    }
+    fn wake_mtc_output(&self, reader: &crate::mtc_input::Reader) {
+        if let Some(event) = reader.pending
+            && let Some(wake) = self.sync_wake.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
+        {
+            wake(event);
+        }
+    }
+    fn wake_mtc_host(&self) {
+        if let Some(wake) = self.mtc_wake.get() {
+            wake();
+        }
+    }
+
+    /// Select one currently open port for chase. Switching it discards queued positions.
+    pub fn set_mtc_source(&self, source: Option<u8>) {
+        let mut reader = self.mtc.lock().unwrap_or_else(PoisonError::into_inner);
+        if reader.source != source {
+            reader.reset(source);
+            self.mtc_online.store(source.is_some(), Ordering::Release);
+        }
+    }
+
+    pub fn set_mtc_options(&self, session: &soundcraft_model::Session, freewheel_frames: u8, jam_sync: bool, external_offset_samples: i64) {
+        let mut r = self.mtc.lock().unwrap_or_else(PoisonError::into_inner);
+        r.set_options(crate::mtc_input::Options {
+            rate: session.frame_rate,
+            freewheel: if freewheel_frames == 0 { 0 } else { freewheel_frames.clamp(4, 40) },
+            jam: jam_sync,
+            offset: external_offset_samples,
+            start: session.timecode_start,
+            sample_rate: session.sample_rate,
+        });
+    }
+    pub fn mtc_input_status(&self) -> (Option<crate::mtc_input::Position>, Option<crate::mtc_input::RateMismatch>) {
+        self.mtc.lock().unwrap_or_else(PoisonError::into_inner).incoming_status()
+    }
+    pub fn mtc_diagnostics(&self) -> crate::mtc_input::ChaseStats {
+        let mut result = self.mtc.lock().unwrap_or_else(PoisonError::into_inner).diagnostics_at(self.now());
+        result.hard_relocates = self.mtc_relocates.load(Ordering::Relaxed);
+        result
+    }
+    pub(crate) fn mtc_relocated(&self) {
+        self.mtc_relocates.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn mtc_online(&self) -> bool {
+        self.mtc_online.load(Ordering::Acquire)
+    }
+    /// True while quarter frames are arriving or the reader is rolling/freewheeling.
+    /// A concurrent input transition also defers device recovery until the next UI poll.
+    pub fn mtc_transport_active(&self) -> bool {
+        self.mtc.try_lock().map_or(true, |reader| reader.transport_in_motion(self.now()))
+    }
+    // A contended MIDI callback leaves the audio transport untouched for one block.
+    pub(crate) fn tracking_mtc(&self) -> Option<(crate::mtc_input::Tracking, i64)> {
+        let mut reader = self.mtc.try_lock().ok()?;
+        Some((reader.tracking(self.now()), reader.options.offset))
+    }
+
+    pub fn take_mtc(&self) -> Option<crate::mtc_input::ChaseEvent> {
+        self.take_mtc_with_lock().map(|(event, _)| event)
+    }
+
+    pub fn take_mtc_with_lock(&self) -> Option<(crate::mtc_input::ChaseEvent, u64)> {
+        let mut reader = self.mtc.lock().unwrap_or_else(PoisonError::into_inner);
+        reader.take(self.now()).map(|event| (event, reader.stats.locks))
+    }
+
+    pub(crate) fn is_mtc_lock(&self, lock: u64) -> bool {
+        self.mtc.try_lock().is_ok_and(|reader| reader.stats.locks == lock)
+    }
+
+    fn receive_from(&self, open: Option<&AtomicBool>, port: u8, bytes: &[u8], at_us: i64) {
+        // The selected MTC reader frames messages across callbacks and ignores interleaved
+        // real-time bytes. Channel recording still handles the original port message below.
+        if self.mtc_online() {
+            let arrival = self.now();
+            let mut reader = self.mtc.lock().unwrap_or_else(PoisonError::into_inner);
+            if reader.source == Some(port)
+                && !shut_off(open)
+                && self.shut.load(Ordering::Acquire) & midi_port_bit(port) == 0
+                && reader.receive(bytes, at_us, arrival)
+            {
+                self.wake_mtc_output(&reader);
+                drop(reader);
+                self.wake_mtc_host();
+            }
+        }
         let Some(&first) = bytes.first() else { return };
         let sysex_open = self.sysex_open.load(Ordering::Acquire) & midi_port_bit(port) != 0;
         // Outside a pass nothing is kept, but the readout still follows a message the port began.
@@ -776,6 +890,8 @@ impl MidiFeed {
             if shut() || open.is_some_and(|o| !o.load(Ordering::Acquire)) {
                 return None;
             }
+            // Synchronization uses the wire timestamp. Recording is ordered against
+            // take boundaries under this writer lock, including a delayed native callback.
             self.heard.fetch_or(midi_port_bit(port), Ordering::Release);
             let now = self.now();
             // Losses from a full queue go into the queue first, where they happened: ahead of
@@ -821,11 +937,11 @@ impl MidiFeed {
         // The store first (device threads take it before `writers`): a piece the connection
         // delivers is either put together before the close or discarded.
         let mut st = self.sysex.lock().unwrap_or_else(PoisonError::into_inner);
-        let _writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+        let writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
         open.store(false, Ordering::Release);
         self.closed.fetch_or(midi_port_bit(port), Ordering::Release);
         self.heard.fetch_and(!midi_port_bit(port), Ordering::Release);
-        self.port_lost(port);
+        let notify = self.mark_port_lost(port);
         self.sysex_arriving.fetch_and(!midi_port_bit(port), Ordering::Relaxed);
         let from = connection(Some(open));
         if let Some(i) = st.open.iter().position(|o| o.port == port && o.from == from) {
@@ -834,6 +950,11 @@ impl MidiFeed {
             st.dropped = st.dropped.saturating_add(1);
         }
         self.sysex_open.store(open_ports(&st.open), Ordering::Release);
+        drop(writers);
+        drop(st);
+        if notify {
+            self.wake_mtc_host();
+        }
     }
 
     /// A new connection of `port` is about to be made.
@@ -847,18 +968,42 @@ impl MidiFeed {
     /// step: what they hold has no release coming. One that never delivered holds nothing and is not marked, as a take
     /// would be reported incomplete for it.
     fn shut_off(&self, ports: u64) {
-        let _writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
-        let new = ports & !self.shut.swap(ports, Ordering::AcqRel) & self.heard.load(Ordering::Acquire);
+        let writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+        let was = self.shut.swap(ports, Ordering::AcqRel);
+        let new = ports & !was & self.heard.load(Ordering::Acquire);
         let now = self.now();
         for bit in (0..64u8).filter(|b| new & (1u64 << b) != 0) {
             self.port_lost_at(if bit == 63 { u8::MAX } else { bit }, now);
+        }
+        drop(writers);
+        // Timecode from a port that is not heard any more has ended, whether or not it sent notes too.
+        let mut reader = self.mtc.lock().unwrap_or_else(PoisonError::into_inner);
+        if reader.source.is_some_and(|port| ports & !was & midi_port_bit(port) != 0) {
+            reader.loss();
+            self.wake_mtc_output(&reader);
+            drop(reader);
+            self.wake_mtc_host();
         }
     }
 
     /// Events of `port` did not (or will not) reach the audio thread: it releases what the port
     /// holds. Called when the queue is full and when a port closes.
     pub fn port_lost(&self, port: u8) {
+        if self.mark_port_lost(port) {
+            self.wake_mtc_host();
+        }
+    }
+
+    fn mark_port_lost(&self, port: u8) -> bool {
         self.port_lost_at(port, self.now());
+        let mut reader = self.mtc.lock().unwrap_or_else(PoisonError::into_inner);
+        if reader.source == Some(port) {
+            reader.loss();
+            self.wake_mtc_output(&reader);
+            true
+        } else {
+            false
+        }
     }
 
     /// [`Self::port_lost`] at the time `now`.
@@ -936,15 +1081,20 @@ impl MidiFeed {
         // A SysEx placeholder that does not fit is a SysEx message dropped, not a gap: no note
         // or release was lost, so it does not end the notes held in the take. A gap owed by an
         // event dropped before still goes first.
-        if self.record_gap.load(Ordering::Relaxed) {
+        let pending = self.begin_pending();
+        let gap = if pending { &self.pending_gap } else { &self.record_gap };
+        if gap.load(Ordering::Relaxed) {
             if !self.recorded.push_with(at, arrived, lost_entry(u8::MAX)) {
                 self.sysex_unrecorded.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            self.record_gap.store(false, Ordering::Relaxed);
+            gap.store(false, Ordering::Relaxed);
         }
         if !self.recorded.push_with(at, arrived, pack(e)) {
             self.sysex_unrecorded.fetch_add(1, Ordering::Relaxed);
+        }
+        if !pending {
+            self.recorded_visible.store(self.recorded.write.load(Ordering::Relaxed), Ordering::Release);
         }
     }
 
@@ -970,16 +1120,21 @@ impl MidiFeed {
     /// Put a recorded entry in the queue to the UI thread. One that does not fit is counted, and
     /// the next that fits is preceded by a [`RecordedMidi::LOST`] for all ports.
     fn record_entry(&self, at: Samples, arrived: i64, entry: u32) {
-        if self.record_gap.load(Ordering::Relaxed) {
+        let pending = self.begin_pending();
+        let (gap, losses) = if pending { (&self.pending_gap, &self.pending_lost) } else { (&self.record_gap, &self.recorded_lost) };
+        if gap.load(Ordering::Relaxed) {
             if !self.recorded.push_with(at, arrived, lost_entry(u8::MAX)) {
-                self.recorded_lost.fetch_add(1, Ordering::Relaxed);
+                losses.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            self.record_gap.store(false, Ordering::Relaxed);
+            gap.store(false, Ordering::Relaxed);
         }
         if !self.recorded.push_with(at, arrived, entry) {
-            self.recorded_lost.fetch_add(1, Ordering::Relaxed);
-            self.record_gap.store(true, Ordering::Relaxed);
+            losses.fetch_add(1, Ordering::Relaxed);
+            gap.store(true, Ordering::Relaxed);
+        }
+        if !pending {
+            self.recorded_visible.store(self.recorded.write.load(Ordering::Relaxed), Ordering::Release);
         }
     }
 
@@ -1010,12 +1165,24 @@ impl MidiFeed {
         self.pass_start.store(start, Ordering::Release);
         self.pass_begin.store(self.now(), Ordering::Release);
         self.begin_pending.store(true, Ordering::Release);
+        self.show_staged();
+    }
+
+    /// UI thread: the pass that staged entries begins anew, or does not start. No start command
+    /// will show or take back what the audio thread staged for it, so it is shown now: the UI
+    /// empties the queue before the next take ([`Self::take_recorded`]), and nothing of it can
+    /// turn up there.
+    fn show_staged(&self) {
+        self.recorded_lost.fetch_add(self.pending_lost.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+        self.pending_gap.store(false, Ordering::Relaxed);
+        self.recorded_visible.store(self.recorded.write.load(Ordering::Acquire), Ordering::Release);
     }
 
     /// UI thread: the pass just begun does not start after all (its audio could not be made
     /// ready), and the audio thread was not told of it.
     pub fn cancel_pass(&self) {
         self.begin_pending.store(false, Ordering::Release);
+        self.show_staged();
     }
 
     /// Audio thread: since when arriving events belong to the pass that was last begun. It
@@ -1037,8 +1204,22 @@ impl MidiFeed {
     }
 
     /// Audio thread: the command that starts the pass was read.
-    pub(crate) fn pass_begun(&self) {
-        self.begin_pending.store(false, Ordering::Release);
+    pub(crate) fn finish_pending_start(&self, accepted: bool) {
+        if !self.begin_pending.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let losses = self.pending_lost.swap(0, Ordering::Relaxed);
+        let gap = self.pending_gap.swap(false, Ordering::Relaxed);
+        if accepted {
+            self.recorded_lost.fetch_add(losses, Ordering::Relaxed);
+            // The take starts here: a gap left by the end of the previous take does not belong to
+            // it. Its loss stays counted in `recorded_lost`.
+            self.record_gap.store(gap, Ordering::Relaxed);
+            self.recorded_visible.store(self.recorded.write.load(Ordering::Relaxed), Ordering::Release);
+        } else {
+            // No consumer has seen the tentative suffix. Rewind only the producer cursor.
+            self.recorded.write.store(self.recorded_visible.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
     }
 
     /// UI thread: a record pass ends. Returns its number, to stop the recording with
@@ -1158,6 +1339,7 @@ impl MidiFeed {
     /// nothing is owed any more, and a pass it never heard of does not begin in the next one.
     pub fn forgive_passes(&self) {
         self.begin_pending.store(false, Ordering::Release);
+        self.show_staged();
         self.pass_end.store(i64::MAX, Ordering::Release);
         self.captures_done.fetch_max(self.passes.load(Ordering::Acquire), Ordering::AcqRel);
     }
@@ -1220,7 +1402,8 @@ impl MidiFeed {
     }
 
     fn take_recorded_into(&self, out: &mut Vec<RecordedMidi>, mut sysex: Option<&mut RecordedSysex>) {
-        while let Some((at, arrived, e)) = self.recorded.pop_with() {
+        let end = self.recorded_visible.load(Ordering::Acquire);
+        while let Some((at, arrived, e)) = self.recorded.pop_until(end) {
             let mut e = unpack(e);
             if e.status == RecordedMidi::SYSEX {
                 // One hold of the store: a message the take keeps moves from what is held to what
@@ -2092,9 +2275,20 @@ mod backend {
         let feed = Arc::clone(feed);
         let gate: Gate = Arc::new(AtomicBool::new(true));
         let open = Arc::clone(&gate);
-        let connection = sys::connect(port, move |bytes| {
+        #[cfg(not(target_os = "windows"))]
+        let mut timeline = crate::sync_input::DriverTime::default();
+        let connection = sys::connect(port, move |stamp, bytes| {
             if !unheard {
-                feed.receive_while_open(&open, index, bytes);
+                // Timecode is placed by the driver's time stamp where the system gives one.
+                let arrival = feed.now();
+                #[cfg(not(target_os = "windows"))]
+                let at_us = timeline.map(stamp, arrival);
+                #[cfg(target_os = "windows")]
+                let at_us = {
+                    let () = stamp;
+                    arrival
+                };
+                feed.receive_from(Some(&open), index, bytes, at_us);
             }
         })?;
         Ok((gate, connection))
@@ -2142,11 +2336,12 @@ mod backend {
             false
         }
 
-        pub(super) fn connect(port: &Port, mut on_message: impl FnMut(&[u8]) + Send + 'static) -> Result<Connection, String> {
+        pub(super) fn connect(port: &Port, mut on_message: impl FnMut(u64, &[u8]) + Send + 'static) -> Result<Connection, String> {
             let mut input = MidiInput::new(CLIENT).map_err(|e| e.to_string())?;
-            // SysEx is recorded. Clock and active sensing are not used; do not wake up for them.
-            input.ignore(Ignore::TimeAndActiveSense);
-            input.connect(&port.port, "in", move |_, bytes, ()| on_message(bytes), ()).map_err(|e| e.to_string())
+            // SysEx is recorded, and with the quarter frames it carries MIDI Time Code. Active sensing
+            // is not used; do not wake up for it.
+            input.ignore(Ignore::ActiveSense);
+            input.connect(&port.port, "in", move |stamp, bytes, ()| on_message(stamp, bytes), ()).map_err(|e| e.to_string())
         }
     }
 
@@ -2187,11 +2382,12 @@ mod backend {
             port.port.is_stuck()
         }
 
-        pub(super) fn connect(port: &Port, on_message: impl FnMut(&[u8]) + Send + 'static) -> Result<Connection, String> {
+        pub(super) fn connect(port: &Port, mut on_message: impl FnMut((), &[u8]) + Send + 'static) -> Result<Connection, String> {
             // SysEx is recorded: its buffers are queued, and each piece the driver gives back goes
-            // to the feed, which joins them. Clock and active sensing arrive and are dropped by
+            // to the feed, which joins them. Quarter frames go to
+            // the timecode reader; clock and active sensing arrive and are dropped by
             // the feed.
-            soundcraft_winmm_midi::Input::open(&port.port, true, Box::new(on_message))
+            soundcraft_winmm_midi::Input::open(&port.port, true, Box::new(move |bytes| on_message((), bytes)))
         }
     }
 }
@@ -2503,6 +2699,31 @@ mod tests {
     }
 
     #[test]
+    fn review_channel_event_stamp_follows_the_recording_cutoff() {
+        let feed = MidiFeed::default();
+        feed.set_clock(250);
+        feed.receive_from(None, 0, &[0x90, 64, 100], 90);
+        assert_eq!(feed.next().unwrap().0, 250, "queue publication is after the cutoff even if the driver timestamp is older");
+    }
+
+    #[test]
+    fn review_closing_mtc_port_calls_host_wakeup_outside_the_writer_lock() {
+        let feed = Arc::new(MidiFeed::default());
+        feed.set_mtc_source(Some(2));
+        let weak = Arc::downgrade(&feed);
+        let notified = Arc::new(AtomicBool::new(false));
+        let observed = notified.clone();
+        feed.set_mtc_wakeup(|| {
+            Box::new(move || {
+                assert!(weak.upgrade().unwrap().hold_writers().is_some());
+                observed.store(true, Ordering::Relaxed);
+            })
+        });
+        feed.close_port(&AtomicBool::new(true), 2);
+        assert!(notified.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn port_names_lose_addresses_and_repeated_client_names() {
         for (raw, want) in [
             ("Launchkey MK3:Launchkey MK3 MIDI 1 28:0", "Launchkey MK3 MIDI 1"),
@@ -2657,6 +2878,7 @@ mod tests {
         while let Some((_, e)) = f.next() {
             f.record(0, 0, &e);
         }
+        f.finish_pending_start(true);
         let (mut out, mut sysex) = (Vec::new(), RecordedSysex::default());
         f.take_recorded_sysex(&mut out, &mut sysex);
         (out, sysex)
@@ -3416,6 +3638,45 @@ mod tests {
         assert_eq!(std::iter::from_fn(|| f.next()).count(), INCOMING);
         f.receive(2, &[0x90, 61, 100]);
         assert_eq!((f.dropped(), f.take_lost()), (3, 0), "the queue works again");
+    }
+
+    #[test]
+    fn a_gap_at_the_end_of_one_take_does_not_cut_a_note_in_the_next() {
+        let f = MidiFeed::default();
+        let e = LiveMidi { offset: 0, port: 1, status: 0x90, data1: 60, data2: 100 };
+        for at in 0..RECORDED.next_power_of_two() + 1 {
+            f.record(at as i64, 0, &e);
+        }
+        let mut out = Vec::new();
+        f.take_recorded(&mut out);
+        assert_eq!(f.take_recorded_lost(), 1);
+        // The next take's first note arrives while its start is still tentative.
+        f.begin_pass();
+        f.record(500, 0, &LiveMidi { data1: 64, ..e });
+        f.finish_pending_start(true);
+        f.record(600, 0, &LiveMidi { status: 0x80, data1: 64, ..e });
+        out.clear();
+        f.take_recorded(&mut out);
+        assert_eq!(out.iter().map(|r| (r.at, r.status)).collect::<Vec<_>>(), [(500, 0x90), (600, 0x80)]);
+    }
+
+    #[test]
+    fn what_a_pass_that_never_started_staged_is_not_in_the_next_take() {
+        for given_up in [MidiFeed::cancel_pass, MidiFeed::forgive_passes, |f: &MidiFeed| f.begin_pass()] {
+            let f = MidiFeed::default();
+            let e = LiveMidi { offset: 0, port: 1, status: 0x90, data1: 60, data2: 100 };
+            f.begin_pass();
+            f.record(500, 0, &e);
+            given_up(&f);
+            // The UI empties the queue, then begins the next pass.
+            f.take_recorded(&mut Vec::new());
+            f.begin_pass();
+            f.record(600, 0, &LiveMidi { data1: 64, ..e });
+            f.finish_pending_start(true);
+            let mut out = Vec::new();
+            f.take_recorded(&mut out);
+            assert_eq!(out.iter().map(|r| r.data1).collect::<Vec<_>>(), [64]);
+        }
     }
 
     #[test]

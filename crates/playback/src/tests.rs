@@ -1000,6 +1000,8 @@ fn a_lost_or_stalled_device_is_reported_once() {
     assert!(!fault.works() && fault.trouble(stalled).is_none(), "told once, and still stalled");
     fault.beats.fetch_add(1, Ordering::Relaxed);
     assert!(!fault.works(), "stays lost until a reconnect");
+    fault.gone.store(true, Ordering::Relaxed);
+    assert_eq!(fault.trouble(stalled), Some(OutputTrouble::Gone), "a device lost after a stall is still told");
     let fault = Fault::default();
     fault.gone.store(true, Ordering::Relaxed);
     assert_eq!((fault.trouble(None), fault.trouble(stalled)), (Some(OutputTrouble::Gone), None));
@@ -4205,6 +4207,57 @@ fn monitor_session(session_rate: u32, device_rate: u32) -> (AudioState, Sender<C
     (st, tx, ring, s, t)
 }
 
+/// A locate while stopped goes on playing what is heard live, with the automation of the new place.
+#[test]
+fn a_locate_while_stopped_moves_what_is_heard_live_to_the_automation_there() {
+    use soundcraft_model::{AutoParam, AutomationPoint};
+    let (mut st, tx, ring, mut s, t) = monitor_session(48_000, 48_000);
+    let track = s.track_mut(t).unwrap();
+    track.mixer.input_monitor = true;
+    track.lane_mut(&AutoParam::Mute).points = vec![AutomationPoint { at: 0, value: 0.0 }, AutomationPoint { at: 48_000, value: 1.0 }];
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
+    let mut heard = |at| {
+        tx.send(Cmd::Locate(at)).unwrap();
+        let mut out = vec![0.0f32; 4096];
+        for _ in 0..4 {
+            ring.push(&[0.5; 2048]);
+            st.fill(&mut out, 2);
+        }
+        out[2048..].iter().fold(0.0f32, |a, x| a.max(x.abs()))
+    };
+    assert!(heard(0) > 0.1, "the input is heard where the track is not muted");
+    assert!(heard(96_000) < 1e-6, "and not where it is");
+    assert!(heard(0) > 0.1, "and again back there");
+}
+
+/// A full frame of incoming timecode moves the stopped playhead as a locate does.
+#[test]
+fn a_timecode_locate_while_stopped_moves_what_is_heard_live_to_the_automation_there() {
+    use soundcraft_model::{AutoParam, AutomationPoint};
+    let (mut st, tx, ring, mut s, t) = monitor_session(48_000, 48_000);
+    s.frame_rate = soundcraft_time::FrameRate::Fps30;
+    s.timecode_start = 0;
+    let track = s.track_mut(t).unwrap();
+    track.mixer.input_monitor = true;
+    track.lane_mut(&AutoParam::Mute).points = vec![AutomationPoint { at: 0, value: 0.0 }, AutomationPoint { at: 48_000, value: 1.0 }];
+    let feed = Arc::new(midi::MidiFeed::default());
+    feed.set_mtc_options(&s, 8, false, 0);
+    feed.set_mtc_source(Some(0));
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
+    tx.send(Cmd::Midi(Arc::clone(&feed))).unwrap();
+    let mut heard = |second: u8| {
+        feed.receive(0, &[0xf0, 0x7f, 127, 1, 1, 0x60, 0, second, 0, 0xf7]);
+        let mut out = vec![0.0f32; 4096];
+        for _ in 0..4 {
+            ring.push(&[0.5; 2048]);
+            st.fill(&mut out, 2);
+        }
+        out[2048..].iter().fold(0.0f32, |a, x| a.max(x.abs()))
+    };
+    assert!(heard(0) > 0.1, "the input is heard where the track is not muted");
+    assert!(heard(2) < 1e-6, "and not where it is");
+}
+
 /// Loop Record with the input left to the interface: every round, also across the callback in which the loop goes round,
 /// plays the session exactly as with a silent singer, and neither the input nor the take that is being replaced.
 #[test]
@@ -7364,6 +7417,7 @@ fn a_callback_that_runs_late_does_not_place_what_it_reads_before_what_was_played
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[test]
 fn a_release_read_by_a_late_callback_does_not_come_before_its_key() {
     let (mut st, tx, feed, ..) = keyboard_session();
@@ -7387,6 +7441,33 @@ fn a_release_read_by_a_late_callback_does_not_come_before_its_key() {
     feed.take_recorded(&mut rec);
     let at = |status| rec.iter().find(|e| e.status == status).map(|e| e.at).unwrap();
     assert!(at(0x80) >= at(0x90), "{rec:?}");
+}
+
+#[test]
+fn a_new_sample_rate_moves_the_clock_from_its_first_frame() {
+    use crate::sync_clock::{DeviceTiming, Publisher, View};
+    use std::time::{Duration, Instant};
+    let (_, mut state, tx, track) = spike_session(0);
+    let view = View::default();
+    tx.send(Cmd::Clock(Some(Publisher::new(view.clone(), Arc::default())))).unwrap();
+    let start = Instant::now();
+    let timing = |frame| DeviceTiming::new(start, Some(Duration::ZERO), frame);
+    state.device_timing = Some(timing(0));
+    state.fill(&mut [0.; 1200], 2);
+    let mut next = (**state.session).clone();
+    next.sample_rate = soundcraft_time::SampleRate::new(96_000).unwrap();
+    next.track_mut(track).unwrap().playlist_mut().unwrap().clips.clear();
+    tx.send(Cmd::Session(Arc::new(next), vec![], None)).unwrap();
+    let mut audio = [0.; 1200];
+    for (a, b) in [(0, 128), (128, 600)] {
+        state.device_timing = Some(timing(600 + a));
+        state.fill(&mut audio[2 * a..2 * b], 2);
+    }
+    assert!(audio.iter().all(|v| v.abs() < 0.00001), "audio rendered at the old rate is dropped, not played");
+    for (frame, rate) in [(599, 48_000.), (600, 96_000.)] {
+        let b = view.lock().unwrap().read(timing(frame).heard_instant(48_000., 0), true, 0).0.unwrap();
+        assert_eq!(b.samples_per_second, rate);
+    }
 }
 
 #[test]
@@ -8101,7 +8182,9 @@ fn opened_output(closed: &Arc<AtomicBool>) -> (Tried, Receiver<Cmd>, Sender<Vec<
         #[cfg(all(windows, feature = "asio"))]
         asio_device: None,
         #[cfg(all(windows, feature = "asio"))]
-        recovery: None,
+        asio_recovery: None,
+        #[cfg(target_os = "windows")]
+        wasapi_recovery: None,
     };
     (Tried::Opened(Box::new(output)), rx, gtx)
 }
@@ -9191,6 +9274,45 @@ fn plugins_that_could_not_be_handed_back_go_with_the_next_edit() {
     let last = side.last_publication().unwrap();
     let last = last.lock().unwrap();
     assert_eq!((last.left_retired.len(), last.synced_retired.len()), (1, 1));
+}
+
+#[test]
+fn rejected_online_recording_cannot_leak_a_tentative_note_into_the_next_take() {
+    let (mut state, tx, feed, ..) = keyboard_session();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
+    state.fill(&mut [0.; 128], 2);
+    feed.begin_pass();
+    let reader = Arc::clone(&feed);
+    state.before_commands = Some(Box::new(move || reader.set_mtc_source(Some(1))));
+    feed.receive(0, &[0x90, 60, 100]);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    state.fill(&mut [0.; 128], 2);
+    assert!(!feed.begin_pending());
+    feed.set_mtc_source(None);
+    let mut events = Vec::new();
+    feed.take_recorded(&mut events);
+    assert!(events.is_empty(), "{events:?}");
+    state.before_commands = None;
+    feed.begin_pass();
+    feed.receive(0, &[0x90, 67, 100]);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    state.fill(&mut [0.; 128], 2);
+    feed.take_recorded(&mut events);
+    assert_eq!(events.iter().map(|e| e.data1).collect::<Vec<_>>(), [67]);
+}
+
+#[test]
+fn a_stopped_locate_keeps_a_held_keyboard_note_sounding() {
+    // Stopped, a record-enabled instrument plays the keyboard. Moving the stopped
+    // transport (which also announces the new Beat Clock position) must not cut it.
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    feed.receive(0, &[0x90, 60, 100]);
+    assert!(heard(&mut st, 4));
+    tx.send(Cmd::Locate(96_000)).unwrap();
+    assert!(heard(&mut st, 1), "a stopped locate cut the held note");
+    feed.receive(0, &[0x80, 60, 0]);
+    assert!(!heard(&mut st, 60));
 }
 
 fn pdc_session(right: Vec<f32>) -> (Session, TrackId, TrackId, soundcraft_model::BusId) {
