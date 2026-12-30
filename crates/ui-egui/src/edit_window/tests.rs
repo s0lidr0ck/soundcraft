@@ -5655,6 +5655,7 @@ fn a_selection_made_while_recording_leaves_the_live_take_where_it_records() {
             rate: 48_000,
             takes: Vec::new(),
             new_playlists: false,
+            placed: Vec::new(),
         });
         let before = super::clips::live_take_span(&app, 1_500);
         assert!(before.is_some_and(|(_, shown)| shown.start == 2_000), "pass: {pass:?}");
