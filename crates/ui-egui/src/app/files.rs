@@ -458,7 +458,7 @@ impl SoundApp {
             self.close_autosave();
         }
         match claim.recover(&mut self.engine) {
-            Ok((missing, keep_plan)) => {
+            Ok(soundcraft_engine::autosave::Recovered { missing, keep_plan, midi_unread, midi_gaps }) => {
                 if keep_current {
                     self.release_autosave(true);
                 }
@@ -487,27 +487,15 @@ impl SoundApp {
                     ),
                 };
                 if let Some(why) = keep_plan {
-                    use soundcraft_engine::autosave::PlanKept;
-                    let kept = match why {
-                        PlanKept::CatalogOff => crate::localized_format!(
-                            "A take recorded into a Media Folder stays on disk while the Media Catalog is off: save your work, turn the Media Catalog back on and restart SoundCraft, then recover “{name}” again to place it.",
-                            name = left.name
-                        ),
-                        PlanKept::NotListed => crate::localized_format!(
-                            "A take recorded into a folder that is no longer in the Media Folders list stays on disk: save your work, add that folder back to the Media Folders list in Settings, then recover “{name}” again to place it.",
-                            name = left.name
-                        ),
-                        PlanKept::Away => crate::localized_format!(
-                            "A take recorded into a Media Folder that isn't connected stays on disk: save your work, reconnect that folder and restart SoundCraft, then recover “{name}” again to place it.",
-                            name = left.name
-                        ),
-                        PlanKept::Unreadable => crate::localized_format!(
-                            "The note about a take that was being recorded can't be read, so that take isn't placed. Its audio may be in {folder}. SoundCraft offers “{name}” again at every start until you discard it.",
-                            folder = soundcraft_engine::autosave::takes_folder(left).display(),
-                            name = left.name
-                        ),
-                    };
+                    let kept = plan_kept_notice(left, why);
                     status = format!("{status} {kept}");
+                }
+                if !midi_unread.is_empty() && keep_plan != Some(soundcraft_engine::autosave::PlanKept::MidiUnread) {
+                    let lost = crate::localization::text("Some of the recorded MIDI couldn't be read.");
+                    status = format!("{status} {lost}");
+                }
+                if let Some(gap) = super::midi::midi_take_problem(midi_gaps, 0, true, 0) {
+                    status = format!("{status} {gap}.");
                 }
                 // The session file may have been saved since this autosave, so the recovery has no
                 // file of its own and saving it can't replace that newer work.
@@ -566,6 +554,33 @@ impl SoundApp {
     }
 }
 
+fn plan_kept_notice(left: &soundcraft_engine::autosave::Leftover, why: soundcraft_engine::autosave::PlanKept) -> String {
+    use soundcraft_engine::autosave::PlanKept;
+    match why {
+        PlanKept::CatalogOff => crate::localized_format!(
+            "A take recorded into a Media Folder stays on disk while the Media Catalog is off: save your work, turn the Media Catalog back on and restart SoundCraft, then recover “{name}” again to place it.",
+            name = left.name
+        ),
+        PlanKept::NotListed => crate::localized_format!(
+            "A take recorded into a folder that is no longer in the Media Folders list stays on disk: save your work, add that folder back to the Media Folders list in Settings, then recover “{name}” again to place it.",
+            name = left.name
+        ),
+        PlanKept::Away => crate::localized_format!(
+            "A take recorded into a Media Folder that isn't connected stays on disk: save your work, reconnect that folder and restart SoundCraft, then recover “{name}” again to place it.",
+            name = left.name
+        ),
+        PlanKept::MidiUnread => crate::localized_format!(
+            "Recorded MIDI that couldn't be read stays on disk: save your work and restart SoundCraft, then recover “{name}” again to place it.",
+            name = left.name
+        ),
+        PlanKept::Unreadable => crate::localized_format!(
+            "The note about a take that was being recorded can't be read, so that take isn't placed. Its audio may be in {folder}. SoundCraft offers “{name}” again at every start until you discard it.",
+            folder = soundcraft_engine::autosave::takes_folder(left).display(),
+            name = left.name
+        ),
+    }
+}
+
 #[test]
 fn recovery_waits_for_the_open_sessions_unplaced_take_even_if_the_session_is_clean() {
     use serde_json::json;
@@ -608,7 +623,6 @@ fn recovery_waits_for_the_open_sessions_unplaced_take_even_if_the_session_is_cle
     assert!(app.ui.status.contains("Could not preserve"), "{}", app.ui.status);
     assert!(left.dir.exists());
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

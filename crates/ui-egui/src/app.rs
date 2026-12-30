@@ -21,8 +21,7 @@ mod plugins;
 pub(crate) use audio::{InputWidth, LowLatency, PendingReopen, SignalWatch, Stall};
 pub(crate) use commands::shown_section_text;
 pub(crate) use input::{HeldPress, mix_raw_input};
-pub(crate) use midi::MidiPreview;
-pub(crate) use midi::MidiTakeChanges;
+pub(crate) use midi::{MidiPreview, MidiTakeChanges, PassPlayhead};
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 pub(crate) use plugins::{HistoryMove, LinkEchoes, PluginTurn, trying_in, trying_note};
@@ -104,6 +103,7 @@ impl SoundApp {
             midi_take: Vec::new(),
             midi_take_sysex: Default::default(),
             midi_take_lost: 0,
+            midi_playhead: PassPlayhead::default(),
             midi_preview: Default::default(),
             retro: RetroBuffer::default(),
             midi_take_inputs: Vec::new(),
