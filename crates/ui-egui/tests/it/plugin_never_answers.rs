@@ -130,7 +130,7 @@ fn a_plugin_that_is_left_alone_can_be_moved_and_widened() {
     h.state_mut().run("track.change_width", json!({"track": t.0, "format": "stereo"})).unwrap();
     h.step();
     assert!(h.state().ui.status.contains("Vox"), "{}", h.state().ui.status);
-    let live = h.state().player().unwrap().capture_state(t, 0);
+    let live = h.state().player().unwrap().capture_states_of(&[(t, 0)]).pop().map(|s| s.2);
     assert_eq!(live, Some(settings(0.5)), "made again from what the session has");
     // Said once, however often the width changes.
     for format in ["mono", "stereo"] {
