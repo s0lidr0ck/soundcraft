@@ -139,6 +139,7 @@ thread_local! {
     static FORGET_GAIN_ON_ACTIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ECHO_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HIDE_GAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SHOW_DOUBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The last normalized Freq (12) value the Fixture Gain processor received on this thread,
     /// from the default the parameter starts at.
     static RECEIVED_FREQ: std::cell::Cell<f64> = const { std::cell::Cell::new(0.5) };
@@ -159,6 +160,14 @@ extern "C" fn fixture_set_activation_mode(fail_next_activate: bool, forget_gain:
 #[unsafe(no_mangle)]
 extern "C" fn fixture_set_echo_memory(enabled: bool) {
     ECHO_MEMORY.with(|c| c.set(enabled));
+}
+
+/// Test hook: while `doubled` on this thread, the gain controller shows a restored gain as twice
+/// what the component's state holds and plays (as a synth that shows its octave another way than
+/// it saves it).
+#[unsafe(no_mangle)]
+extern "C" fn fixture_set_gain_shown_doubled(doubled: bool) {
+    SHOW_DOUBLE.with(|c| c.set(doubled));
 }
 
 /// Test hook: whether the gain is a plugin that allows only one copy of itself at a time.
@@ -708,7 +717,8 @@ impl IEditControllerTrait for GainController {
         let mut bytes = [0u8; 8];
         let mut n = 0;
         if unsafe { s.read(bytes.as_mut_ptr().cast(), 8, &mut n) } == kResultOk && n == 8 {
-            self.gain.store(f64::from_le_bytes(bytes).to_bits(), Ordering::Relaxed);
+            let shown = if SHOW_DOUBLE.with(|c| c.get()) { 2.0 } else { 1.0 };
+            self.gain.store((shown * f64::from_le_bytes(bytes)).to_bits(), Ordering::Relaxed);
         }
         kResultOk
     }

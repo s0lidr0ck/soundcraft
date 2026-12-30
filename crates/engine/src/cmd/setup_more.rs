@@ -1087,6 +1087,7 @@ fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     import_groups(s, &other, links.iter().zip(&out).map(|((donor, ..), id)| (donor.0, *id)));
     s.edit.selected_tracks = out.clone();
+    e.new_plugin_instances(&out);
     Ok(json!({"tracks": out, "sources": map.len() + movies.len(), "missing": missing}))
 }
 
