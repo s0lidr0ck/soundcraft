@@ -4,7 +4,7 @@ name: Fork build
 on:
   workflow_dispatch:
 
-run-name: "Linux tests of fa329664"
+run-name: "Linux tests of c17fe25e"
 
 permissions:
   contents: read
@@ -27,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: fa3296646a4d00b6d328cb7ba80a5dccedc61b58
+          ref: c17fe25e1f43ce72093bc09865c012c9c844316c
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,32 +64,3 @@ jobs:
             echo '```'
           } >>"$GITHUB_STEP_SUMMARY"
           exit "$rc"
-  shots:
-    name: Pictures
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: storytold/craft-fonts
-          ref: bfcbf714e45a3ea8e98f88ab2b7971372a576414
-          path: craft-fonts
-          persist-credentials: false
-      - name: Draw
-        run: |
-          set -euo pipefail
-          export CRAFT_FONTS_DIR="$GITHUB_WORKSPACE/craft-fonts" CRAFT_FONTS_REQUIRED=1
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
-          sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev libgl1-mesa-dev libasound2-dev mesa-vulkan-drivers
-          mkdir -p shots
-          cargo run -p soundcraft-ui-egui --example basic_folder_shots 2>&1 | tee shots/log.txt
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: shots
-          path: shots
