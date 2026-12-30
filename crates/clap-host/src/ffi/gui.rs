@@ -560,7 +560,8 @@ impl GuiLink {
     /// Main-thread housekeeping: runs a requested `on_main_thread`, restarts a plugin that asked
     /// for it (its new latency counts from there), follows the plugin's
     /// show/hide/closed requests, and returns the parameter edits reported since the last call.
-    pub fn idle(&self) -> Vec<(u32, f64)> {
+    /// `plugin` is the name a crash in it is noted under.
+    pub fn idle(&self, plugin: &str) -> Vec<(u32, f64)> {
         if !on_main_thread() {
             return Vec::new();
         }
@@ -571,6 +572,7 @@ impl GuiLink {
         if self.host.callback.swap(false, Ordering::Relaxed) {
             // SAFETY: `plugin` is valid while `alive`; we copy its vtable struct.
             if let Some(f) = unsafe { (*g.plugin).on_main_thread } {
+                let _activity = note(crate::FORMAT, plugin, Action::Callback);
                 // SAFETY: live plugin, main thread, requested via `request_callback`.
                 unsafe { f(g.plugin) };
             }
@@ -579,7 +581,7 @@ impl GuiLink {
         // the main thread.
         unsafe { super::activation::service_restart(g.plugin, g.ports, g.latency, &self.host) };
         #[cfg(all(unix, not(target_os = "macos")))]
-        self.dispatch(&g);
+        self.dispatch(&g, plugin);
         if g.closing {
             GuiLink::close_gui(&mut g);
         } else if g.created {
@@ -755,15 +757,19 @@ impl GuiLink {
     /// Calls the plugin back for its ready descriptors and due timers (main thread, under the
     /// lock, plugin alive). One unregistered earlier in the same pass is skipped.
     #[cfg(all(unix, not(target_os = "macos")))]
-    fn dispatch(&self, g: &GuiInner) {
+    fn dispatch(&self, g: &GuiInner, plugin: &str) {
         if !g.alive {
             return;
         }
         let rl = &self.host.run_loop;
+        // With its window open these mostly drive the window, which opens only when somebody opens it.
+        let activity = |due: bool| (due && !g.created).then(|| note(crate::FORMAT, plugin, Action::Callback));
         // SAFETY: null or the plugin's static extension vtables, valid while `alive`.
         let (timer, fd) = unsafe { (g.timer.as_ref().and_then(|t| t.on_timer), g.fd.as_ref().and_then(|f| f.on_fd)) };
         if let Some(on_fd) = fd {
-            for (d, flags) in rl.ready() {
+            let ready = rl.ready();
+            let _activity = activity(!ready.is_empty());
+            for (d, flags) in ready {
                 if rl.has_fd(d) {
                     // SAFETY: live plugin, main thread, a descriptor it registered.
                     unsafe { on_fd(g.plugin, d, flags) };
@@ -771,7 +777,9 @@ impl GuiLink {
             }
         }
         if let Some(on_timer) = timer {
-            for id in rl.due(std::time::Instant::now()) {
+            let due = rl.due(std::time::Instant::now());
+            let _activity = activity(!due.is_empty());
+            for id in due {
                 if rl.has_timer(id) {
                     // SAFETY: live plugin, main thread, a timer it registered.
                     unsafe { on_timer(g.plugin, id) };
@@ -845,7 +853,7 @@ mod tests {
             // The drop let go of the link's lock and waits for the sizer's, which this thread holds.
             let _ = reached.recv();
             link.close();
-            let _ = link.idle();
+            let _ = link.idle("Fake");
         }
         true
     }
@@ -967,7 +975,7 @@ mod tests {
             let shot = link.capture_with(|_| {
                 assert!(link.busy(), "a plugin let go of on another thread would be destroyed while its window is drawn");
                 link.close();
-                let _ = link.idle();
+                let _ = link.idle("Fake");
                 assert!(!link.is_open(), "a closed editor still reads as open");
                 assert_eq!(PORTABLE_DESTROYS.load(Ordering::Relaxed), 0, "the GUI was destroyed while its window was drawn");
                 Ok((1, 1, vec![0; 4]))
@@ -975,7 +983,7 @@ mod tests {
             assert!(shot.is_err(), "a capture of a window closed meanwhile returned a picture");
             assert_eq!(PORTABLE_DESTROYS.load(Ordering::Relaxed), 1, "the deferred close never destroyed the GUI");
             assert!(link.lock().window.is_none(), "the host window outlived the close");
-            let _ = link.idle();
+            let _ = link.idle("Fake");
             assert_eq!(PORTABLE_DESTROYS.load(Ordering::Relaxed), 1, "the GUI was destroyed twice");
         })
         .unwrap();
@@ -1077,7 +1085,7 @@ mod tests {
             );
             assert!(!link.lock().alive, "the drop never killed the link");
             assert!(link.lock().window.is_none(), "the host window outlived the close");
-            let _ = link.idle();
+            let _ = link.idle("Fake");
             assert_eq!(AWAITED_DESTROYS.load(Ordering::Relaxed), 1, "the GUI wasn't destroyed exactly once");
         })
         .unwrap();
@@ -1145,7 +1153,7 @@ mod tests {
         {
             DRAWS.fetch_add(1, Ordering::Relaxed);
             link.close();
-            let _ = link.idle();
+            let _ = link.idle("Fake");
         }
         // SAFETY: default handling of a message for the window it was sent to.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -1251,9 +1259,9 @@ mod tests {
                 sizer.user_resized(500.0, 350.0, |_, _| {});
                 assert_eq!(DESTROYS_IN_ADJUST.load(Ordering::Relaxed), 0, "the GUI was destroyed under adjust_size");
                 assert!(!link.is_open(), "a closed editor still reads as open");
-                link.idle();
+                link.idle("Fake");
                 assert_eq!(DESTROYS.load(Ordering::Relaxed), 1, "the deferred close never destroyed the GUI");
-                link.idle();
+                link.idle("Fake");
                 assert_eq!(DESTROYS.load(Ordering::Relaxed), 1, "the GUI was destroyed twice");
             })
             .expect("spawn")
