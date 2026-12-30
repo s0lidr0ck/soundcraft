@@ -134,9 +134,9 @@ fn same_material(s: &Session, clips: &[Clip], a: &Clip, b: &Clip) -> bool {
     match a.length.abs_diff(b.length) {
         _ if longer(s, a, b) == 0.0 => {
             if same_loop {
-                // As long in samples, but not in beats: an import can do that to a copy, and a cut to a piece of one.
+                // As long in samples, but not in beats: the tempo changed after the loop was made, or one is a piece of a copy.
                 let same_beats = (size(s, a) - size(s, b)).abs() < ROUNDED_TICKS;
-                (same_beats || same_content(a, b)) && !pieces(s, clips, a, b)
+                if same_beats || same_content(a, b) { !pieces(s, clips, a, b) } else { !piece_beside_whole(s, clips, a, b) }
             } else {
                 same_content(a, b)
             }
@@ -145,6 +145,34 @@ fn same_material(s: &Session, clips: &[Clip], a: &Clip, b: &Clip) -> bool {
         1 | 2 => same_loop && same_content(a, b) && !pieces(s, clips, a, b),
         _ => false,
     }
+}
+
+/// Whether the MIDI clip `short` plays the notes that `long` has from tick `from` on, as a piece of a split copy does. A
+/// whole copy that lost its last notes to a slower tempo still holds them behind its end.
+fn plays_part_of(s: &Session, long: &Clip, short: &Clip, from: f64) -> bool {
+    let (ClipContent::Midi { sequence: whole }, ClipContent::Midi { sequence: part }) = (&long.content, &short.content) else { return false };
+    let (from, len) = (from.round() as i64, size(s, short).round() as i64);
+    let there = whole.notes.iter().filter(|n| (from..from.saturating_add(len)).contains(&n.start));
+    // A split is on a whole tick, so it can be one off.
+    there.clone().count() == part.notes.len()
+        && there.zip(&part.notes).all(|(n, m)| n.pitch == m.pitch && n.start.saturating_sub(from).abs_diff(m.start) <= 1)
+}
+
+/// Whether one of `a` and `b`, which follow each other in one loop at two tempos and are equally long in samples, is only a
+/// piece of a copy: it plays a part of the other one, or the rest of its copy, with notes of its own, is on its other side.
+fn piece_beside_whole(s: &Session, clips: &[Clip], a: &Clip, b: &Clip) -> bool {
+    let (first, second) = if a.start <= b.start { (a, b) } else { (b, a) };
+    let by = size(s, first) - size(s, second);
+    let (long, short, from) = if by > 0.0 { (first, second, 0.0) } else { (second, first, -by) };
+    let rest = |x: &Clip| {
+        let beside = if by > 0.0 { x.start == short.end() } else { x.end() == short.start };
+        beside
+            && x.loop_id == short.loop_id
+            && size(s, x) + size(s, short) <= size(s, long) + ROUNDED_TICKS
+            && !same_content(x, short)
+            && !same_content(x, long)
+    };
+    plays_part_of(s, long, short, from) || clips.iter().any(rest)
 }
 
 /// Whether `a` and `b`, two clips of one loop, are pieces of copies that were split. Pieces can hold the same when a phrase
@@ -168,7 +196,15 @@ fn pieces(s: &Session, clips: &[Clip], a: &Clip, b: &Clip) -> bool {
     // copy of theirs: it is a copy that was pulled out longer, or one that an import brought to a slower part of the song.
     let rounded = if matches!(a.content, ClipContent::Midi { .. }) { ROUNDED_TICKS } else { 2.0 };
     let whole = size(s, a) + size(s, b) - rounded;
-    clips.iter().any(|x| x.loop_id == a.loop_id && size(s, x) >= whole && !(same_content(a, b) && same_content(a, x)))
+    // One that is just as long in samples can be a copy like them at a faster tempo, when at least two of the three hold the
+    // same: then they are only pieces of it if they play its two parts.
+    let (first, second) = if a.start <= b.start { (a, b) } else { (b, a) };
+    let faster = |x: &Clip| {
+        x.length == a.length
+            && (same_content(a, b) || same_content(a, x) || same_content(b, x))
+            && !(plays_part_of(s, x, first, 0.0) && plays_part_of(s, x, second, size(s, first)))
+    };
+    clips.iter().any(|x| x.loop_id == a.loop_id && size(s, x) >= whole && !(same_content(a, b) && same_content(a, x) || faster(x)))
 }
 
 /// Whether `short` is the last iteration of `full`'s loop, cut short at its end. It shares the loop,
