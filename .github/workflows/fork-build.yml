@@ -1,0 +1,66 @@
+name: Fork build
+
+# Test branch only: runs the workspace tests on Linux for one fixed commit. Not for the PR.
+on:
+  workflow_dispatch:
+
+run-name: "Linux tests of 94c5cafa"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: 1
+
+jobs:
+  tests:
+    name: Tests (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 94c5cafadf97efb010599a7ab5eb6c4f1bda4423
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: bfcbf714e45a3ea8e98f88ab2b7971372a576414
+          path: craft-fonts
+          persist-credentials: false
+      - name: Rust, nextest and packages
+        run: |
+          set -euo pipefail
+          {
+            echo "CRAFT_FONTS_DIR=$GITHUB_WORKSPACE/craft-fonts"
+            echo "CRAFT_FONTS_REQUIRED=1"
+          } >>"$GITHUB_ENV"
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev libgl1-mesa-dev libasound2-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: tests-linux
+      - name: Nextest
+        run: cargo nextest --version || cargo install cargo-nextest --version 0.9.150 --locked
+      - name: Tests
+        run: |
+          set -uo pipefail
+          mkdir -p .config
+          printf '\n[profile.fork-build]\nfail-fast = false\n' >>.config/nextest.toml
+          NEXTEST_PROFILE=fork-build cargo xtask test 2>&1 | tee "$RUNNER_TEMP/t.log"
+          rc="${PIPESTATUS[0]}"
+          {
+            echo '```'
+            sed $'s/\x1b\\[[0-9;]*m//g' "$RUNNER_TEMP/t.log" | grep -E '^ *(Summary|FAIL|TIMEOUT|SIG|error|test result)' | awk '!seen[$0]++' | head -60
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+          exit "$rc"
