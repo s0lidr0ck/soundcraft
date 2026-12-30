@@ -69,11 +69,11 @@ pub use record::{
 pub(crate) use record::{deleted_from_connected_folder, place_recording_reporting, take_file};
 pub use render::{
     FailedPlugin, MissingAudio, MissingPlugin, NAMED_MISSING_AUDIO, commit_track, consolidate, fit_name, merge_to_stereo, name_part, refuse_longer,
-    render_clip_gain, render_limit, sanitize_name,
+    render_clip_gain, render_limit, sanitize_name, sounding_end,
 };
 pub(crate) use render::{
-    add_rendered, begin_rendered, end_rendered, missing_audio, note_failed_plugins, note_missing_plugins, refuse_missing_clip, render_track_checked,
-    report_failed_plugins, report_missing_audio, report_missing_plugins, with_ending,
+    add_rendered, begin_rendered, end_rendered, last_ring_tick, missing_audio, note_failed_plugins, note_missing_plugins, refuse_missing_clip,
+    render_track_checked, report_failed_plugins, report_missing_audio, report_missing_plugins, with_ending,
 };
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
