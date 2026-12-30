@@ -21,7 +21,6 @@ mod strip_silence;
 #[cfg(test)]
 use audiosuite::SPEED_RAMP_CHOICES;
 use audiosuite::audiosuite_window;
-pub(crate) use files::ask_before_replacing;
 pub use files::{NotUnicode, ask_to_save, open_path, open_session_bytes, opens_session, run_or_ask, takes_path, unicode};
 use files::{OPEN_PENDING, open_pending_session, path_dialog, templates_folder};
 pub(crate) use files::{default_dir, opened};
@@ -1991,9 +1990,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         keep = false;
         action = None;
     }
+    let mut done = false;
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
     if let Some((cmd, params)) = action {
-        keep = run_dialog_action(app, &mut d, &cmd, params);
+        (keep, done) = run_dialog_action(app, &mut d, &cmd, params);
     }
     // A publication began before the save: it is refused, so what waited on it is dropped. Say so.
     if saving && crate::bounce::publishing(app) && app.dialogs.after_save.take().is_some() {
@@ -2001,7 +2001,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.ui.say(crate::localization::text("Wait for the bounce to finish publishing: nothing was saved and the session stays open").to_owned());
     }
     if saving {
-        run_after_save(app);
+        run_after_save(app, done);
     }
     if keep {
         app.dialogs.open = Some(d);
@@ -2033,21 +2033,28 @@ fn cancel_opening_for_quit(app: &mut SoundApp, d: &Dialog, answered: bool) {
     }
 }
 
-/// Carries on with what waited on a save, once the save worked.
-fn run_after_save(app: &mut SoundApp) {
-    if let Some((then, params)) = app.dialogs.after_save.take() {
-        if app.engine.is_dirty() {
-            // The save did not finish: what it was to carry on with does not run.
-            app.dialogs.save_declined += 1;
-            return;
-        }
-        if then == "app.quit" {
-            crate::opening::cancel(app);
-        }
-        if let Err(e) = run_then(app, &then, params, true) {
-            app.ui.status = crate::localization::error_text(&e);
-            app.dialogs.save_declined += 1;
-        }
+/// Goes on with what waited for a save, once it is `done`: a failed one goes no further, also when the session had no
+/// change of its own to save.
+fn run_after_save(app: &mut SoundApp, done: bool) {
+    let Some((then, params)) = app.dialogs.after_save.take() else { return };
+    if !done || app.engine.is_dirty() {
+        // The save did not finish: what it was to carry on with does not run.
+        app.dialogs.save_declined += 1;
+        return;
+    }
+    if !app.unstored_plugins.is_empty() {
+        // Saved, but without a change made in a plugin's window: ask again, now that the user can know.
+        let why = "The session was saved, but a plugin's newest settings couldn't be read. Save tries again, Don't Save goes on without them.";
+        app.ui.say(crate::localization::text(why).to_owned());
+        app.dialogs.open = Some(Dialog::SaveChanges { then: (then, params) });
+        return;
+    }
+    if then == "app.quit" {
+        crate::opening::cancel(app);
+    }
+    if let Err(e) = run_then(app, &then, params, crate::opening::after_save) {
+        app.ui.status = crate::localization::error_text(&e);
+        app.dialogs.save_declined += 1;
     }
 }
 
@@ -2095,8 +2102,8 @@ fn relink_form(form: &mut Dialog, ui: &mut egui::Ui, services: &crate::Services,
         .then(|| ("media.relink".into(), json!({"source": source.0, "path": path, "allow_unverified": true})))
 }
 
-/// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open.
-fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, mut params: Value) -> bool {
+/// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open and whether the command went through.
+fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, mut params: Value) -> (bool, bool) {
     // A new send starts at the Sends Default to preference, as from the send menu; re-targeting keeps the send's level.
     if let Dialog::SendToNewTrack(d) = d
         && d.new_send
@@ -2106,18 +2113,18 @@ fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, mut params: 
     if cmd == "file.import_audio" {
         // Decoded in the background so a long file doesn't freeze the app (#597).
         crate::import::start(app, params);
-        return d.floats();
+        return (d.floats(), true);
     }
     if cmd == "file.import_video" {
         // Read, and its soundtrack decoded, in the background too (#2252).
         crate::import::start_video(app, params);
-        return d.floats();
+        return (d.floats(), true);
     }
-    match run_then(app, cmd, params, matches!(d, Dialog::SaveChanges { .. })) {
+    match run_then(app, cmd, params, if matches!(d, Dialog::SaveChanges { .. }) { crate::opening::answer } else { crate::opening::run }) {
         Ok(v) => {
             // A save that couldn't copy a file asks for it back and for another save: closing or replacing the
             // session now would hide that, and lose the audio the next save needs.
-            if cmd.starts_with("session.save") && v["warning"].is_string() {
+            if cmd.starts_with("session.save") && crate::app::save_left_audio_out(&v) {
                 app.dialogs.after_save = None;
                 app.dialogs.pending_session = None;
             }
@@ -2135,7 +2142,7 @@ fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, mut params: 
             app.dialogs.save_declined += u64::from(matches!(d, Dialog::SaveChanges { .. }));
             if let Dialog::RelinkAudio { error, .. } = d {
                 *error = app.ui.status.clone();
-                return true;
+                return (true, false);
             }
             // Elastic Properties stays open too, with the reason under its field: the clips can't be stretched that far.
             if let Dialog::Elastic { ratio: Some(ratio), refused, .. } = d {
@@ -2143,15 +2150,15 @@ fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, mut params: 
                 app.ui.say(why.clone());
                 app.dialogs.refusal = Some(why.clone());
                 *refused = Some((*ratio, why));
-                return true;
+                return (true, false);
             }
             // A floating window (Strip Silence) stays open as it does on success, so the selection or settings can be
             // corrected. A group the command refuses (a name already in use) keeps its form, so what was typed and
             // ticked can be corrected instead of entered again.
-            return d.floats() || matches!(d, Dialog::Group { .. });
+            return (d.floats() || matches!(d, Dialog::Group { .. }), false);
         }
     }
-    d.floats()
+    (d.floats(), true)
 }
 
 /// The whole-number range a number dialog's command takes, if it takes only whole numbers.
@@ -2169,8 +2176,8 @@ fn number_params(cmd: &str, key: &str, value: f64) -> Value {
     if key == "by_seconds" { json!({"by": {"seconds": value}}) } else { json!({key: value}) }
 }
 
-/// Runs a dialog's command, or what `SaveChanges` carries on with (`answering`).
-fn run_then(app: &mut SoundApp, cmd: &str, params: Value, answering: bool) -> Result<Value, String> {
+/// Runs a dialog's command, or what `SaveChanges` carries on with, through `open`.
+fn run_then(app: &mut SoundApp, cmd: &str, params: Value, open: fn(&mut SoundApp, &str, Value) -> Result<Value, String>) -> Result<Value, String> {
     if cmd == OPEN_PENDING {
         open_pending_session(app);
         return Ok(Value::Null);
@@ -2181,7 +2188,7 @@ fn run_then(app: &mut SoundApp, cmd: &str, params: Value, answering: bool) -> Re
         app.bounce_close_decided = true;
         return Ok(Value::Null);
     }
-    if answering { crate::opening::answer(app, cmd, params) } else { crate::opening::run(app, cmd, params) }
+    open(app, cmd, params)
 }
 
 /// Cancel/OK row; returns true when OK was pressed (or Enter).
@@ -2917,6 +2924,49 @@ mod tests {
         assert_eq!(app.engine.session().tracks.len(), tracks);
     }
 
+    /// Save in the question about a plugin's change goes on only when that change is in the file: it asks again when the
+    /// plugin still can't be read, and a save that fails leaves the session open.
+    #[test]
+    fn save_goes_on_only_when_the_plugin_change_is_saved() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-save-unread-plugin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let (mut app, readable) = crate::tests::app_with_an_unread_change();
+        app.run("session.save_as", json!({"path": dir.join("Song.scraft")})).unwrap();
+        let tracks = app.engine.session().tracks.len();
+        let press_save = |app: &mut SoundApp| {
+            for _ in 0..3 {
+                dialog_frame(&ctx, app, vec![]);
+            }
+            let press = key(egui::Key::Enter, egui::Modifiers::NONE);
+            let mut release = press.clone();
+            if let egui::Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+            }
+            dialog_frame(&ctx, app, vec![press]);
+            dialog_frame(&ctx, app, vec![release]);
+        };
+        assert!(ask_to_save(&mut app, "session.close", &json!({})));
+        press_save(&mut app);
+        assert_eq!(app.engine.session().tracks.len(), tracks, "not read: the session stays");
+        assert_eq!(app.dialogs.open_name(), Some("save_changes"), "and the question comes again");
+
+        // A file where the folder to save into should be.
+        let song = app.engine.path.clone().unwrap();
+        app.engine.path = Some(format!("{song}/in the way.scraft"));
+        press_save(&mut app);
+        assert_eq!(app.engine.session().tracks.len(), tracks, "a failed save goes no further: {}", app.ui.status);
+        assert_eq!(app.dialogs.open_name(), None, "{}", app.ui.status);
+
+        app.engine.path = Some(song);
+        readable.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(ask_to_save(&mut app, "session.close", &json!({})));
+        press_save(&mut app);
+        assert!(app.engine.session().tracks.is_empty(), "saved, so the session closes: {}", app.ui.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A save that couldn't copy a linked file keeps the session open with its warning. Once the file is back, the
     /// same answer saves and closes.
     #[test]
@@ -3003,7 +3053,7 @@ mod tests {
             assert!(app.bounce.is_some() && std::time::Instant::now() < deadline, "{}", app.ui.status);
             crate::bounce::step(&mut app, &ctx);
         }
-        assert!(run_then(&mut app, "app.quit", json!({}), false).is_ok());
+        assert!(run_then(&mut app, "app.quit", json!({}), crate::opening::run).is_ok());
         assert!(!app.quit_requested, "the quit waits for the write");
         let mut closed = false;
         while app.bounce.is_some() {
