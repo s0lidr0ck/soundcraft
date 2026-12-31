@@ -183,14 +183,27 @@ fn capture(path: &Path) -> Option<craft_media_catalog::ManagedWave> {
     craft_media_catalog::ManagedWave::from_capture(path)
 }
 
-/// Whether `src` plays the take recorded at `path` under the name it got in its Media Folder.
-pub(crate) fn plays_take(src: &soundcraft_model::Source, path: &Path) -> bool {
+/// Whether `src` is the take recorded at `path`. In a Media Folder, by the identity the recording got
+/// before it began: `src` plays it under the name it was published under there, or keeps its audio
+/// with the session because it couldn't be published ([`recording_identity`]). One in the session's
+/// own folder has no identity: its name and its file's length at the session's rate `hz` must fit.
+pub(crate) fn is_take(src: &soundcraft_model::Source, path: &Path, hz: u32) -> bool {
+    let recorded = recording_identity(path);
+    if recorded.is_some() {
+        return src.media_identity == recorded || src.original_media_identity == recorded;
+    }
+    src.name == take_name(path) && measure_take_file(path, hz).is_ok_and(|file| u64::try_from(file.len) == Ok(src.frames))
+}
+
+/// The identity of the recording at `path`, when it is one in a Media Folder. A source that keeps the
+/// audio of a take that couldn't be published there holds it as its original's.
+fn recording_identity(path: &Path) -> Option<soundcraft_model::MediaIdentity> {
     #[cfg(any(unix, windows))]
-    return capture(path).is_some_and(|wave| src.media_identity == Some(soundcraft_model::MediaIdentity::BroadcastWave(wave.umid())));
+    return capture(path).map(|wave| soundcraft_model::MediaIdentity::BroadcastWave(wave.umid()));
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (src, path);
-        false
+        let _ = path;
+        None
     }
 }
 
@@ -850,6 +863,8 @@ struct TakeLoad {
 
 /// A take file's audio at the session's rate `hz` (converted at `quality`), and what the file says about itself.
 fn decode_take(path: &Path, hz: u32, quality: SrcQuality) -> Result<(AudioBuffer, craft_audio::AudioInfo), EngineError> {
+    #[cfg(test)]
+    crate::autosave::drive_goes_away_at(path, true);
     let bytes = read_file(path)?;
     let (info, mut buf) = craft_audio::decode(&bytes, None).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
     if buf.sample_rate != hz && buf.sample_rate > 0 {
@@ -897,7 +912,7 @@ thread_local! {
 /// [`FAIL_TAKE_READ_OF`]).
 #[cfg(test)]
 fn injected_read_failure(path: &Path) -> Result<(), EngineError> {
-    crate::autosave::drive_goes_away_at(path);
+    crate::autosave::drive_goes_away_at(path, false);
     let named = FAIL_TAKE_READ_OF.with_borrow(|name| name.is_some_and(|name| path.file_name().is_some_and(|f| f.to_string_lossy().contains(name))));
     if FAIL_TAKE_READS.get() || named {
         let err = std::io::Error::other("injected read failure");
@@ -1026,8 +1041,9 @@ fn place_take(
             x.time_reference = stamp.time_reference;
             // (whole, also where it holds a dot: recovery looks for it)
             x.name.clone_from(&name);
-            if let Some(link) = file.link {
-                link.attach(x);
+            match file.link {
+                Some(link) => link.attach(x),
+                None => x.original_media_identity = recording_identity(&file.recorded),
             }
         }
         sources.push((src, name, span));
@@ -1057,7 +1073,7 @@ fn place_take(
 /// from what was decoded: a pass it cuts short is kept only past its middle, as when recording
 /// stops (of any length when the pass was cut off). When no pass is kept (a loop take stopped before the middle of its first pass), the
 /// take's files are returned as unused, so a finished recording removes them; a kept take keeps
-/// them all. A take in a Media Folder that ends at a file that can't be read keeps every pass it
+/// them all. A take that ends at a file that can't be read now, but may be later, keeps every pass it
 /// reached, since recovery goes on after what is placed now. In that recovery, the files placed
 /// before hold their place in the take, and only what the others hold of each pass is placed.
 fn place_loop_take(
@@ -1113,7 +1129,8 @@ fn place_loop_take(
         }
         covered = span.end;
     }
-    let goes_on = goes_on || (managed && !problems.is_empty());
+    // (the drive of a take in the session's folder can also go after a file's length was read)
+    let goes_on = goes_on || problems.iter().any(|(path, _)| managed || crate::autosave::may_come_back(path));
     if kept_passes.last().is_some_and(|(_, kept, _)| kept.end > covered) {
         kept_passes = kept_of(covered, if goes_on { Ended::CutOff } else { ended });
     }
@@ -1350,8 +1367,9 @@ fn place_loop_takes(
                 x.name = f.name;
                 x.unsaved = f.unsaved;
                 x.time_reference = stamp.time_reference;
-                if let Some(link) = f.link {
-                    link.attach(x);
+                match f.link {
+                    Some(link) => link.attach(x),
+                    None => x.original_media_identity = recording_identity(&f.recorded),
                 }
             }
             placed.push((f.recorded, src));
