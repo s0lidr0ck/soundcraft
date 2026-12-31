@@ -113,3 +113,115 @@ fn the_list_of_presets_opens_in_the_window() {
     let info = soundcraft_dsp::plugin_info("saturator").unwrap();
     assert_eq!(first(&h, 0), info.params[0].default, "the only preset is the factory default");
 }
+
+const HOSTED: &str = "clap:org.soundcraft.test.gain";
+
+/// What the hosted test plugin saves of itself: its gain, and a mode.
+fn state(gain: f64) -> Vec<u8> {
+    [gain, 0.0].into_iter().flat_map(f64::to_le_bytes).collect()
+}
+
+/// The hosted plugin twice on one track, playing, the first one's window open and presets in `dir`.
+fn hosted(dir: &std::path::Path) -> Harness<'static, SoundApp> {
+    crate::track_preset_state::install_clap_fixture();
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
+    for slot in 0..2 {
+        engine.execute("mix.insert", &json!({"track": "Vox", "slot": slot, "plugin": HOSTED})).unwrap();
+    }
+    let player = soundcraft_playback::Player::new(engine.session_arc());
+    let mut app = SoundApp::new(engine, Some(player), Services::default());
+    app.preset_dir = Some(dir.to_owned());
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    run(&mut h, "window.plugin", 0, json!({}));
+    h
+}
+
+/// What the plugin that plays in `slot` holds now.
+fn live(h: &Harness<SoundApp>, slot: usize) -> Vec<u8> {
+    h.state().player().unwrap().capture_states().into_iter().find(|(_, s, _)| *s == slot).unwrap().2
+}
+
+/// Gives the plugin in `slot` a setting that isn't among the parameters SoundCraft stores.
+fn set_inside(h: &mut Harness<SoundApp>, slot: usize, gain: f64) {
+    run(h, "mix.insert_state", slot, json!({"state": soundcraft_model::b64::encode(&state(gain))}));
+    assert_eq!(live(h, slot), state(gain));
+}
+
+#[test]
+fn a_hosted_plugins_own_settings_are_compared_and_pasted_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = hosted(dir.path());
+    set_inside(&mut h, 0, 0.5);
+    run(&mut h, "window.plugin_compare", 0, json!({"side": "b"}));
+    assert_eq!(live(&h, 0), state(0.5), "B starts as a copy");
+    set_inside(&mut h, 0, 0.25);
+    run(&mut h, "window.plugin_compare", 0, json!({"side": "a"}));
+    assert_eq!(live(&h, 0), state(0.5));
+    run(&mut h, "window.plugin_compare", 0, json!({"side": "b"}));
+    assert_eq!(live(&h, 0), state(0.25));
+
+    run(&mut h, "window.plugin_copy_settings", 0, json!({}));
+    run(&mut h, "window.plugin_paste_settings", 1, json!({}));
+    assert_eq!(live(&h, 1), state(0.25));
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(4);
+    assert_ne!(live(&h, 1), state(0.25), "pasting is one undo step");
+}
+
+#[test]
+fn a_hosted_plugins_preset_brings_all_of_its_settings_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = hosted(dir.path());
+    let fresh = live(&h, 0);
+    set_inside(&mut h, 0, 0.25);
+    h.get_by_label("Save").click();
+    h.run_steps(3);
+    let saves = h.query_all_by_role_and_label(egui::accesskit::Role::Button, "Save");
+    saves.max_by(|a, b| a.rect().top().total_cmp(&b.rect().top())).unwrap().click();
+    h.run_steps(4);
+    let name = h.state().engine.session().track_by_name("Vox").unwrap().mixer.inserts[0].as_ref().unwrap().preset.clone();
+    assert!(!name.is_empty(), "saved: {}", h.state().ui.status);
+    let edited = |h: &Harness<SoundApp>| h.query_by_label(&format!("{name}, edited, Presets")).is_some();
+    assert!(!edited(&h));
+
+    run(&mut h, "mix.insert_params", 0, json!({"params": {"7": 2.0}}));
+    assert!(edited(&h), "a parameter the preset doesn't set");
+    run(&mut h, "window.plugin_preset", 0, json!({"preset": name}));
+    assert_eq!(live(&h, 0), state(0.25));
+    assert!(!edited(&h));
+    run(&mut h, "window.plugin_preset", 0, json!({"preset": "<factory default>"}));
+    assert_eq!(live(&h, 0), fresh);
+
+    // From before presets kept the plugin's own state: only its parameters change.
+    let folder = std::fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap().path();
+    set_inside(&mut h, 0, 0.25);
+    std::fs::write(folder.join("Old.json"), json!({"plugin": HOSTED, "params": {"7": 1.5}}).to_string()).unwrap();
+    run(&mut h, "window.plugin_preset", 0, json!({"preset": "Old"}));
+    let set = |h: &Harness<SoundApp>| h.state().engine.session().track_by_name("Vox").unwrap().mixer.inserts[0].as_ref().unwrap().params["7"];
+    assert_eq!((set(&h), live(&h, 0)), (1.5, state(0.25)));
+    let foreign = json!({"plugin": "clap:another", "params": {}, "state": soundcraft_model::b64::encode(&state(0.75))});
+    std::fs::write(folder.join("Foreign.json"), foreign.to_string()).unwrap();
+    assert!(try_run(&mut h, "window.plugin_preset", 0, json!({"preset": "Foreign"})).is_err());
+    assert_eq!((set(&h), live(&h, 0)), (1.5, state(0.25)), "another plugin's state never reaches it");
+}
+
+#[test]
+fn a_hosted_plugins_header_has_room_for_all_its_buttons() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = hosted(dir.path());
+    let names = ["Next preset", "Save", "A, Compare settings", "B, Compare settings", "Copy", "Paste", "More"];
+    let rects = names.map(|name| h.get_by_role_and_label(egui::accesskit::Role::Button, name).rect());
+    for (pair, name) in rects.windows(2).zip(names) {
+        // Joined buttons share an edge.
+        assert!(pair[1].left() >= pair[0].right() - 1.5, "{name}: {pair:?}");
+    }
+    assert!(rects[6].right() < h.get_by_label_contains("Close").rect().right() + 1.0, "{rects:?}");
+}

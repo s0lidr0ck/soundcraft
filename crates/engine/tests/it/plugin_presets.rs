@@ -157,6 +157,43 @@ fn an_insert_linked_to_it_takes_the_preset_too() {
     assert_eq!((insert(0).state, insert(0).params), (insert(1).state, insert(1).params));
 }
 
+/// What the CLAP test plugin saves of itself: its gain, and a mode.
+fn clap_state(gain: f64) -> String {
+    let bytes: Vec<u8> = [gain, 0.0].into_iter().flat_map(f64::to_le_bytes).collect();
+    soundcraft_model::b64::encode(&bytes)
+}
+
+#[test]
+fn settings_kept_elsewhere_replace_all_of_a_hosted_plugins_in_one_undo_step() {
+    const SET: &str = "mix.set_plugin_settings";
+    let gain = "clap:org.soundcraft.test.gain";
+    crate::clap_e2e::install_fixture();
+    let mut e = engine_with(gain, 200.0);
+    let start = peak(&e);
+    run(&mut e, "mix.insert_params", json!({"params": {"7": 2.0}})).unwrap();
+    let loud = peak(&e);
+    run(&mut e, SET, json!({"plugin": gain, "state": clap_state(0.25), "params": {}, "preset": "Quiet"})).unwrap();
+    assert!(peak(&e) < start * 0.75, "the old value isn't sent over the state: {} of {start}", peak(&e));
+    assert_eq!(e.session().tracks[0].mixer.inserts[0].as_ref().unwrap().preset, "Quiet");
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert!((peak(&e) - loud).abs() < 1e-6);
+    run(&mut e, SET, json!({"plugin": gain, "state": null, "params": {}})).unwrap();
+    assert!((peak(&e) - start).abs() < 1e-6, "no state is what the plugin starts with");
+
+    let revision = e.revision;
+    for bad in [
+        json!({"plugin": "clap:another", "state": null, "params": {}}),
+        json!({"plugin": gain, "params": {}}),
+        json!({"plugin": gain, "state": "not base64!", "params": {}}),
+        json!({"plugin": gain, "state": null, "params": {"no such": 1.0}}),
+        json!({"plugin": gain, "state": null, "params": {"7": "loud"}}),
+    ] {
+        assert!(run(&mut e, SET, bad.clone()).is_err(), "{bad}");
+        assert!(e.plugin_slots_moved(SET, &bad).is_empty(), "{bad}");
+    }
+    assert_eq!(e.revision, revision, "a refused one changes nothing");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_linked_folder_is_named_among_the_skipped() {
