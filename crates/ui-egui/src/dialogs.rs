@@ -12,6 +12,7 @@ use soundcraft_model::{BitDepthSetting, BusId, Clip, ClipContent, ClipId, GroupI
 use soundcraft_time::Samples;
 use std::sync::Arc;
 
+mod aaf_export;
 mod audiosuite;
 pub mod delete_playlists;
 mod files;
@@ -29,6 +30,7 @@ use strip_silence::{AUTO_NAME_LABELS, STRIP_NAME_LABELS, StripRectangles, StripV
 pub use strip_silence::{StripRects, strip_silence_rectangles};
 
 pub mod new_tracks;
+mod old_preset;
 pub mod ops_windows;
 pub mod plugin_crash;
 pub mod position_forms;
@@ -220,6 +222,13 @@ pub enum Dialog {
     },
     SaveChanges {
         then: (String, Value),
+    },
+    AafExport(aaf_export::AafExport),
+    AafExported(aaf_export::AafExported),
+    /// `load`ed a track preset too old to describe its audio: whether to use what this session has under its ids.
+    OldPreset {
+        load: (String, Value),
+        sounds: Vec<old_preset::Sound>,
     },
     /// `save` would replace what something else wrote to the session's file since it was opened or saved here.
     FileChanged {
@@ -436,6 +445,8 @@ impl Dialogs {
             Dialog::DeleteTracks { .. } => "delete_tracks",
             Dialog::DeletePlaylists { .. } => "delete_unused_playlists",
             Dialog::PathPrompt { .. } => "path",
+            Dialog::AafExport(_) => "aaf_export",
+            Dialog::AafExported(_) => "aaf_exported",
             Dialog::Number { .. } => "number",
             Dialog::TempoChange { .. } => "tempo_change",
             Dialog::KeyChange { .. } => "key_change",
@@ -454,6 +465,7 @@ impl Dialogs {
             Dialog::ScoreSetup { .. } => "score_setup",
             Dialog::SaveChanges { .. } => "save_changes",
             Dialog::FileChanged { .. } => "file_changed",
+            Dialog::OldPreset { .. } => "old_preset",
         })
     }
 
@@ -517,6 +529,7 @@ impl Dialogs {
                     | Dialog::ScrollToTrack(_)
                     | Dialog::SendToNewTrack(_)
                     | Dialog::FileChanged { .. }
+                    | Dialog::OldPreset { .. }
             )
         ) {
             self.open = None;
@@ -647,7 +660,7 @@ impl Dialogs {
     }
 
     /// Undo or Redo ran. They roll the session's id counter back, so a track, clip or group made afterwards can take the
-    /// id of one an open Delete Track or Clear question, rename form or group dialog (Create, Modify or Duplicate)
+    /// id of one an open Delete Track, Clear or older preset question, rename form or group dialog (Create, Modify or Duplicate)
     /// names: close it rather than let it delete, remove, rename or change the wrong one, and drop an OK a host client
     /// gave the rename form before this pass, which would otherwise still be applied.
     pub(crate) fn history_moved(&mut self) {
@@ -667,6 +680,7 @@ impl Dialogs {
                     | Dialog::ClipGain { .. }
                     | Dialog::AutoRename { .. }
                     | Dialog::Elastic { .. }
+                    | Dialog::OldPreset { .. }
             )
         ) {
             self.open = None;
@@ -786,6 +800,11 @@ impl Dialogs {
         self.after_save.take_if(|(then, _)| then == id);
     }
 
+    /// Drops what was to follow a save chosen in `SaveChanges`; whether there was anything.
+    pub(crate) fn stay_after_save(&mut self) -> bool {
+        self.after_save.take().is_some()
+    }
+
     /// Open the dialog for a command; false when it opens none: the command has no dialog, or nothing to show in it, or
     /// must wait for the take being recorded (running it then says why). A pending Save-then-continue action is then left
     /// in place.
@@ -826,6 +845,7 @@ impl Dialogs {
                 return self.open_clear(e, ed.selected_clips.clone(), ed.selected_sources.clone());
             }
             "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
+            "file.export_aaf" => Dialog::AafExport(aaf_export::AafExport::new(e, &home)),
             "track.delete" => return self.open_delete_tracks(e, e.target_tracks()),
             // The command says why there is nothing to scroll to.
             "track.scroll_to" if e.session().tracks.is_empty() => return false,
@@ -1464,6 +1484,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::NewSession { .. } => "New Session",
         Dialog::TrackBounce(_) => "Bounce Tracks to Audio",
         Dialog::Bounce { .. } => "Bounce Mix",
+        Dialog::AafExport(_) | Dialog::AafExported(_) => "Export AAF",
         Dialog::ClipGain { .. } => "Clip Gain",
         Dialog::ScrollToTrack(_) => "Scroll to Track",
         Dialog::RenameTrack { .. } => "Rename Track",
@@ -1500,6 +1521,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
         Dialog::SaveChanges { .. } => "Unsaved Changes",
         Dialog::FileChanged { .. } => "Session File Changed",
+        Dialog::OldPreset { .. } => "Older Track Preset",
     }
 }
 
@@ -1913,6 +1935,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     action = params.map(|p| ("clip.loop".into(), p));
                 }
             }
+            Dialog::OldPreset { load, sounds } => action = old_preset::form(ui, load, sounds, enter),
             Dialog::FileChanged { save } => {
                 let name = &app.engine.session().name;
                 ui.label(crate::localized_format!("“{name}” was changed outside this window since you last opened or saved it.", name = name));
@@ -1967,6 +1990,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     });
                 }
             }
+            Dialog::AafExport(form) => action = form.show(app, ui, enter),
+            Dialog::AafExported(done) => keep &= !done.show(ui, enter),
         }
     };
     // Hosted forms handle their own keys. Strip Silence keeps its layer for deciding which Enter can remove audio.
@@ -2054,7 +2079,13 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let mut done = false;
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
     if let Some((cmd, params)) = action {
-        (keep, done) = submit_dialog(app, ctx, &mut d, &cmd, params);
+        if cmd == "file.export_aaf" {
+            let result = run_then(app, &cmd, params, crate::opening::run);
+            done = result.is_ok();
+            keep = aaf_export::finish(app, &mut d, result);
+        } else {
+            (keep, done) = submit_dialog(app, ctx, &mut d, &cmd, params);
+        }
     }
     // A publication began before the save: it is refused, so what waited on it is dropped. Say so.
     if saving && crate::bounce::publishing(app) && app.dialogs.after_save.take().is_some() {
@@ -2216,6 +2247,8 @@ fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, mut params: 
         crate::import::start_video(app, params);
         return (d.floats(), true);
     }
+    // Asked once: a load with `use_sources` has its answer.
+    let (path, answered) = (params["path"].clone(), !params["use_sources"].is_null());
     match run_then(app, cmd, params, if matches!(d, Dialog::SaveChanges { .. }) { crate::opening::answer } else { crate::opening::run }) {
         Ok(v) => {
             // A save that couldn't copy a file asks for it back and for another save: closing or replacing the
@@ -2225,6 +2258,12 @@ fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, mut params: 
                 app.dialogs.pending_session = None;
             }
             report(app, cmd, &v);
+            if !answered {
+                old_preset::ask(app, cmd, &path, &v);
+            } else if v["warning"].is_null() {
+                // Replaces the first load's request to load the sound again.
+                app.ui.say(crate::localization::text("Track preset loaded with its sound").to_owned());
+            }
             // As with a new bus, a new send opens its Send window, so its fader is on screen.
             if let Dialog::SendToNewTrack(d) = d
                 && d.new_send
@@ -2630,8 +2669,8 @@ pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: b
 /// Makes the window of dialog `d` modal (see `modal`), if `d` keeps the focus.
 fn hold_focus(ctx: &egui::Context, d: &Dialog, window: Option<&egui::Response>) {
     if let Some(window) = window.filter(|_| d.keeps_focus()) {
-        // A question about unsaved changes, or about a file changed elsewhere, interrupts, so it is an alert; the rest are ordinary dialogs.
-        let alert = matches!(d, Dialog::SaveChanges { .. } | Dialog::FileChanged { .. });
+        // A question about unsaved changes, a file changed elsewhere or an older preset's sound interrupts, so it is an alert; the rest are ordinary dialogs.
+        let alert = matches!(d, Dialog::SaveChanges { .. } | Dialog::FileChanged { .. } | Dialog::OldPreset { .. });
         modal(ctx, window, if alert { egui::accesskit::Role::AlertDialog } else { egui::accesskit::Role::Dialog });
     }
 }
@@ -2921,13 +2960,16 @@ mod tests {
             assert_eq!(track_fields(&app), (1, "Mono", "aux", "samples", "Aux"));
             dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowUp, cmd)]);
             assert_eq!(track_fields(&app).2, "audio");
-            // The type list starts with the folder and wraps from it to the last type.
+            // The type list starts with the two folders and wraps from the first to the last type.
+            dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowUp, cmd)]);
+            assert_eq!(track_fields(&app).2, "basic_folder");
             dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowUp, cmd)]);
             assert_eq!(track_fields(&app).2, "folder");
             dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowUp, cmd)]);
             assert_eq!(track_fields(&app).2, "video");
-            dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowDown, cmd)]);
-            dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowDown, cmd)]);
+            for _ in 0..3 {
+                dialog_frame(&ctx, &mut app, vec![key(egui::Key::ArrowDown, cmd)]);
+            }
             assert_eq!(track_fields(&app).4, "Audio");
             assert!(app.engine.session().tracks.is_empty());
         }
@@ -4187,6 +4229,16 @@ mod tests {
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
         let kick = app.engine.session().sources.iter().find(|f| f.name == "Kick").map(|f| f.id).unwrap();
         assert!(app.dialogs.open_clear(&app.engine, Vec::new(), vec![kick]));
+        app.dialogs.history_moved();
+        assert!(app.dialogs.open.is_none());
+    }
+
+    /// The question about an older preset names a sound by its id, which Undo can give to another sound.
+    #[test]
+    fn undo_closes_an_open_older_preset_question() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        old_preset::ask(&mut app, "load", &json!("old.json"), &json!({"tracks": [1], "session_sources": [{"source": 2, "name": "Kick"}]}));
+        assert!(matches!(app.dialogs.open, Some(Dialog::OldPreset { .. })));
         app.dialogs.history_moved();
         assert!(app.dialogs.open.is_none());
     }
