@@ -1731,6 +1731,10 @@ impl TakeWriter {
 }
 
 #[cfg(test)]
+#[path = "loopback_tests.rs"]
+mod loopback_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
