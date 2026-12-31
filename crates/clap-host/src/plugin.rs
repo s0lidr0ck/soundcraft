@@ -48,6 +48,8 @@ pub struct ClapPlugin {
     /// Pending events, sorted once before processing. Fixed capacity during processing; offline
     /// instances reserve all listed parameters before preparation.
     queue: Vec<Event>,
+    /// A parameter value did not reach the plugin: the queue was full, or it failed to process.
+    param_lost: bool,
     event_order: Vec<(u32, usize)>,
     inputs: PortBuffers,
     outputs: PortBuffers,
@@ -92,6 +94,7 @@ impl ClapPlugin {
             values,
             known,
             queue: Vec::with_capacity(EVENT_CAP),
+            param_lost: false,
             event_order: vec![(0, 0); EVENT_CAP],
             inputs: PortBuffers::new(&[], 0),
             outputs: PortBuffers::new(&[], 0),
@@ -122,6 +125,7 @@ impl ClapPlugin {
         }
         // Pending changes from before the load would undo it.
         self.queue.retain(|e| !matches!(e, Event::Param { .. }));
+        self.param_lost = false;
     }
 
     /// Hands a parameter's value to `queue`, and remembers it once it is in.
@@ -150,7 +154,10 @@ impl ClapPlugin {
         if starts_note(&e) && self.inst.is_off() {
             return;
         }
-        push_event(&mut self.queue, e, false);
+        let param = matches!(e, Event::Param { .. });
+        if !push_event(&mut self.queue, e, false) {
+            self.param_lost |= param;
+        }
     }
 }
 
@@ -457,6 +464,10 @@ impl Plugin for ClapPlugin {
     fn admit_param_at(&mut self, offset: usize, id: &str, value: f32) -> ParamAdmission {
         let time = u32::try_from(offset).unwrap_or(u32::MAX);
         self.queue_value(id, value, |queue, cid, value| queue_point(queue, time, cid, value))
+    }
+
+    fn has_params_set(&self) -> bool {
+        !self.param_lost && !self.queue.iter().any(|e| matches!(e, Event::Param { .. }))
     }
 
     fn param(&self, id: &str) -> Option<f32> {
