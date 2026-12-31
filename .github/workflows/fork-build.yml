@@ -4,7 +4,7 @@ name: Fork build
 on:
   workflow_dispatch:
 
-run-name: "Linux tests of 9466cf60"
+run-name: "Linux tests of 352ebf2b"
 
 permissions:
   contents: read
@@ -27,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 9466cf60756578aa1ad5a6b04aa0f1fe2b63a802
+          ref: 352ebf2bdc2dd8174b64f75f98d90efddd84b91b
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
