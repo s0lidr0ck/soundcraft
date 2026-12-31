@@ -1,5 +1,5 @@
 //! Track menu commands.
-use super::more_util::{activate_playlist, midi_settings_of_copy, new_playlist_name};
+use super::more_util::{activate_playlist, drop_settings_without_a_track, midi_settings_of_copy, new_playlist_name};
 use super::{
     CommandSpec, always, bad, bool_or, comments_param, has_selection, has_tracks, i64_or, range_param, str_param, track_param, tracks_param,
     tracks_required, validate_automation_target,
@@ -21,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New...",
             ["Track"],
             Some("Cmd+Shift+N"),
-            "{count?: 1, format?: mono|stereo|5.1…, kind?: audio|aux|master|midi|instrument|vca|folder, name?, timebase?: samples|ticks, instrument?: plugin id, rows?: [objects with the same fields] (1–128 tracks total)}",
+            "{count?: 1, format?: mono|stereo|5.1…, kind?: audio|aux|master|midi|instrument|vca|folder (sums its members through a bus)|basic_folder (only groups them), name?, timebase?: samples|ticks, instrument?: plugin id, rows?: [objects with the same fields] (1–128 tracks total)}",
             always,
             new_track
         ),
@@ -339,8 +339,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 // From the first clip copied to the last, the main playlist takes what the source holds,
                 // its gaps included. The empty edges of the range, before the first clip and after the
                 // last, leave the main playlist's material where it is.
+                let first = clips.iter().map(|c| c.start).min().unwrap_or(0);
+                let last = clips.iter().map(|c| c.end()).max().unwrap_or(0);
+                let part = soundcraft_time::Range::new(r.start + first, r.start + last);
+                // Neither playlist's held notes ring into the other's material.
+                crate::edit::end_held_notes(s, t, part.start, true);
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
                 crate::clip_effects::share_copy(s, clips.iter().map(|c| c.id).zip(ids.iter().copied()), r.start);
+                crate::edit::end_held_notes(s, t, part.end, true);
                 Ok(json!({"clips": ids}))
             }
         ),
@@ -440,13 +446,6 @@ fn new_track(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"tracks": ids}))
 }
 
-/// Whether `track.new` (and so the New Tracks dialog) can make a track of this kind. A basic
-/// folder loads, plays its members and saves, but creating one waits for the rest of the
-/// basic-folder feature.
-pub fn can_create_track(kind: TrackKind) -> bool {
-    kind != TrackKind::BasicFolder
-}
-
 /// All rows run inside one command, so failures roll back and Undo covers the whole creation.
 pub(super) fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Result<Vec<TrackId>> {
     let count = i64_or(p, "count", 1).clamp(1, 128) as usize;
@@ -454,10 +453,7 @@ pub(super) fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInpu
         Some(k) => TrackKind::from_id(k).ok_or_else(|| bad("track.new", format!("unknown kind `{k}`")))?,
         None => TrackKind::Audio,
     };
-    if !can_create_track(kind) {
-        return Err(bad("track.new", format!("creating a {} is not supported yet", kind.label())));
-    }
-    let default_fmt = if matches!(kind, TrackKind::Master | TrackKind::Aux | TrackKind::Instrument | TrackKind::Folder) {
+    let default_fmt = if matches!(kind, TrackKind::Master | TrackKind::Aux | TrackKind::Instrument) || kind.is_folder() {
         ChannelFormat::Stereo
     } else {
         ChannelFormat::Mono
@@ -1905,15 +1901,12 @@ fn delete(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     s.tracks.retain(|t| !tracks.contains(&t.id));
     s.edit.selected_tracks.retain(|t| !tracks.contains(t));
-    for t in &tracks {
-        soundcraft_model::MidiOutput::store(&mut s.edit, *t, None);
-    }
+    drop_settings_without_a_track(s);
     for g in &mut s.groups {
         g.members.retain(|t| !tracks.contains(t));
     }
     // A track's own markers go with it.
     s.markers.retain(|m| m.track.is_none_or(|t| !tracks.contains(&t)));
-    super::key_names::drop_key_names_without_a_track(s);
     for (bus, replacement) in removed_busses {
         s.busses.retain(|candidate| candidate.id != bus);
         reroute_deleted_bus(s, bus, &replacement);
@@ -2212,8 +2205,11 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Whether `track.commit` would play one of the tracks through a hosted plugin.
 pub(crate) fn commit_runs_hosted_plugins(e: &Engine, p: &Value) -> bool {
-    let hosted = |t: &Track| t.mixer.inserts.iter().flatten().chain(&t.instrument).any(|i| soundcraft_mix::is_third_party(&i.plugin));
-    tracks_required(e, "track.commit", p).is_ok_and(|tracks| tracks.iter().filter_map(|t| e.session().track(*t)).any(hosted))
+    tracks_required(e, "track.commit", p).is_ok_and(|tracks| tracks.iter().filter_map(|t| e.session().track(*t)).any(has_hosted_plugins))
+}
+
+pub(crate) fn has_hosted_plugins(t: &Track) -> bool {
+    t.mixer.inserts.iter().flatten().chain(&t.instrument).any(|i| soundcraft_mix::is_third_party(&i.plugin))
 }
 
 fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
