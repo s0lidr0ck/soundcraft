@@ -1044,3 +1044,32 @@ fn unloop_leaves_the_same_halves_of_a_split_clip_when_the_tempo_doubles() {
         assert_eq!(clips(&e, 4 * SECOND), split[2..], "clip {selected} selected");
     }
 }
+
+/// Clips of a drum loop at one tempo were edited: two copies in a row lost their last two hits, or one clip got a second hit. Two of
+/// them then hold what another one has one behind the other, like the halves of a split copy. Nothing was split, so all copies go.
+#[test]
+fn unloop_takes_edited_copies_of_a_phrase_that_repeats() {
+    for (hits, shorter, longer) in [(4, 1..3, None), (1, 0..0, Some(0)), (1, 0..0, Some(1))] {
+        for selected in 0..4 {
+            let (mut e, old) = two_bars(false);
+            e.execute("edit.clear", &json!({"clips": old})).unwrap();
+            e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "length": 2 * SECOND})).unwrap();
+            let hit = |beat: i64, clip: ClipId| json!({"clip": clip, "pitch": 42, "start_ticks": beat * 960, "length_ticks": 200});
+            let first = clips(&e, 0)[0].id;
+            for beat in 0..hits {
+                e.execute("midi.note_add", &hit(beat, first)).unwrap();
+            }
+            e.execute("clip.loop", &json!({"clip": first, "count": 4})).unwrap();
+            let all: Vec<ClipId> = clips(&e, 0).iter().map(|c| c.id).collect();
+            for copy in &all[shorter.clone()] {
+                e.execute("midi.note_delete", &json!({"clip": copy, "indices": [2, 3]})).unwrap();
+            }
+            if let Some(clip) = longer {
+                e.execute("midi.note_add", &hit(1, all[clip])).unwrap();
+            }
+            e.execute("clip.unloop", &json!({"clip": all[selected]})).unwrap();
+            let left: Vec<ClipId> = clips(&e, 0).iter().map(|c| c.id).collect();
+            assert_eq!(left, [first], "{hits} hits, {longer:?} got one more, clip {selected} selected");
+        }
+    }
+}
