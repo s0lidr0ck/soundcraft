@@ -4,8 +4,8 @@ use super::drag::{ClipDrag, crossfade_drag_range, crossfade_drag_span, drag_snap
 use super::gain_line::{self, GainHit, GainLane};
 use super::layout::{lane_rect, sample_at, x_of};
 use super::{
-    Align2, Arc, AutoParam, Clip, ClipContent, ClipId, Color32, Dialog, EditMode, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Sense,
-    Session, SoundApp, Spot, Stroke, StrokeKind, Tokens, Tool, Track, TrackId, Ui, json, ops, pos2, regular, vec2,
+    Align2, Arc, AutoParam, Clip, ClipContent, ClipId, Dialog, EditMode, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Sense, Session,
+    SoundApp, Spot, Stroke, StrokeKind, Tokens, Tool, Track, TrackId, Ui, json, ops, pos2, regular, vec2,
 };
 
 // ---- interaction -----------------------------------------------------------------------------
@@ -99,17 +99,18 @@ pub fn clip_gain_icon(s: &Session, tl: Rect, lane: Rect, clip: &Clip) -> Option<
 /// Draw the read-only clip-gain fader tooltip at `pos`.
 fn clip_gain_popup(ctx: &egui::Context, fader_bottom: Pos2, pos: f32) {
     let t = Tokens::current();
+    let c = t.readouts;
     let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("clip_gain_fader")));
     let track = Rect::from_min_max(pos2(fader_bottom.x - 2.0, fader_bottom.y - CLIP_FADER_TRAVEL), pos2(fader_bottom.x + 2.0, fader_bottom.y));
     let panel = Rect::from_min_max(pos2(track.min.x - 22.0, track.min.y - 26.0), pos2(track.max.x + 22.0, track.max.y + 8.0));
-    p.rect(panel, 3.0, Color32::from_rgb(38, 38, 40), Stroke::new(1.0, Color32::from_rgb(10, 10, 10)), StrokeKind::Inside);
+    p.rect(panel, 3.0, c.fader_panel, Stroke::new(1.0, c.fader_panel_edge), StrokeKind::Inside);
     p.rect_filled(track, 2.0, t.fader_track);
     let zero = track.max.y - CLIP_FADER_TRAVEL * crate::widgets::clip_gain_to_pos(0.0);
-    p.line_segment([pos2(track.min.x - 8.0, zero), pos2(track.min.x - 2.0, zero)], Stroke::new(1.0, Color32::from_rgb(150, 150, 150)));
+    p.line_segment([pos2(track.min.x - 8.0, zero), pos2(track.min.x - 2.0, zero)], Stroke::new(1.0, c.fader_zero));
     let cap = Rect::from_center_size(pos2(track.center().x, track.max.y - CLIP_FADER_TRAVEL * pos), vec2(22.0, 9.0));
-    p.rect(cap, 2.0, Color32::from_rgb(210, 210, 210), Stroke::new(1.0, Color32::from_rgb(20, 20, 20)), StrokeKind::Inside);
+    p.rect(cap, 2.0, c.fader_cap, Stroke::new(1.0, c.fader_cap_edge), StrokeKind::Inside);
     let db = crate::widgets::clip_gain_from_pos(pos);
-    p.text(pos2(panel.center().x, panel.min.y + 12.0), Align2::CENTER_CENTER, format!("{db:+.1}"), regular(10.5), t.counter_text);
+    p.text(pos2(panel.center().x, panel.min.y + 12.0), Align2::CENTER_CENTER, format!("{db:+.1}"), regular(10.5), c.text);
 }
 
 /// What a lane interaction knows before it hit-tests: the lane, the session and the press point. When a drag starts,
@@ -182,7 +183,14 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
         } else {
             let at = drag_snap(s, sample_at(s, tl, p.x).max(0), ui.input(|i| i.modifiers.command));
             let spot = Spot::source(s, source, track.id, at);
-            spot_or_run(app, spot);
+            let length = s.source(source).map_or(0, |f| i64::try_from(f.frames).unwrap_or(i64::MAX)).max(1);
+            // Shuffle makes room for the file and Spot asks first; the other modes put it over what lies there.
+            let covers = !matches!(s.edit.edit_mode, EditMode::Shuffle | EditMode::Spot);
+            if covers && app.would_cover_unshown_take(&[(track.id, Range::new(at, at.saturating_add(length)))]) {
+                super::drag::refuse_changed_drop(app);
+            } else {
+                spot_or_run(app, spot);
+            }
         }
     }
     // Outlined only where the file can land.
@@ -823,9 +831,13 @@ pub(super) fn midi_clip_span(s: &Session, track: TrackId, from: Samples, to: Sam
 }
 
 pub(super) fn new_midi_clip(app: &mut SoundApp, s: &Session, track: TrackId, from: Samples, to: Samples) {
-    if let Some(r) = midi_clip_span(s, track, from, to)
-        && let Ok(v) = app.run("midi.new_clip", json!({"track": track.0, "start": r.start, "end": r.end}))
-    {
+    let Some(r) = midi_clip_span(s, track, from, to) else { return };
+    // The new clip takes the place of what lies there.
+    if app.would_cover_unshown_take(&[(track, r)]) {
+        super::drag::refuse_changed_drop(app);
+        return;
+    }
+    if let Ok(v) = app.run("midi.new_clip", json!({"track": track.0, "start": r.start, "end": r.end})) {
         let _ = app.run("edit.select", json!({"clips": [v["clip"]]}));
     }
 }
@@ -861,7 +873,7 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         ("Send to Back", "clip.send_to_back"),
     ] {
         if menu_button(ui, label, cmd, same_clips) {
-            let _ = app.run(cmd, target.clone());
+            let _ = crate::work::run(app, cmd, target.clone());
         }
     }
     // Split and join act on the edit selection, as their Edit menu items do; each is offered only
