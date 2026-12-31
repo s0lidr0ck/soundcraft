@@ -464,6 +464,10 @@ mod tests {
         let stop = StopSwitch::default();
         let press = stop.clone();
         let (mut e, d) = keyboard(move |feed| {
+            // The output can open late too: the first note waits until the pass runs.
+            while feed.pass_start().is_none() || feed.begin_pending() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             for _ in 0..3 {
                 one_note(Arc::clone(&feed));
             }
