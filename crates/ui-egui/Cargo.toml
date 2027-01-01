@@ -64,7 +64,7 @@ craft-control = { workspace = true, features = ["agents"] }
 
 [[test]]
 name = "plugin_reports"
-harness = false
+"harness" = false
 
 [dev-dependencies]
 craft-aaf.workspace = true
