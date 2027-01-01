@@ -15,7 +15,9 @@ use soundcraft_ui_egui::{Services, SoundApp};
 fn main() {
     // nextest lists custom-harness tests with `--list`; each binary here is one test.
     if std::env::args().any(|a| a == "--list") {
-        println!("plugin_reports: test");
+        if !std::env::args().any(|a| a == "--ignored") {
+            println!("plugin_reports: test");
+        }
         return;
     }
     clap::fixture_dir();
