@@ -950,10 +950,13 @@ fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
     // What a plugin plays (a Sampler's sample, an IR Reverb's impulse response) is session audio too.
     let samples: Vec<SourceId> = picked.iter().flat_map(crate::plugin_sources).collect();
     needed.extend(samples.iter().copied());
-    needed.sort_by_key(|x| (!samples.contains(x), x.0));
-    needed.dedup();
     let sr = e.session().sample_rate.hz();
-    let mut reader = crate::io::SourceReader::new(e, sr);
+    // What can't play from disk goes before what can, as when a session opens.
+    let may_stream = |x: SourceId| other.source(x).is_some_and(|src| crate::io::may_stream(src, sr));
+    needed.sort_by_key(|x| (!samples.contains(x), may_stream(*x), x.0));
+    needed.dedup();
+    let original = crate::io::backup_original(Path::new(&path), &other).unwrap_or_else(|| Path::new(&path).to_path_buf());
+    let mut reader = crate::io::SourceReader::new(e, sr, crate::io::DecodedAudioUse::from_session(e.session()));
     let s = e.session_mut();
     let mut map: std::collections::BTreeMap<u64, SourceId> = Default::default();
     let mut missing = Vec::new();
@@ -964,8 +967,8 @@ fn import_session_data_here(e: &mut Engine, p: &Value) -> Result<Value> {
         ns.id = SourceId(s.alloc());
         // (a time stamp counts samples at the session's rate, as the clips' times do)
         ns.time_reference = crate::io::stamp_at_rate(src.time_reference, other.sample_rate.hz(), sr);
-        let read = reader.read(&mut ns, Path::new(&path), samples.contains(&src.id));
-        if let Ok(abs) = crate::io::stored_path(&src.path, Path::new(&path)) {
+        let read = reader.read(&mut ns, &original, samples.contains(&src.id));
+        if let Ok(abs) = crate::io::stored_path(&src.path, &original) {
             ns.path = abs.to_string_lossy().into_owned();
         }
         match read {
