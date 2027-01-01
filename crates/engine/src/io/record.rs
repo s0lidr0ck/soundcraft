@@ -884,7 +884,7 @@ fn load_take(path: &Path, hz: u32, load: TakeLoad) -> Result<(Arc<SourceAudio>, 
     // (a file that can't be streamed, or opened, is decoded: that reports what is wrong with it)
     if load.stream
         && crate::file_access::check_read(path).is_ok()
-        && let Ok(Some(audio)) = super::session::stream_file(path, hz, None)
+        && let Ok(Some(audio)) = super::session::stream_file(path, hz, super::session::stream_min_samples(), None)
     {
         return Ok((audio, false));
     }
@@ -1417,7 +1417,7 @@ fn place_loop_takes(
 /// stream and may be read.
 fn streamed_take(path: &Path, hz: u32) -> Option<Arc<SourceAudio>> {
     crate::file_access::check_read(path).ok()?;
-    super::session::stream_file(path, hz, None).ok().flatten()
+    super::session::stream_file(path, hz, super::session::stream_min_samples(), None).ok().flatten()
 }
 
 /// What [`publish_loop_take`] writes: file `part` of take `number` of the one recorded as `wave`, named `name`.
@@ -1466,9 +1466,7 @@ fn publish_loop_take(
 /// over another file: an existing one is used only if it holds these very samples (a recovered
 /// recording placed again). Returns the file's path.
 fn write_take_audio(dir: &Path, name: &str, buf: &AudioBuffer) -> Result<String, EngineError> {
-    let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
-    let bytes = craft_audio::encode(buf, &opts).map_err(|err| EngineError::Io(format!("{}: {err}", dir.join(name).display())))?;
-    let (file, _) = super::store_wav(dir, name, &bytes, &|_| false, &mut |_, _| ())?;
+    let (file, _) = super::store_wav(dir, name, buf, &|_| false, &mut |_, _| ())?;
     Ok(dir.join(file).to_string_lossy().into_owned())
 }
 
