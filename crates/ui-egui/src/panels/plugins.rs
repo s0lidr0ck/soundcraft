@@ -42,16 +42,21 @@ fn clear_of_slot_panel(ctx: &egui::Context, window: egui::Rect) -> egui::Pos2 {
 fn drawn_window(plugin: &str) -> Option<(egui::Vec2, crate::skin::Window)> {
     match plugin {
         super::eq_panel::PLUGIN => Some((super::eq_panel::WINDOW, crate::skin::Window::Equalizer)),
-        super::dynamics_panel::PLUGIN => Some((super::dynamics_panel::WINDOW, crate::skin::Window::Dynamics)),
         super::eq_strip::PLUGIN => Some((super::eq_strip::WINDOW, crate::skin::Window::SingleBand)),
         super::reverb_panel::PLUGIN => Some((super::reverb_panel::WINDOW, crate::skin::Window::Reverb)),
-        _ => None,
+        super::delay_panel::PLUGIN => Some((super::delay_panel::WINDOW, crate::skin::Window::ModDelay)),
+        _ => super::dynamics_panel::window(plugin),
     }
 }
 
 /// Whether the windows of `plugin` can have other looks.
 pub(crate) fn has_skins(plugin: &str) -> bool {
     drawn_window(plugin).is_some()
+}
+
+/// Whether the display in the windows of `plugin` shows a meter or a graph, as the person picks.
+pub(crate) fn has_displays(plugin: &str) -> bool {
+    super::dynamics_panel::has_display(plugin)
 }
 
 /// The height of the top row's controls in a window with a drawing of its own.
@@ -76,7 +81,7 @@ fn top_row_style(ui: &mut Ui, look: crate::skin::Look) {
     }
 }
 
-/// The Skin menu, where the plugin has looks, and Bypass for the insert at `at`. In a `strip` they fill the row.
+/// The Skin menu, where the plugin has looks, and Bypass for the insert at `at`. In a `strip` they stand at the row's ends.
 fn skin_and_bypass(
     app: &mut SoundApp,
     ui: &mut Ui,
@@ -86,14 +91,17 @@ fn skin_and_bypass(
     strip: bool,
 ) {
     let label = crate::localization::text(if ins.bypass { "BYPASSED" } else { "Bypass" });
-    let room = strip.then(|| {
+    let bypass = strip.then(|| {
         let font = egui::TextStyle::Body.resolve(ui.style());
         let words = ui.painter().layout_no_wrap(label.to_owned(), font, egui::Color32::PLACEHOLDER).size().x;
-        let bypass = words + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
-        (ui.available_width() - bypass.ceil()).max(60.0)
+        (words + 2.0 * ui.spacing().button_padding.x).ceil()
     });
+    let room = bypass.map(|bypass| (ui.available_width() - bypass - ui.spacing().item_spacing.x).max(60.0));
     if let Some(layer) = crate::skin::menu(app, ui, &ins.plugin, room) {
         popups.push((layer, at));
+    }
+    if let Some(bypass) = bypass {
+        ui.add_space((ui.available_width() - bypass).max(0.0));
     }
     // The transport owns Space even with Bypass focused.
     // Only an unclaimed chord (such as Alt+Space) presses it.
@@ -136,13 +144,14 @@ fn pin(ui: &mut Ui, kept: &mut bool) -> egui::Response {
 /// window (#2242), and its first control switches that.
 pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
     use crate::plugin_windows::{Role, slot_value, window_id};
+    use crate::skin::Window;
     if app.ui.plugin_windows.is_empty() {
         return;
     }
     let reusable = app.reusable_plugin_window();
     let mut gone = Vec::new();
     let mut closed = Vec::new();
-    // Each window's open Skin or Presets menu: its popup layer, which isn't the window's.
+    // Each window's open menu (Skin, Presets, or its display's): its popup layer, which isn't the window's.
     let mut popups: Vec<(egui::LayerId, (soundcraft_model::TrackId, usize))> = Vec::new();
     // By index: a window's controls may open another window, which joins the end of the list.
     let mut i = 0;
@@ -258,7 +267,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.horizontal(|ui| skin_and_bypass(app, ui, at, &ins, &mut popups, true));
                 }
                 ui.horizontal(|ui| {
-                    if matches!(drawn, Some((_, crate::skin::Window::Dynamics | crate::skin::Window::Reverb))) {
+                    if matches!(drawn, Some((_, Window::Dynamics | Window::Gate | Window::DeEsser | Window::ModDelay | Window::Reverb))) {
                         // Buttons have the body's font. The EQ 7-Band's still have its own size.
                         let font = if look == crate::skin::Look::Flat { bold(12.5) } else { regular(11.5) };
                         ui.style_mut().text_styles.insert(egui::TextStyle::Body, font);
@@ -430,7 +439,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 // scrolled to, until a value applies (typed, stepped or dragged). It belongs to this window
                 // while it stays open on this plugin: one left from a closed window, or from the plugin
                 // that was in the slot before, is dropped.
-                let at_param = ParamAt { tid, slot, instrument, plugin: &ins.plugin };
+                let at_param = ParamAt { tid, slot, instrument, plugin: &ins.plugin, also: &[] };
                 let refusal_id = at_param.refusal_id();
                 let pass = ui.ctx().cumulative_pass_nr();
                 let refusal = ui.data_mut(|d| match d.get_temp::<Refusal>(refusal_id) {
@@ -452,8 +461,14 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     super::eq_panel::eq_panel(app, ui, &at_param, info, &ins.params, skin.as_ref());
                     return;
                 }
+                if super::delay_panel::shows(&at_param) {
+                    super::delay_panel::delay_panel(app, ui, &at_param, info, &ins.params, skin.as_ref());
+                    return;
+                }
                 if super::dynamics_panel::shows(&at_param) {
-                    super::dynamics_panel::dynamics_panel(app, ui, &at_param, info, &ins.params, skin.as_ref());
+                    if let Some(layer) = super::dynamics_panel::dynamics_panel(app, ui, &at_param, info, &ins.params, skin.as_ref()) {
+                        popups.push((layer, at));
+                    }
                     return;
                 }
                 if super::eq_strip::shows(&at_param) {
@@ -611,6 +626,8 @@ pub(super) struct ParamAt<'a> {
     pub slot: usize,
     pub instrument: bool,
     pub plugin: &'a str,
+    /// Settings that every edit made here sets too, in the same undo step.
+    pub also: &'a [(&'static str, f32)],
 }
 
 impl ParamAt<'_> {
@@ -632,7 +649,7 @@ pub(super) fn edit_param(
     [v, mut x]: [f32; 2],
     field: Option<Option<egui::Rect>>,
 ) -> f32 {
-    let ParamAt { tid, slot, instrument, plugin } = *at;
+    let ParamAt { tid, slot, instrument, plugin, also } = *at;
     let refusal_id = at.refusal_id();
     let pass = ui.ctx().cumulative_pass_nr();
     // A typed value is an undo step of its own, apart from a drag before or after it;
@@ -730,7 +747,11 @@ pub(super) fn edit_param(
             // Others the instrument moves along with this one are edits, not its own reports.
             done.inspect(|_| app.instrument_value_set(tid))
         } else {
-            app.edit_insert_param(tid, slot, p.id, x, &merge(), true)
+            let applied = app.edit_insert_param(tid, slot, p.id, x, &merge(), true);
+            for (id, value) in also.iter().filter(|_| applied.is_some()) {
+                app.edit_insert_param(tid, slot, id, *value, &merge(), true);
+            }
+            applied
         };
         if scrubbing && let Some((value, siblings)) = applied {
             ui.data_mut(|d| {
@@ -785,6 +806,8 @@ fn value_codec(ui: &Ui, p: &soundcraft_dsp::ParamInfo) -> (Option<&'static str>,
     use soundcraft_dsp::Unit;
     let (unit, most, least) = match p.unit {
         Unit::Db => (Some("dB"), 1, 1),
+        // The rate of a slow movement, not a pitch.
+        Unit::Hz if p.max <= 100.0 => (Some("Hz"), 2, 2),
         Unit::Hz => (Some("Hz"), 1, 0),
         Unit::Ms => (Some("ms"), 1, 1),
         Unit::Percent => (Some("%"), 0, 0),
@@ -973,7 +996,7 @@ fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::Value, repl
     let staged = dir.join(format!("{}{ending}", soundcraft_engine::io::fit_name(&format!(".{name}"), &ending)));
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&staged)?;
     // On the disk before it takes the old preset's place, so a power cut can't leave an empty one.
-    if let Err(error) = file.write_all(body.to_string().as_bytes()).and_then(|()| file.sync_all()) {
+    if let Err(error) = file.write_all(body.to_string().as_bytes()).and_then(|()| craft_atomic::sync_file(&file)) {
         drop(file);
         let _ = std::fs::remove_file(&staged);
         return Err(error);
@@ -1049,7 +1072,7 @@ fn copy_to_new(
         }
     };
     let mut out = std::fs::File::create_new(to)?;
-    if let Err(error) = write(&mut out, &bytes).and_then(|()| out.sync_all()) {
+    if let Err(error) = write(&mut out, &bytes).and_then(|()| craft_atomic::sync_file(&out)) {
         drop(out);
         undo();
         return Err(error);
