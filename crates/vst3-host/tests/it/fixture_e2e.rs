@@ -268,6 +268,46 @@ fn scan_lists_both_audio_modules_but_not_the_controller_class() {
     }
 }
 
+/// Builds the Windows fixture variant with a load-time dependency beside the plugin binary.
+/// The different bundle and module file name keeps Windows from reusing the already loaded
+/// `Fixture.vst3` module when both fixtures participate in this integration-test process.
+#[cfg(target_os = "windows")]
+fn dependent_fixture_dir() -> std::path::PathBuf {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture");
+    let tmp = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let dir = tmp.join(format!("vst3-dependent-fixture-install-{}", std::process::id()));
+    let bin = dir.join("vendor/DependentFixture.vst3/Contents/x86_64-win");
+    std::fs::create_dir_all(&bin).unwrap();
+    let build = |manifest: &std::path::Path, target: &str, features: &str, library: &str, installed: &str| {
+        let target = tmp.join(target);
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let status = std::process::Command::new(cargo)
+            .args(["build", "--quiet", "--features", features, "--manifest-path"])
+            .arg(manifest)
+            .arg("--target-dir")
+            .arg(&target)
+            .env_remove("RUSTFLAGS")
+            .status()
+            .expect("run cargo");
+        assert!(status.success(), "building the fixture at {} failed", manifest.display());
+        std::fs::copy(target.join("debug").join(library), bin.join(installed)).unwrap();
+    };
+    let (dependency, plugin) = ("vst3_fixture_dependency.dll", "vst3_fixture.dll");
+    build(&fixture.join("dependency/Cargo.toml"), "vst3-fixture-dependency-target", "", dependency, dependency);
+    build(&fixture.join("Cargo.toml"), "vst3-dependent-fixture-target", "windows-dependency", plugin, "DependentFixture.vst3");
+    dir
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_load_time_dll_dependency_beside_the_plugin_binary_is_found() {
+    let dir = dependent_fixture_dir();
+    let bin = dir.join("vendor/DependentFixture.vst3/Contents/x86_64-win");
+    assert!(bin.join("vst3_fixture_dependency.dll").is_file());
+    let found = soundcraft_vst3_host::scan_paths(&[dir]);
+    assert!(found.iter().any(|d| d.name == "Fixture Gain"), "the dependent fixture did not load: {found:?}");
+}
+
 #[test]
 fn info_exposes_visible_params_with_plain_ranges() {
     let gain = id_of("Fixture Gain");
