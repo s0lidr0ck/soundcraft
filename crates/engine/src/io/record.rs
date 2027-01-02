@@ -411,6 +411,10 @@ pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, Pa
 enum Ended {
     /// The user stopped it: a partial last pass is kept only past its middle.
     Stopped,
+    /// As `Stopped`, here on the timeline a loop recording's take is laid out on (its rounds
+    /// unfolded): the last round ends there, whatever the take holds after it (the input its tail
+    /// took in), and its middle is judged by that.
+    StoppedAt(Samples),
     /// Something else ended it (the device went, the disk failed, the session closed, a crash):
     /// every partial pass is kept, however short.
     CutOff,
@@ -495,7 +499,7 @@ pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, P
 /// ([`deleted_from_connected_folder`]) while another file of the recording is still there, or from
 /// the session's own folder.
 pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> (PlacedRecording, Option<Recording>) {
-    finish_recording_published(e, plan, takes, false, PublishedTakes::default())
+    finish_recording_published(e, plan, takes, false, None, PublishedTakes::default())
 }
 
 /// [`finish_recording_keeping`] for a pass that something other than a Stop ended: the audio
@@ -503,23 +507,26 @@ pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(Tr
 /// the middle of its first pass is discarded is for a Stop only; here every pass the take reached
 /// is placed, however short, and its files stay. A take cut off in the pre-roll reached none.
 pub fn finish_recording_cut_off(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> (PlacedRecording, Option<Recording>) {
-    finish_recording_published(e, plan, takes, true, PublishedTakes::default())
+    finish_recording_published(e, plan, takes, true, None, PublishedTakes::default())
 }
 
 /// [`finish_recording_cut_off`] when `cut_off`, else [`finish_recording_keeping`], for takes
 /// [`publish_takes`] was given first: none of those files is read whole here for its digest.
+/// `loop_end` is where a loop recording's input takes end when a Stop ended them, on the timeline
+/// with its rounds unfolded: what they hold after it is not laid out.
 pub fn finish_recording_published(
     e: &mut Engine,
     plan: &Recording,
     takes: Vec<(TrackId, PathBuf)>,
     cut_off: bool,
+    loop_end: Option<Samples>,
     mut published: PublishedTakes,
 ) -> (PlacedRecording, Option<Recording>) {
     // Those files have the names they keep, and their headers were brought up to date before that.
     let left: Vec<_> = takes.iter().filter(|(_, path)| !published.links.contains_key(path)).cloned().collect();
     let mut not_covered = std::mem::take(&mut published.not_covered);
     not_covered.extend(cover_unfinished(plan, &left, e.session().sample_rate.hz()));
-    let ended = if cut_off { Ended::CutOff } else { Ended::Stopped };
+    let ended = if cut_off { Ended::CutOff } else { loop_end.map_or(Ended::Stopped, Ended::StoppedAt) };
     let mut placed = add_recording_in(e, plan, takes, None, ended, published);
     for take in not_covered {
         // What a pass or the punch keeps of it isn't known: none of its files is unused for certain.
@@ -735,6 +742,11 @@ fn add_recording_in(
         } else {
             let later = take.map_or(0, |take| take.input_offset);
             (plan.placement_offset.saturating_sub(later), plan.record_offset.saturating_add(later))
+        };
+        // A bus take ends with what the mixer played, so it has no tail to leave out.
+        let ended = match ended {
+            Ended::StoppedAt(_) if take.is_some_and(|take| take.bus) => Ended::Stopped,
+            ended => ended,
         };
         // Without a loop, a punch or a positive shift every file is placed whole, so each is loaded
         // once, here. With one, each file's length is read from its header first; a file is loaded
@@ -1559,7 +1571,8 @@ fn write_take_audio(dir: &Path, name: &str, buf: &AudioBuffer) -> Result<String,
 /// the pass was cut off, `ended`). The first pass is
 /// short at its front when capture began late, and passes that ended before capture began are
 /// skipped: at most 1000 are kept from the first one it reached. An empty selection (a pass stopped
-/// before it) keeps nothing. The take's files keep all the audio.
+/// before it) keeps nothing. A loop's take is laid out only up to where a Stop ended it
+/// ([`Ended::StoppedAt`]). The take's files keep all the audio.
 fn kept_spans(
     start: Samples,
     shift: Samples,
@@ -1569,7 +1582,11 @@ fn kept_spans(
     ended: Ended,
 ) -> Vec<(Samples, Range, Samples)> {
     let origin = start.saturating_sub(shift);
-    let audio = Range::new(origin, origin.saturating_add(len));
+    let end = match ended {
+        Ended::StoppedAt(end) if pass.is_some() => end.max(origin),
+        _ => Samples::MAX,
+    };
+    let audio = Range::new(origin, origin.saturating_add(len).min(end));
     let span = |on: Range| Range::new(on.start.saturating_sub(origin), on.end.saturating_sub(origin));
     let Some(pass) = pass.filter(|p| *p > 0) else {
         let crop = selection.or_else(|| (shift > 0).then(|| Range::new(start, Samples::MAX)));
@@ -1586,7 +1603,7 @@ fn kept_spans(
     for index in first..first.saturating_add(1_000) {
         let Some(elapsed) = pass.checked_mul(index) else { break };
         let from = loop_start.saturating_add(elapsed);
-        let least = if ended == Ended::Stopped { pass / 2 } else { 0 };
+        let least = if ended == Ended::CutOff { 0 } else { pass / 2 };
         if audio.end.saturating_sub(from) <= least {
             break;
         }
@@ -1672,6 +1689,10 @@ mod record_tests {
         // A last pass that doesn't get past its middle is dropped, as without an offset.
         assert_eq!(kept_spans(1_000, 100, 1_500, Some(400), None, Ended::Stopped).len(), 3);
         assert_eq!(kept_spans(1_000, 100, 1_501, Some(400), None, Ended::Stopped).len(), 4);
+        // Stopped at 2_500 (1_500 in, rounds unfolded): the fourth pass is judged and cut there,
+        // not by what the take's tail holds after it.
+        assert_eq!(kept_spans(1_000, 100, 2_000, Some(400), None, Ended::StoppedAt(2_500))[3], (3, Range::new(1_300, 1_600), 1_000));
+        assert_eq!(kept_spans(1_000, 100, 2_000, Some(400), None, Ended::StoppedAt(2_400)).len(), 3);
         // Capture that began late leaves the first pass short at its front.
         assert_eq!(kept_spans(1_000, -40, 800, Some(400), None, Ended::Stopped)[0], (0, Range::new(0, 360), 1_040));
     }

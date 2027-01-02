@@ -1210,6 +1210,13 @@ impl SoundApp {
         reports.extend(p.idle());
         let gestures = p.gestures();
         let mut changed = p.changed_states();
+        // A plugin window's edit while a punch or loop take is in its tail comes after the take, as
+        // an edit made in the app does (`settle_take_tail_for`). A long take that waits for the end
+        // of the post-roll leaves playback running, as it does for the mixer.
+        if !(reports.is_empty() && changed.is_empty()) && self.take_tail.as_ref().is_some_and(|tail| !tail.defer) {
+            self.settle_take_tail();
+        }
+        let Some(p) = &self.player else { return };
         // Read only in case something changed: one of these that gives no state left no edit that anyone knows of.
         let known = |k: &(TrackId, usize)| changed.contains(k) || self.editor_states.contains(k) || reports.iter().any(|e| (e.0, e.1) == *k);
         let settled: Vec<_> = p.take_settled().into_iter().filter(|k| !known(k)).collect();
