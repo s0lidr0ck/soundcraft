@@ -1,10 +1,13 @@
 use super::PreparedSendSession;
 use super::clips::{ClipFx, Part, clip_fx_params, render_clip_part};
 use super::freeze::{QUIET, SILENT, is_over};
+use super::key_input::keep_key_feeders;
 use super::pan::itu_stereo_fold;
 use super::send_automation::{MAX_VALIDITY_BYTES, SignalAge, TrackValidity, prepare_validity};
 use super::strip::strip_channels;
-use super::{AutoParam, BusId, ChannelFormat, MAX_MAIN_CHANNELS, MixEngine, Range, Route, Samples, Session, TrackId, Wait, WarmUp, main_channels};
+use super::{
+    AutoParam, BusId, ChannelFormat, MAX_MAIN_CHANNELS, MixEngine, Range, Route, Samples, Session, TrackId, TrackKind, Wait, WarmUp, main_channels,
+};
 
 /// Ceiling on one in-memory offline render (samples summed over channels): 2^29 f32 = 2 GiB, about
 /// 93 minutes of stereo at 48 kHz. Longer requests are truncated rather than exhausting memory;
@@ -722,6 +725,7 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range, least: 
 /// wide for a main mix.
 fn pre_fader_session(s: &Session, track: TrackId) -> (Session, Option<BusId>) {
     let mut solo = s.clone();
+    let feeders = keep_key_feeders(&mut solo, &[track]);
     // Multichannel tracks render straight through: into a main mix of their own format, or a bus of it when they
     // are wider than a main mix.
     let fmt = s.track(track).map_or(ChannelFormat::Stereo, |t| if t.channels() > 2 { t.format } else { ChannelFormat::Stereo });
@@ -729,8 +733,10 @@ fn pre_fader_session(s: &Session, track: TrackId) -> (Session, Option<BusId>) {
     let main = if wide { ChannelFormat::Stereo } else { fmt };
     solo.outputs = vec![soundcraft_model::OutputPath { name: "Out".into(), first_channel: 0, format: main }];
     let bus = wide.then(|| {
-        // Nothing else plays, so the session's own busses are silent.
-        solo.busses.clear();
+        // Nothing else plays, so the session's own busses are silent, but for those a key comes by.
+        if feeders.is_empty() {
+            solo.busses.clear();
+        }
         solo.add_bus("Out", fmt)
     });
     for t in &mut solo.tracks {
@@ -750,7 +756,10 @@ fn pre_fader_session(s: &Session, track: TrackId) -> (Session, Option<BusId>) {
             t.mixer.sends.iter_mut().for_each(|x| *x = None);
             t.mixer.surround = None;
             t.mixer.vca = None;
-        } else {
+        } else if t.kind == TrackKind::Vca {
+            // It still sets the level of the tracks that feed the key, and passes no audio itself.
+            t.mixer.solo = false;
+        } else if !feeders.contains(&t.id) {
             t.inactive = true;
             // Not heard, so its plugins needn't be made either: a hosted one takes long to load, and may only be
             // made on the main thread.

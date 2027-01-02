@@ -2645,7 +2645,7 @@ fn external_instances_are_adopted_and_retired() {
     ins.params.insert("gain".into(), -6.0);
     s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
     let specs = instance_specs(&s);
-    assert_eq!(specs, vec![InstanceSpec { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, state: None, impulse: None }]);
+    assert_eq!(specs, vec![InstanceSpec { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, keyed: false, state: None, impulse: None }]);
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.set_external_instances(true);
     // Nothing to adopt yet: the slot passes audio through (and sync never tried to load a
@@ -2894,7 +2894,10 @@ fn a_realtime_engine_is_handed_a_reverb_with_its_response_worked_out() {
     ins.sample = Some(SourceId(910));
     s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
     let specs = instance_specs(&s);
-    assert_eq!(specs, vec![InstanceSpec { track: t, slot: 0, id: "ir_reverb".into(), ch: 1, state: None, impulse: Some(SourceId(910)) }]);
+    assert_eq!(
+        specs,
+        vec![InstanceSpec { track: t, slot: 0, id: "ir_reverb".into(), ch: 1, keyed: false, state: None, impulse: Some(SourceId(910)) }]
+    );
     let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let prepared = |s: &Session| {
         let spec = instance_specs(s).remove(0);
@@ -3055,6 +3058,26 @@ fn a_repeatedly_failing_insert_gets_only_one_reset_retry() {
     eng.reset();
     assert_eq!(render_block(&mut eng, &s, 2048), both);
     assert_eq!(eng.meters[&a].plugin_failures.count, 2);
+}
+
+/// A plugin that drops out of a kick shapes the bass that kick keys, also when the kick itself isn't heard.
+#[test]
+fn a_failed_plugin_on_a_track_that_only_feeds_a_heard_key_is_named() {
+    let (mut s, bass) = session_with_dc(0.5, 48_000);
+    let kick = add_dc_track(&mut s, 0.5, 48_000);
+    let key = s.add_bus("Key", ChannelFormat::Mono);
+    s.track_mut(kick).unwrap().mixer.output = Route::Bus(key);
+    s.track_mut(kick).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.nan"));
+    s.track_mut(bass).unwrap().mixer.inserts[0] = Some(Insert { key: Some(key), ..Insert::new("compressor") });
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    render_block(&mut eng, &s, 0);
+    eng.adopt(nan(kick, 0, 1));
+    render_block(&mut eng, &s, 512);
+    let named = |s: &Session| eng.failed_plugins(s, None, Range::new(0, 1024));
+    assert_eq!(named(&s), [(kick, 0)]);
+    s.track_mut(bass).unwrap().mixer.inserts[0].as_mut().unwrap().bypass = true;
+    assert_eq!(named(&s), [], "nothing listens to the key");
 }
 
 #[test]
@@ -5172,6 +5195,15 @@ fn parts_made_ahead_sound_like_the_engines_own() {
             20 => s.track_mut(first).unwrap().mixer.output = Route::Bus(bus),
             25 => s.track_mut(aux).unwrap().mixer.inserts[2] = Some(Insert::new("room_reverb")),
             35 => s.track_mut(first).unwrap().mixer.inserts[0] = Some(Insert::new("pitch_shifter")),
+            // The second track listens to the bus the first one plays on, then to nothing.
+            38 => {
+                let mut keyed = Insert::new("compressor");
+                keyed.params.insert("ext_key".into(), 1.0);
+                keyed.params.insert("threshold".into(), -40.0);
+                keyed.key = Some(bus);
+                s.track_mut(second.unwrap()).unwrap().mixer.inserts[1] = Some(keyed);
+            }
+            42 => s.track_mut(second.unwrap()).unwrap().mixer.inserts[1].as_mut().unwrap().key = None,
             45 => s.tracks.retain(|t| Some(t.id) != second),
             // Clip effects: a gain, an EQ next to it, a compressor, the EQ gone, all of them gone.
             50 => set(&mut s, "gain", -6.0),
@@ -5377,6 +5409,86 @@ fn an_edit_taken_back_within_a_block_leaves_the_clip_effects_playing() {
         assert!(plain[0].iter().any(|x| *x != 0.0));
         assert_eq!(edited, plain, "{what}");
     }
+}
+
+/// A hosted plugin that puts out its key, which it needs in mono or stereo.
+struct PutsOutItsKey(Box<dyn Plugin>);
+
+impl Plugin for PutsOutItsKey {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.0.info()
+    }
+    fn prepare(&mut self, _: f32, _: usize, _: usize) {}
+    fn reset(&mut self) {}
+    fn set_param(&mut self, _: &str, _: f32) -> bool {
+        false
+    }
+    fn param(&self, _: &str) -> Option<f32> {
+        None
+    }
+    fn takes_key(&self) -> bool {
+        true
+    }
+    fn process(&mut self, _: &mut [Vec<f32>], _: usize) {}
+    fn process_keyed(&mut self, io: &mut [Vec<f32>], key: &[Vec<f32>], frames: usize) {
+        assert!(matches!(key.len(), 1 | 2), "{} channels", key.len());
+        for (c, k) in io.iter_mut().zip(key.iter().cycle()) {
+            c[..frames].copy_from_slice(&k[..frames]);
+        }
+    }
+}
+
+/// A hosted plugin gets its key input from the parts made ahead, also when it arrives after the insert or takes the
+/// place of a built-in one with the same key, or when the key's bus changes its format.
+#[test]
+fn a_hosted_plugins_key_input_is_made_ahead() {
+    const ID: &str = "clap:test.puts-out-its-key";
+    let (mut s, key) = surround_session_with_sine(440.0, 48_000);
+    let bus = s.add_bus("key", ChannelFormat::Surround51);
+    s.track_mut(key).unwrap().mixer.output = Route::Bus(bus);
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let keyed = |id: &str| Some(Insert { key: Some(bus), ..Insert::new(id) });
+    let mut engines = [MixEngine::new(48_000.0, 512), MixEngine::new(48_000.0, 512)];
+    engines.iter_mut().for_each(|e| {
+        e.set_external_instances(true);
+        e.fit_main(&s);
+    });
+    let mut maker = PartsMaker::default();
+    let mut heard = Vec::new();
+    for step in 0..40_i64 {
+        let insert = &mut s.track_mut(t).unwrap().mixer.inserts[0];
+        match step {
+            5 | 25 => *insert = keyed(ID),
+            15 => *insert = keyed("compressor"),
+            32 => s.busses.iter_mut().find(|b| b.id == bus).unwrap().format = ChannelFormat::Stereo,
+            36 => *insert = None,
+            _ => {}
+        }
+        // The first one takes a while to load.
+        let [ahead, here] = [(); 2].map(|()| {
+            let plugin = Box::new(PutsOutItsKey(soundcraft_dsp::create("gain").unwrap()));
+            let made = PreparedInstance { track: t, slot: 0, id: ID.into(), ch: 2, plugin, values: None };
+            if matches!(step, 8 | 25) { vec![made] } else { Vec::new() }
+        });
+        if let Some((parts, now)) = maker.parts(&s, 48_000.0, 512, &ahead, &[]) {
+            assert!(engines[0].offer(parts).is_none());
+            maker = now;
+        }
+        let [with, without] = [(0, ahead), (1, here)].map(|(i, instances)| {
+            if !instances.is_empty() {
+                engines[i].adopt(instances);
+            }
+            let mut out = vec![vec![0.0; 512]; main_channels(&s)];
+            engines[i].render(&s, step * 512, 512, &mut out);
+            out
+        });
+        assert_eq!(with, without, "block {step}");
+        assert_eq!(engines[0].parts_made_here(), 0, "block {step}");
+        engines[0].take_offered(&mut offers());
+        heard.push(with.iter().flatten().any(|x| *x != 0.0));
+    }
+    assert!(!heard[7] && heard[10] && !heard[20] && heard[28] && heard[34] && !heard[38], "{heard:?}");
+    assert!(engines[1].parts_made_here() > 0);
 }
 
 /// An engine that was offered more than it keeps gives the parts back and goes on with its own.

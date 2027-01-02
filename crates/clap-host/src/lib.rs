@@ -203,6 +203,9 @@ mod api {
     pub fn release_dropped() {
         crate::ffi::release_dropped();
     }
+    pub fn takes_key(id: &str) -> bool {
+        registry::takes_key(id)
+    }
     pub fn shutdown() {
         crate::isolated::stop_helpers();
         crate::ffi::release_dropped();
@@ -299,6 +302,9 @@ mod api {
         true
     }
     pub fn release_dropped() {}
+    pub fn takes_key(_id: &str) -> bool {
+        false
+    }
     pub fn shutdown() {}
 }
 
@@ -520,6 +526,12 @@ pub fn tries() -> (usize, u64) {
 /// `false`, [`plugin_info`] and [`create`] start the try and have nothing for that plugin until it ends.
 pub fn set_waiting(on: bool) -> bool {
     api::set_waiting(on)
+}
+
+/// Whether the plugin has a key (sidechain) input. Creates it once to find out, like
+/// [`plugin_info`]; false when it is missing or fails to start.
+pub fn takes_key(id: &str) -> bool {
+    api::takes_key(id)
 }
 
 /// For the app's exit: stops the scan helper processes that are running and starts no more, so a

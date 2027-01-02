@@ -1,8 +1,14 @@
 //! Bounded path compensation for acyclic Aux/Folder graphs.
+use super::key_input::{key_reads, keyed};
 use super::routing::{can_play_bus, feeds_itself, processing_order, structure_fingerprint};
 use super::send_automation::SignalAge;
 use super::{BusId, ChannelFormat, Route, Session, TrackId, is_aux, is_live};
 use std::collections::HashMap;
+
+/// Measures a strip with a key input: it gets the strip, when its input arrives and when any bus does, and says how
+/// long the strip takes from there. A keyed insert holds back the earlier of its two signals, and that hold is a part
+/// of this.
+pub(crate) type KeyedLatency<'a> = &'a mut dyn FnMut(TrackId, usize, &dyn Fn(BusId) -> usize) -> usize;
 
 // Reserve in advance, including zero-delay edges; otherwise a later delay increase reads silence.
 // Unsupported geometry keeps the existing renderer, rather than allocating in a callback.
@@ -208,6 +214,8 @@ struct Node {
     input: Option<usize>,
     /// The bus that is the input of an audio track, and whether what the track plays leads back into it.
     hearable: Option<(usize, bool)>,
+    /// One of its inserts listens to a key input.
+    keyed: bool,
     first: usize,
     end: usize,
     arrival: usize,
@@ -243,6 +251,8 @@ pub struct PreparedPathPdc {
     arrivals: Vec<usize>,
     /// When each bus has to be ready for its earliest reader.
     deadlines: Vec<usize>,
+    /// The buses that key inputs listen to.
+    keys: Vec<bool>,
     feeds_main: bool,
     device_channels: usize,
     main_device_channels: usize,
@@ -335,7 +345,18 @@ impl PreparedPathPdc {
                 };
                 edge_meta.push((Key { track: t.id, slot, dest, format: fmt }, target, nodes.len(), ch));
             }
-            nodes.push(Node { aux: is_aux(t), track: t.id, input, hearable, first, end: edge_meta.len(), arrival: 0, intrinsic: 0, held: 0 });
+            nodes.push(Node {
+                aux: is_aux(t),
+                track: t.id,
+                input,
+                hearable,
+                keyed: keyed(t),
+                first,
+                end: edge_meta.len(),
+                arrival: 0,
+                intrinsic: 0,
+                held: 0,
+            });
         }
         // Prepare even without returns. Adding the first folder or restoring the
         // last one must not switch unrelated playback onto cold delay lines.
@@ -363,6 +384,10 @@ impl PreparedPathPdc {
             if channels > slack / (super::strip::DELAY_ROOM - capacity) {
                 returns.clear();
             }
+        }
+        let mut keys = vec![false; s.busses.len() + 1];
+        for bus in s.tracks.iter().filter(|t| is_live(t)).flat_map(key_reads).filter_map(|bus| buses.get(&bus)) {
+            keys[*bus] = true;
         }
         let tracks: HashMap<_, _> = nodes.iter().enumerate().map(|(i, n)| (n.track, i)).collect();
         if tracks.len() != nodes.len() {
@@ -396,6 +421,7 @@ impl PreparedPathPdc {
             nodes,
             buses,
             deadlines: vec![0; s.busses.len() + 1],
+            keys,
             arrivals: vec![0; s.busses.len() + s.outputs.len().max(1)],
             feeds_main,
             device_channels: 0,
@@ -465,23 +491,35 @@ impl PreparedPathPdc {
     /// Use the earliest deadline across all consumers of a shared bus. It is so for every return,
     /// whatever feeds it: a wait that moved behind it, once a feed is switched off or routed
     /// elsewhere, would play the last of that feed again, and move the clips beside it.
-    fn wait_before_returns(&mut self) {
+    /// Only a bus that a key input listens to stays as early as it is: later, its key would hold up the track that
+    /// listens.
+    fn wait_before_returns(&mut self, mut keyed: Option<KeyedLatency>) {
         self.deadlines.fill(usize::MAX);
         for n in self.nodes.iter().rev() {
-            let Some(i) = n.input else { continue };
+            let Some(i) = n.input.filter(|&i| !self.keys[i]) else { continue };
             let latest = self.edges[n.first..n.end].iter().map(|e| self.arrivals[e.dest] - n.intrinsic).min().unwrap_or(self.arrivals[i]);
             self.arrivals[i] = self.deadlines[i].min(latest);
             self.deadlines[i] = self.arrivals[i];
         }
         for n in &mut self.nodes {
             if let Some(i) = n.input {
-                n.arrival = self.arrivals[i] + n.intrinsic;
+                let start = self.arrivals[i];
+                if n.keyed
+                    && let Some(latency) = &mut keyed
+                {
+                    // It starts later, so it waits less for its key or the key more for it. It is done no later than
+                    // before.
+                    n.intrinsic = latency(n.track, start, &|bus| self.buses.get(&bus).map_or(0, |&i| self.arrivals[i]));
+                }
+                n.arrival = start + n.intrinsic;
             }
         }
     }
 
     /// Fixed-size propagation of measured insert latencies through the prepared graph.
-    pub(crate) fn propagate(&mut self, least: Option<&PathTiming>) -> bool {
+    /// `keyed` measures the strips with a key input, feeders before what they feed. Without it they keep what
+    /// was measured last.
+    pub(crate) fn propagate(&mut self, least: Option<&PathTiming>, mut keyed: Option<KeyedLatency>) -> bool {
         self.bypassed = false;
         self.arrivals.fill(0);
         // Seed the joins with the full mix's solved times. A remaining return starts
@@ -496,6 +534,11 @@ impl PreparedPathPdc {
         }
         for n in &mut self.nodes {
             let start = n.input.map_or(0, |i| self.arrivals[i]);
+            if n.keyed
+                && let Some(latency) = &mut keyed
+            {
+                n.intrinsic = latency(n.track, start, &|bus| self.buses.get(&bus).map_or(0, |&i| self.arrivals[i]));
+            }
             let Some(end) = start.checked_add(n.intrinsic) else { return false };
             n.arrival = end;
             let reach = n.reach();
@@ -509,7 +552,8 @@ impl PreparedPathPdc {
 
     /// Main passes through the master inserts. Other outputs bypass them, but
     /// paths sharing device channels must arrive together after those inserts.
-    pub(crate) fn solve(&mut self, s: &Session, channels: usize, main_device: usize, master: usize) -> bool {
+    /// `keyed` is as in [`Self::propagate`].
+    pub(crate) fn solve(&mut self, s: &Session, channels: usize, main_device: usize, master: usize, keyed: Option<KeyedLatency>) -> bool {
         if channels != self.device_channels || main_device != self.main_device_channels {
             self.device_channels = channels;
             self.main_device_channels = main_device;
@@ -549,7 +593,7 @@ impl PreparedPathPdc {
         }
         self.arrivals[0] -= master;
         self.main = self.arrivals[0];
-        self.wait_before_returns();
+        self.wait_before_returns(keyed);
         for e in &mut self.edges {
             e.delay = self.arrivals[e.dest] - self.nodes[e.src].arrival;
             // Extra retention is for future plans only. Keep the existing fallback boundary.
@@ -621,8 +665,8 @@ impl PreparedPathPdc {
         let channels = super::MAX_HARDWARE_CHANNELS;
         if s.outputs.len() > 1
             && !super::audible_routes(s, track, muted).any(|(r, _)| self.commit_deadline(s, r, &waits).is_some())
-            && self.propagate(None)
-            && self.solve(s, channels, channels, 0)
+            && self.propagate(None, None)
+            && self.solve(s, channels, channels, 0, None)
         {
             // An output fed only by the omitted track still shares the track clock.
             let floor = self.nodes.iter().filter(|n| !n.aux).map(Node::reach).max().unwrap_or(0);
@@ -822,7 +866,7 @@ mod tests {
         let mut full = PreparedPathPdc::prepare(&s, 64).unwrap();
         full.set_latency(slow, 240);
         full.set_latency(aux, 240);
-        assert!(full.propagate(None) && full.solve(&s, 0, 0, 0));
+        assert!(full.propagate(None, None) && full.solve(&s, 0, 0, 0, None));
         let timing = full.timing();
         assert_eq!((full.bus(bus), full.main), (Some(240), 480));
 
@@ -830,12 +874,12 @@ mod tests {
         let mut stem = PreparedPathPdc::prepare(&s, 64).unwrap();
         stem.set_latency(slow, 240);
         stem.set_latency(aux, 240);
-        assert!(stem.propagate(Some(&timing)) && stem.solve(&s, 0, 0, 0));
+        assert!(stem.propagate(Some(&timing), None) && stem.solve(&s, 0, 0, 0, None));
         assert_eq!((stem.bus(bus), stem.main), (Some(240), 480));
         assert!(stem.edge(slow, 1).is_none(), "the absent send is not restored");
 
         stem.set_latency(fast, 360);
-        assert!(stem.propagate(Some(&timing)) && stem.solve(&s, 0, 0, 0));
+        assert!(stem.propagate(Some(&timing), None) && stem.solve(&s, 0, 0, 0, None));
         assert_eq!((stem.bus(bus), stem.main), (Some(360), 600));
     }
 
@@ -866,9 +910,9 @@ mod tests {
             assert!(floats <= FLOAT_BUDGET);
             let late = s.tracks[2].id;
             plan.set_latency(late, 2047);
-            assert!(plan.propagate(None) && plan.solve(&s, 0, 0, 0));
+            assert!(plan.propagate(None, None) && plan.solve(&s, 0, 0, 0, None));
             plan.set_latency(late, 2048);
-            assert!(plan.propagate(None) && !plan.solve(&s, 0, 0, 0));
+            assert!(plan.propagate(None, None) && !plan.solve(&s, 0, 0, 0, None));
             retired = Some(plan);
             for t in &mut s.tracks[..2] {
                 t.mixer.output = Route::Main;

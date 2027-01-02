@@ -1,6 +1,9 @@
 use super::automation::{FaderEnd, Level, SendEnd, apply_gain, fader_ramp, transport_at, trim_level, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip, within_lookahead};
-use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, has_state, is_third_party, made_outside};
+use super::instances::{
+    INSTRUMENT_SLOT, PluginFailures, PreparedInstance, Setup, create_instance_for, has_state, is_third_party, made_outside, prepared_for_key,
+};
+use super::key_input::{KeyInput, KeyWaits, note_latency};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::meter::{InsertLevels, InsertReadings, insert_peaks};
 use super::midi::{
@@ -17,7 +20,7 @@ use super::{
     TrackKind, Transport, db_to_gain,
 };
 use soundcraft_dsp::ParamAdmission;
-use soundcraft_model::{AutomationLane, INSERT_SLOTS, INSTRUMENT_AUTO_SLOT, SEND_SLOTS};
+use soundcraft_model::{AutomationLane, Bus, INSERT_SLOTS, INSTRUMENT_AUTO_SLOT, SEND_SLOTS};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -25,6 +28,11 @@ use std::sync::Arc;
 pub(crate) struct BusBuf {
     pub(crate) fmt: ChannelFormat,
     pub(crate) buf: Vec<Vec<f32>>,
+    /// The bus leads to a key input: it is timed by what feeds it.
+    pub(crate) feeds_key: bool,
+    /// When the audio on a bus that leads to a key input arrives, in samples after the timeline:
+    /// as soon as its slowest feeder has it.
+    pub(crate) arrival: usize,
     /// Age shared by the routed contributions in this block, or Mixed when they differ.
     pub(crate) age: SignalAge,
     /// The same for the Auxes that nothing goes into ([`Strip::resting`]). It counts while nothing else goes into the bus.
@@ -146,6 +154,9 @@ pub(crate) struct PluginSlot {
     pub(crate) id: String,
     /// Channel count the plugin was prepared for.
     pub(crate) ch: usize,
+    /// The plugin was prepared for a key input ([`Plugin::set_keyed`]). Only an engine that makes
+    /// its own instances keeps this; `playback` tracks it for those it hands over.
+    pub(crate) keyed: bool,
     pub(crate) plugin: Box<dyn Plugin>,
     /// The parameter (an index into the plugin's, or [`UNLISTED`]) and the value last pushed for
     /// each stored key, in the insert's parameter-map order. Reserved when the slot is made (see
@@ -188,11 +199,13 @@ pub(crate) struct PluginSlot {
     /// `process` ran since the last [`Strip::flush_plugins`], which then leaves this slot alone:
     /// that call answered the plugin's request, and a flush would take it out of processing.
     processed: bool,
+    /// The insert's key input, when it listens to a bus.
+    pub(crate) key: Option<KeyInput>,
     /// The last block went past the plugin (bypassed, inactive or failed), so what it still holds is
     /// old sound. See [`PluginSlot::plays`].
     skipped: bool,
     /// The strip starts too (`Strip::started`), so the values the plugin gets in the next processing pass
-    /// ([`apply_params`]) are where it starts from. Finding its latency (`note_insert_latency`) sends
+    /// ([`apply_params`]) are where it starts from. Finding its latency (`note_latency`) sends
     /// values too, but reads them on an earlier clock, so it leaves the start to that pass.
     pub(crate) starting: bool,
     /// The plugin has not yet been given all the stored values once: those it gets until then are
@@ -257,9 +270,13 @@ impl SlotRoom {
 
 impl PluginSlot {
     /// Processes a block with the slot's plugin and notes that it did.
-    pub(crate) fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+    /// With a `key`, the plugin listens to that.
+    pub(crate) fn process(&mut self, io: &mut [Vec<f32>], key: Option<&[Vec<f32>]>, frames: usize) {
         self.processed = true;
-        self.plugin.process(io, frames);
+        match key {
+            Some(key) => self.plugin.process_keyed(io, key, frames),
+            None => self.plugin.process(io, frames),
+        }
     }
 
     /// Forgets that the value `ins` stores for `id` was sent, so that the next block sends it again.
@@ -291,6 +308,7 @@ impl PluginSlot {
         PluginSlot {
             id,
             ch,
+            keyed: false,
             plugin,
             applied,
             params,
@@ -306,6 +324,7 @@ impl PluginSlot {
             solo_sent: None,
             failed: false,
             retried: false,
+            key: None,
             skipped: false,
             processed: false,
             impulse,
@@ -445,6 +464,10 @@ pub(crate) struct Strip {
     /// The output's extra delay while the track may hear its input (`hears`), in place of
     /// `out_extra`: its live input waits only the part it keeps (see `kept_wait`).
     pub(crate) out_kept: AheadLine,
+    /// The strip is on the way to a key input, and there is no path plan: its output and sends wait `key_waits`, each on
+    /// a line of its own, instead of `align`.
+    pub(crate) timed_by_keys: bool,
+    pub(crate) key_waits: KeyWaits,
     /// The extra delay of each send slot to the main mix or an output path (see `route_wait`).
     pub(crate) send_extra: Vec<DelayLine>,
     /// Per send slot, as `out_kept` for the output.
@@ -1013,6 +1036,7 @@ impl Strip {
         self.listen_align.clear();
         self.listen_post.clear();
         self.listen_pre.clear();
+        self.plugins.iter_mut().flatten().filter_map(|p| p.key.as_mut()).for_each(KeyInput::clear);
         self.send_extra.iter_mut().for_each(DelayLine::clear);
     }
 
@@ -1048,7 +1072,7 @@ impl Strip {
 
     /// A pair of delay lines (`send_extra`, `send_kept`) for each send of `t`, with room where the send may wait
     /// ([`crate::send_room`]). Returns whether any of it had to be made.
-    pub(crate) fn fit_send_lines(&mut self, t: &Track, ch: usize) -> bool {
+    pub(crate) fn fit_send_lines(&mut self, t: &Track, ch: usize, timed: bool) -> bool {
         let sends = t.mixer.sends.len();
         let mut made = self.send_extra.len() != sends || self.send_kept.len() != sends;
         if made {
@@ -1056,7 +1080,7 @@ impl Strip {
             self.send_kept.resize_with(sends, AheadLine::default);
         }
         for ((line, kept), send) in self.send_extra.iter_mut().zip(&mut self.send_kept).zip(&t.mixer.sends) {
-            let (waits, keeps) = crate::send_room(t, send);
+            let (waits, keeps) = crate::send_room(t, send, timed);
             if waits {
                 made |= !line.has_room(ch);
                 line.reserve(ch);
@@ -1155,6 +1179,8 @@ impl Strip {
             align_pre: DelayLine::default(),
             out_extra: DelayLine::default(),
             out_kept: AheadLine::default(),
+            timed_by_keys: false,
+            key_waits: KeyWaits::default(),
             send_extra: Vec::new(),
             send_kept: Vec::new(),
             hears: false,
@@ -1243,7 +1269,10 @@ pub(crate) struct SlotCtx<'a> {
 
 impl SlotCtx<'_> {
     pub(crate) fn retire(&mut self, slot: Option<PluginSlot>) {
-        if let Some(s) = slot {
+        if let Some(mut s) = slot {
+            if let Some(key) = s.key.take() {
+                self.offered.hand_back_key(key);
+            }
             let (plugin, room) = s.take_apart();
             self.retired.push(plugin);
             self.offered.hand_back_room(room);
@@ -1258,9 +1287,22 @@ impl SlotCtx<'_> {
         self.external && (self.adopt.contains_key(&(t, idx)) || self.unload.contains(&(t, idx)))
     }
 
+    /// The key input for slot `idx` of track `t`, on `bus`: `old`, which the slot had, while it fits,
+    /// or else the one the control thread made ahead, or a new one.
+    /// `hosted` for a third-party plugin.
+    pub(crate) fn fit_key(&mut self, (t, idx): (TrackId, usize), bus: &Bus, (ch, hosted): (usize, bool), old: &mut Option<KeyInput>) -> KeyInput {
+        let mb = self.mb;
+        let fits = |k: &KeyInput| k.fits(bus, mb, ch, hosted);
+        old.take_if(|k| fits(k)).or_else(|| self.offered.key(t, idx, fits)).unwrap_or_else(|| {
+            self.offered.made_here();
+            KeyInput::new(bus, mb, ch, hosted)
+        })
+    }
+
     /// A new instance for `ins` on track `track`, slot `idx`, prepared for `ch` channels.
     pub(crate) fn make(&mut self, t: TrackId, idx: usize, ins: &soundcraft_model::Insert, ch: usize) -> Option<PluginSlot> {
         let third = is_third_party(&ins.plugin);
+        let keyed = idx != INSTRUMENT_SLOT && prepared_for_key(ins);
         // The instrument slot's sample is handed over without work (`sync_sample`).
         let outside = third || (idx != INSTRUMENT_SLOT && made_outside(ins));
         let (plugin, values) = if outside && self.external {
@@ -1282,7 +1324,7 @@ impl SlotCtx<'_> {
         } else {
             self.offered.made_here();
             let state = if has_state(&ins.plugin) { ins.state_bytes() } else { None };
-            create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline).map(|mut n| {
+            create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, Setup { offline: self.offline, keyed }).map(|mut n| {
                 if third && state.is_some() {
                     n.settle(self.session, t, idx);
                 }
@@ -1296,7 +1338,9 @@ impl SlotCtx<'_> {
                 SlotRoom::new(ins, plugin.as_ref(), values)
             }
         };
-        Some(PluginSlot::with_room(room, ch, plugin))
+        let mut slot = PluginSlot::with_room(room, ch, plugin);
+        slot.keyed = keyed;
+        Some(slot)
     }
 }
 
@@ -1617,9 +1661,9 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         let steps = &mut strip.steps;
         let mut run = |inst: &mut PluginSlot, buf: &mut [Vec<f32>]| match &t.instrument {
             Some(ins) => {
-                run_plugin(inst, ins, t, INSTRUMENT_SLOT, (pos.into(), frames, transport.playing), buf, steps);
+                run_plugin(inst, ins, t, INSTRUMENT_SLOT, (pos.into(), frames, transport.playing), buf, steps, None);
             }
-            None => inst.process(buf, frames),
+            None => inst.process(buf, None, frames),
         };
         if strip.buf.len() >= 2 {
             run(inst, &mut strip.buf);
@@ -1748,7 +1792,7 @@ pub(crate) fn is_watched(watched: u32, slot: usize) -> bool {
 }
 
 /// Run the active inserts in order; records their latency, gain reduction and watched levels.
-fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, input_age: SignalAge) {
+fn run_inserts(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, blk: Block, transport: &Transport, input_age: SignalAge) {
     let frames = blk.frames;
     let mut readings = InsertReadings::default();
     let inst_latency = strip.instrument.as_ref().filter(|i| !i.failed).map_or(0, |i| i.plugin.latency());
@@ -1763,13 +1807,25 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
             if is_watched(strip.watched, i) && slot.is_bypassed(ins) {
                 readings.note_passed(i, insert_peaks(&strip.buf, frames));
             }
+            // What it held back is not played when the insert comes back.
+            if let Some(k) = &mut slot.key {
+                k.clear();
+            }
             continue;
         }
+        // The sound waits for the key first, so its automation is read that much later.
+        let mut key = slot.key.take();
+        let keyed = key.as_mut().and_then(|k| Some((busses.get(&k.bus)?, k)));
+        let wait = keyed.as_ref().map_or(0, |(_, k)| k.wait());
+        latency = latency.saturating_add(wait);
+        send_age = send_age.delayed(wait);
         let clock = blk.clock(send_age);
         apply_params(slot, ins, t, i, clock.at(0));
         slot.plugin.set_transport(transport);
         let before = is_watched(strip.watched, i).then(|| insert_peaks(&strip.buf, frames));
-        let ran = run_plugin(slot, ins, t, i, (clock, frames, transport.playing), &mut strip.buf, &mut strip.steps);
+        let keyed = keyed.map(|(bus, k)| k.line_up(&bus.buf, &mut strip.buf, frames));
+        let ran = run_plugin(slot, ins, t, i, (clock, frames, transport.playing), &mut strip.buf, &mut strip.steps, keyed);
+        slot.key = key;
         if contain_failure(slot, &mut strip.buf, frames) {
             strip.failures.record(i);
             continue;
@@ -1932,7 +1988,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         strip.readings = InsertReadings::default();
         strip.listening = false;
         strip.heard = 0..0;
-        note_insert_latency(t, strip, blk, SignalAge::Known(0));
+        note_latency(t, strip, blk, SignalAge::Known(0), 0, None);
         return;
     }
     // Whether this block ends on live input, set by the arm that feeds it.
@@ -2028,7 +2084,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         }
     }
     strip.clip_fx.values_mut().for_each(ClipFx::end_block);
-    run_inserts(t, strip, blk, &transport, input_age);
+    run_inserts(t, strip, busses, blk, &transport, input_age);
     if strip.live.auditioning() {
         strip.live.hear(loudest(&strip.buf, frames));
     }
@@ -2254,26 +2310,6 @@ pub(crate) fn strip_format(t: &Track, n: usize) -> ChannelFormat {
     if t.format.channels().min(MAX_CHANNELS) == n { t.format } else { ChannelFormat::for_channels(n) }
 }
 
-/// Record insert latency without processing audio, so this block can compensate for it. `age` is how
-/// late the sound is that the inserts will get.
-pub(crate) fn note_insert_latency(t: &Track, strip: &mut Strip, blk: Block, age: SignalAge) {
-    let mut latency = 0usize;
-    // A frozen track's inserts are in its audio already.
-    let inserts = if strip.plays_frozen { &[] } else { t.mixer.inserts.as_slice() };
-    for (i, ins) in inserts.iter().enumerate() {
-        let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
-        if !ins.active || ins.bypass || slot.failed {
-            continue;
-        }
-        // Only to learn the latency: the settings here are read on an earlier clock than the
-        // processing pass reads them on (an aux's input age is the last block's), so the start of
-        // the plugin waits for that pass.
-        push_params(slot, ins, t, i, blk.clock(age.delayed(latency)).at(0));
-        latency = latency.saturating_add(slot.plugin.latency());
-    }
-    strip.latency = latency.min(MAX_LATENCY);
-}
-
 /// Sets the parameters for a block that starts at `pos`.
 pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, pos: Samples) {
     push_params(slot, ins, t, i, pos);
@@ -2284,7 +2320,7 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
     }
 }
 
-fn push_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, pos: Samples) {
+pub(crate) fn push_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, pos: Samples) {
     apply_params_at(slot, ins, t, i, (pos, 0), pos);
 }
 
@@ -2939,7 +2975,7 @@ mod apply_params_tests {
         strip.plugins = vec![Some(slot)];
         let blk = Block { pos: 100, start: Some(0), frames: 16, soloed_out: false, pre_tap: false, solo_ramp: None };
         // The input is as late as in the last block, which had nothing: the value before the step.
-        note_insert_latency(tr, &mut strip, blk, SignalAge::Known(50));
+        note_latency(tr, &mut strip, blk, SignalAge::Known(50), 0, None);
         let slot = strip.plugins[0].as_mut().unwrap();
         assert_eq!(sets.lock().unwrap().last().map(|s| s.1), Some(0.0));
         assert!(slot.starting, "the plugin has not started");

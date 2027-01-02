@@ -40,7 +40,7 @@ mod midi_options;
 mod midi_overlaps;
 mod midi_range;
 mod midi_set;
-mod mix;
+pub(crate) mod mix;
 pub(crate) mod more_util;
 mod options;
 mod param_key;

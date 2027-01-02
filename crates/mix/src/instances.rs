@@ -122,6 +122,8 @@ pub struct InstanceSpec {
     pub id: String,
     /// Channel count the instance is prepared for.
     pub ch: usize,
+    /// The plugin has to be prepared for a key ([`Plugin::set_keyed`]): a VST3 insert with one.
+    pub keyed: bool,
     /// Decoded [`Insert::state`](soundcraft_model::Insert::state).
     pub state: Option<Vec<u8>>,
     /// The source a built-in insert plays as its impulse response, when its audio is there.
@@ -146,6 +148,12 @@ pub fn instance_channels(t: &soundcraft_model::Track, main_ch: usize, slot: usiz
     if slot == INSTRUMENT_SLOT { ch.max(2) } else { ch }
 }
 
+/// Whether an insert's plugin is to be told of its key before it is prepared. A CLAP plugin's key
+/// port is always there, so it plays on when a key is set.
+pub(crate) fn prepared_for_key(ins: &Insert) -> bool {
+    ins.key.is_some() && ins.plugin.starts_with(soundcraft_vst3_host::ID_PREFIX)
+}
+
 /// Every slot of a session whose instance is made off the audio thread in realtime use (hosted
 /// inserts and instruments, and built-in inserts with an impulse response), with the channel count
 /// [`MixEngine::sync`] prepares it for. Inactive and master tracks are included (they have strips).
@@ -162,7 +170,7 @@ pub fn instance_specs(s: &Session) -> Vec<InstanceSpec> {
                 // host sees a spec that changed and makes the instance again.
                 let (state, impulse) =
                     if has_state(&ins.plugin) { (ins.state_bytes(), None) } else { (None, ins.sample.filter(|id| s.pool.get(*id).is_some())) };
-                out.push(InstanceSpec { track: t.id, slot: i, id: ins.plugin.clone(), ch, state, impulse });
+                out.push(InstanceSpec { track: t.id, slot: i, id: ins.plugin.clone(), ch, keyed: prepared_for_key(ins), state, impulse });
             }
         }
         if let Some(ins) = &t.instrument
@@ -173,6 +181,7 @@ pub fn instance_specs(s: &Session) -> Vec<InstanceSpec> {
                 slot: INSTRUMENT_SLOT,
                 id: ins.plugin.clone(),
                 ch: instance_channels(t, main_ch, INSTRUMENT_SLOT),
+                keyed: false,
                 state: ins.state_bytes(),
                 impulse: None,
             });
@@ -228,13 +237,14 @@ impl NewInstance {
 /// Creates a plugin (built-in or hosted), restores `state` (if any) and prepares it. Expensive
 /// for third-party plugins: in realtime use, call it on the control thread.
 pub fn create_instance(id: &str, state: Option<&[u8]>, sample_rate: f32, max_block: usize, ch: usize) -> Option<NewInstance> {
-    create_instance_for(id, state, sample_rate, max_block, ch, false)
+    create_instance_for(id, state, sample_rate, max_block, ch, Setup::default())
 }
 
 /// The instance `spec` asks for, for session `s`: [`create_instance`], and then the impulse response
 /// the spec names, worked out here, with the settings of its insert. For the control thread.
 pub fn create_spec_instance(spec: &InstanceSpec, s: &Session, sample_rate: f32, max_block: usize) -> Option<NewInstance> {
-    let mut made = create_instance(&spec.id, spec.state.as_deref(), sample_rate, max_block, spec.ch)?;
+    let mut made =
+        create_instance_for(&spec.id, spec.state.as_deref(), sample_rate, max_block, spec.ch, Setup { keyed: spec.keyed, offline: false })?;
     if let Some(audio) = spec.impulse.and_then(|id| s.pool.get(id)) {
         let response = super::midi::PoolSample(Arc::clone(audio));
         made.plugin.load_impulse(Some(&response as &dyn SampleSource));
@@ -265,21 +275,31 @@ pub fn start_instance(plugin: &mut dyn Plugin, ch: usize, max_block: usize) {
     }
 }
 
-/// [`create_instance`] for an engine that renders offline (`offline`) or in realtime: the plugin
-/// is told which before it is prepared ([`Plugin::set_offline`]).
+/// What a plugin is told before it is prepared: that the engine renders offline
+/// ([`Plugin::set_offline`]), and that it plays the plugin a key ([`Plugin::set_keyed`]).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Setup {
+    pub(crate) offline: bool,
+    pub(crate) keyed: bool,
+}
+
+/// [`create_instance`] for a plugin that is told `setup` first.
 pub(crate) fn create_instance_for(
     id: &str,
     state: Option<&[u8]>,
     sample_rate: f32,
     max_block: usize,
     ch: usize,
-    offline: bool,
+    setup: Setup,
 ) -> Option<NewInstance> {
     // A file must not go out without a plugin that is only being tried.
-    let _wait = offline.then(|| TryWaiting::set(true));
+    let _wait = setup.offline.then(|| TryWaiting::set(true));
     let mut plugin = create_plugin(id)?;
-    if offline {
+    if setup.offline {
         plugin.set_offline(true);
+    }
+    if setup.keyed {
+        plugin.set_keyed(true);
     }
     let refused_state = state.is_some_and(|st| !plugin.load_state(st));
     if refused_state {

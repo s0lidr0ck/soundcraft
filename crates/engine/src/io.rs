@@ -2767,7 +2767,10 @@ fn stem_session(s: &Session, id: TrackId, r: Range) -> Session {
     // stem's own effects chain and keeps its sends; one the solo mutes is cleared too,
     // as it can make sound of its own.
     let muted: Vec<bool> = solo.tracks.iter().map(|t| soundcraft_mix::solo_mutes(&solo, t)).collect();
-    for (t, muted) in solo.tracks.iter_mut().zip(muted).filter(|(t, _)| t.id != id) {
+    // What the stem's own inserts listen to keeps playing, into their key inputs only.
+    let heard: Vec<TrackId> = solo.tracks.iter().zip(&muted).filter(|(t, muted)| t.id == id || !**muted).map(|(t, _)| t.id).collect();
+    let feeders = soundcraft_mix::keep_key_feeders(&mut solo, &heard);
+    for (t, muted) in solo.tracks.iter_mut().zip(muted).filter(|(t, _)| t.id != id && !feeders.contains(&t.id)) {
         let plays = matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi);
         let returns = matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
         if (plays && !soundcraft_mix::plays_its_bus(t)) || ((returns || soundcraft_mix::plays_its_bus(t)) && muted) {
@@ -7271,6 +7274,94 @@ mod stem_tests {
             assert!(stem.channels == whole, "{file} changed");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The stem of a keyed track is ducked as in the mix, by a kick the stem itself doesn't hold.
+    #[test]
+    fn a_keyed_tracks_stem_still_hears_its_key() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-stem-key-{}", std::process::id()));
+        let energy = |pre_fader: Option<bool>| {
+            let mut e = crate::demo::demo_engine();
+            e.execute("mix.insert", &serde_json::json!({"track": "Bass", "slot": 0, "plugin": "compressor"})).unwrap();
+            for (k, v) in [("threshold", -50.0), ("ratio", 20.0), ("release", 300.0)] {
+                e.execute("mix.insert_param", &serde_json::json!({"track": "Bass", "slot": 0, "param": k, "value": v})).unwrap();
+            }
+            e.execute("setup.io", &serde_json::json!({"action": "create_bus", "name": "Key"})).unwrap();
+            if let Some(pre) = pre_fader {
+                e.execute("mix.send", &serde_json::json!({"track": "Kick", "slot": 1, "bus": "Key", "pre_fader": pre, "level_db": 0.0})).unwrap();
+            }
+            e.execute("mix.insert_key", &serde_json::json!({"track": "Bass", "slot": 0, "bus": "Key"})).unwrap();
+            let span = serde_json::json!({"dir": dir.to_string_lossy(), "format": "wav", "bit_depth": "32f", "start": {"seconds": 10.0}, "end": {"seconds": 12.0}});
+            e.execute("file.bounce_stems", &span).unwrap();
+            let bass = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path()).find(|p| p.to_string_lossy().ends_with("Bass.wav")).unwrap();
+            let (_, audio) = craft_audio::decode(&std::fs::read(bass).unwrap(), None).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            audio.channels[0].iter().map(|x| f64::from(*x).powi(2)).sum::<f64>()
+        };
+        let silent_key = energy(None);
+        assert!(silent_key > 0.0);
+        for pre in [false, true] {
+            let ducked = energy(Some(pre));
+            assert!(ducked < 0.7 * silent_key, "pre-fader {pre}: {ducked} vs {silent_key}");
+        }
+    }
+
+    /// The stems of a song with a key add up to its mix, whatever delay lies on the way to the key and behind it: here
+    /// the track that feeds the key is the slowest, it keys through an aux, and the keyed track plays into another one.
+    #[test]
+    fn stems_of_a_song_with_a_key_add_up_to_the_mix() {
+        let mut e = crate::Engine::default();
+        let s = e.session_mut();
+        let sr = s.sample_rate.hz();
+        let noise = |f: &dyn Fn(u32) -> f32| (0..sr).map(|i| (((i * 7919) % 1000) as f32 / 2000.0 - 0.25) * f(i)).collect::<Vec<f32>>();
+        let tracks = [("Kick", noise(&|i| if i % 9600 < 2400 { 1.5 } else { 0.0 })), ("Bass", noise(&|_| 0.2)), ("Lead", noise(&|_| 1.0))].map(
+            |(name, audio)| {
+                let source = add_source(s, name, AudioBuffer { sample_rate: sr, channels: vec![audio] }, None, FileFormat::Wav);
+                let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some(name));
+                let clip = Clip::audio(s.new_clip_id(), name, source, 0, 0, i64::from(sr));
+                crate::edit::place_clip(s, id, clip);
+                id
+            },
+        );
+        let [drums, key, verb] = ["Drums", "Key", "Verb"].map(|n| s.add_bus(n, ChannelFormat::Mono));
+        let returns = [("Drums", drums), ("Verb", verb)].map(|(name, bus)| {
+            let id = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some(name));
+            s.track_mut(id).unwrap().mixer.input = Route::Bus(bus);
+            id
+        });
+        let send = |bus, pre| {
+            let mut slot = soundcraft_model::SendSlot::new(Route::Bus(bus));
+            (slot.level_db, slot.pre_fader) = (0.0, pre);
+            Some(slot)
+        };
+        let insert = |plugin: &str, params: &[(&str, f32)]| {
+            let mut ins = soundcraft_model::Insert::new(plugin);
+            ins.params.extend(params.iter().map(|(k, v)| (k.to_string(), *v)));
+            Some(ins)
+        };
+        let lookahead = |ms| insert("compressor", &[("lookahead", ms), ("ratio", 1.0)]);
+        let mut set = |id, f: &dyn Fn(&mut Track)| f(s.track_mut(id).unwrap());
+        set(tracks[0], &|t| (t.mixer.inserts[0], t.mixer.output) = (insert("pitch_shifter", &[]), Route::Bus(drums)));
+        set(returns[0], &|t| (t.mixer.inserts[0], t.mixer.sends[0]) = (lookahead(3.0), send(key, true)));
+        set(tracks[1], &|t| {
+            t.mixer.inserts[0] = insert("expander_gate", &[("threshold", -30.0), ("ext_key", 1.0)]);
+            t.mixer.inserts[0].as_mut().unwrap().key = Some(key);
+            t.mixer.sends[0] = send(verb, false);
+        });
+        set(tracks[2], &|t| t.mixer.sends[0] = send(verb, true));
+        set(returns[1], &|t| t.mixer.inserts[0] = lookahead(5.0));
+
+        let dir = std::env::temp_dir().join(format!("soundcraft-stems-key-sum-{}", std::process::id()));
+        let (r, opts) = (Range::new(0, 40_000), EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32));
+        let files = bounce_stems(&e, &dir.to_string_lossy(), r, &opts).unwrap();
+        let stems: Vec<_> = files.iter().map(|f| craft_audio::decode(&std::fs::read(f).unwrap(), None).unwrap().1.channels).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(stems.len(), 3);
+        let mix = soundcraft_mix::render_range(e.session(), r, 1024);
+        let off = (0..40_000).map(|i| (stems.iter().map(|x| x[0][i]).sum::<f32>() - mix[0][i]).abs()).fold(0.0, f32::max);
+        assert!(off < 1e-4, "off by {off}");
+        let open = |from: usize| stems[1][0][from..from + 1000].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(open(20_000) > 10.0 * open(27_500), "the gate opens with the kick alone: {} and {}", open(20_000), open(27_500));
     }
 
     /// The largest gap between the 16-bit stem in `dir16` and the 32-bit float one in `dir32`, in LSBs.

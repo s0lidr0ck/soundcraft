@@ -1030,3 +1030,31 @@ fn a_commit_stops_when_its_hosted_plugins_are_dropped() {
         assert!(worker.join().unwrap().is_err_and(|e| e.to_string().contains("cancelled")), "after {slices} slices");
     }
 }
+
+#[test]
+fn insert_key_keys_a_hosted_plugin_that_has_a_key_input() {
+    install_fixture();
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"format": "stereo"})).unwrap();
+    let t = e.session().tracks[0].id;
+    let bus = e.session_mut().add_bus("Key", ChannelFormat::Stereo);
+    let insert = |e: &Engine| e.session().track(t).unwrap().mixer.inserts[0].clone().unwrap();
+    let key = |e: &mut Engine, bus: serde_json::Value| e.execute("mix.insert_key", &json!({"track": t.0, "slot": 0, "bus": bus}));
+
+    e.execute("mix.insert", &json!({"track": t.0, "plugin": "clap:org.soundcraft.test.duck"})).unwrap();
+    key(&mut e, json!("Key")).unwrap();
+    assert_eq!(insert(&e).key, Some(bus));
+    assert!(!insert(&e).params.contains_key("ext_key"), "a built-in's parameter, not this plugin's");
+
+    // The plugin is gone when the session is opened elsewhere: the key stays, and can be taken off.
+    e.session_mut().track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().plugin = "clap:not.installed".into();
+    let refused = key(&mut e, json!("Key")).unwrap_err().to_string();
+    assert!(refused.contains("not installed"), "{refused}");
+    assert_eq!(insert(&e).key, Some(bus));
+    key(&mut e, json!(null)).unwrap();
+    assert_eq!(insert(&e).key, None);
+
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    let refused = key(&mut e, json!("Key")).unwrap_err().to_string();
+    assert!(refused.contains("no key input"), "{refused}");
+}

@@ -54,7 +54,7 @@ fn ballistic(state: f32, target: f32, att: f32, rel: f32) -> f32 {
 
 // ---------------------------------------------------------------------------------------------
 
-static COMP_PARAMS: [ParamInfo; 16] = [
+static COMP_PARAMS: [ParamInfo; 17] = [
     lin("threshold", "Threshold", -60.0, 0.0, -24.0, Unit::Db),
     log("ratio", "Ratio", 1.0, 100.0, 3.0, Unit::Ratio),
     log("attack", "Attack", 0.01, 300.0, 10.0, Unit::Ms),
@@ -72,6 +72,7 @@ static COMP_PARAMS: [ParamInfo; 16] = [
     choice("sc_hf_type", "SC HF Type", &["Cut", "Band"], 0),
     log("sc_hf_freq", "SC HF Freq", 20.0, 20000.0, 20000.0, Unit::Hz),
     toggle("sc_listen", "SC Listen", false),
+    toggle("ext_key", "External Key", false),
 ];
 
 const COMP_LF_ON: usize = 6;
@@ -81,6 +82,7 @@ const COMP_HF_ON: usize = 12;
 const COMP_HF_TYPE: usize = 13;
 const COMP_HF_FREQ: usize = 14;
 const COMP_LISTEN: usize = 15;
+const COMP_EXT_KEY: usize = 16;
 /// How far up the low filter went when it was a cut and nothing else. Within that it changes at once, as it always has, so
 /// sessions that move it keep their sound. With Listen on, which they don't know, it moves like the others.
 const LOW_CUT_TOP: f32 = 500.0;
@@ -118,6 +120,30 @@ const COMP_INFO_BASE: PluginInfo = PluginInfo {
     audiosuite: true,
 };
 
+/// Most key-input channels the detectors read (a 9.1.6 bus).
+const KEY_CHANNELS: usize = 16;
+
+/// Sample `n` of what channel `c` of a detector hears: the key input when there is one, else the sound itself. A key with
+/// fewer channels than the sound is heard on the rest too, and one that stops early is silent from there.
+#[inline]
+fn detected(io: &[Vec<f32>], key: Option<&[Vec<f32>]>, c: usize, n: usize) -> f32 {
+    match key {
+        Some(key) => key.get(c).or(key.last()).and_then(|b| b.get(n)).copied().filter(|x| x.is_finite()).unwrap_or(0.0),
+        None => io.get(c).and_then(|b| b.get(n)).copied().unwrap_or(0.0),
+    }
+}
+
+/// The channels of a key input that a detector with `ch` channels of sound hears beyond those.
+#[inline]
+fn more_key(key: Option<&[Vec<f32>]>, ch: usize) -> std::ops::Range<usize> {
+    ch..key.map_or(0, <[_]>::len).min(KEY_CHANNELS).max(ch)
+}
+
+/// Whether the detector hears nothing but silence from `key`, if it listens to one.
+fn key_is_silent(key: Option<&[Vec<f32>]>, frames: usize) -> bool {
+    key.is_none_or(|key| key.iter().take(KEY_CHANNELS).all(|b| b.iter().take(frames).all(|x| *x == 0.0)))
+}
+
 /// How long a changed threshold, ratio or knee takes: nothing else smooths them as attack and release move the level.
 const CURVE_GLIDE_MS: f32 = 10.0;
 
@@ -125,6 +151,9 @@ const CURVE_GLIDE_MS: f32 = 10.0;
 ///
 /// Attack and release move the level it hears, and the gain reduction is what the curve says for that level. With Limit that
 /// level stays up for the peaks it holds back: see [`Compressor::hear`].
+///
+/// With External Key on, it listens to a key input (see [`Plugin::process_keyed`]) instead of the sound. The key goes through
+/// the same two filters, and is what Listen plays.
 pub struct Compressor {
     info: &'static PluginInfo,
     p: Params,
@@ -295,7 +324,20 @@ impl Compressor {
         }
     }
 
-    fn render(&mut self, io: &mut [Vec<f32>], frames: usize) {
+    /// Compresses `io`, listening to `key` when given and to `io` otherwise.
+    fn run(&mut self, io: &mut [Vec<f32>], key: Option<&[Vec<f32>]>, frames: usize) {
+        let ch = self.ch.min(io.len());
+        let silent = is_silent(io, frames, ch) && key_is_silent(key, frames);
+        if silent && self.at_rest() {
+            // Silence stays silent, but the gain still recovers for the sound after it.
+            self.recover(frames_in(io, frames, ch));
+            return;
+        }
+        self.render(io, key, frames);
+        self.quiet = if silent { self.quiet.saturating_add(frames_in(io, frames, ch)) } else { 0 };
+    }
+
+    fn render(&mut self, io: &mut [Vec<f32>], key: Option<&[Vec<f32>]>, frames: usize) {
         let ch = self.ch.min(io.len());
         let frames = frames_in(io, frames, ch);
         let [hf, lf] = self.key_ways();
@@ -310,12 +352,14 @@ impl Compressor {
             self.listen.follow(listening);
             let mut level = 0.0f32;
             for (c, [_, heard]) in self.delay.iter_mut().enumerate().take(ch) {
-                let x = io.get(c).and_then(|b| b.get(n)).copied().unwrap_or(0.0);
-                let s = self.lf.next(c, self.hf.next(c, x));
+                let s = self.lf.next(c, self.hf.next(c, detected(io, key, c, n)));
                 heard.push(s);
                 if s.is_finite() {
                     level = level.max(s.abs());
                 }
+            }
+            for c in more_key(key, ch) {
+                level = level.max(self.lf.next(c, self.hf.next(c, detected(io, key, c, n))).abs());
             }
             let gr = self.next_gr(level);
             max_gr = max_gr.max(gr);
@@ -357,8 +401,8 @@ impl Plugin for Compressor {
         self.sr = sane_sr(sample_rate);
         let ch = sane_channels(channels);
         self.ch = ch;
-        self.hf.prepare(self.sr, ch);
-        self.lf.prepare(self.sr, ch);
+        self.hf.prepare(self.sr, ch.max(KEY_CHANNELS));
+        self.lf.prepare(self.sr, ch.max(KEY_CHANNELS));
         let max = ms_to_samples(10.0, self.sr).ceil() as usize + 2;
         self.delay = (0..ch)
             .map(|_| {
@@ -398,15 +442,12 @@ impl Plugin for Compressor {
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        let ch = self.ch.min(io.len());
-        let silent = is_silent(io, frames, ch);
-        if silent && self.at_rest() {
-            // Silence stays silent, but the gain still recovers for the sound after it.
-            self.recover(frames_in(io, frames, ch));
-            return;
-        }
-        self.render(io, frames);
-        self.quiet = if silent { self.quiet.saturating_add(frames_in(io, frames, ch)) } else { 0 };
+        self.run(io, None, frames);
+    }
+
+    fn process_keyed(&mut self, io: &mut [Vec<f32>], key: &[Vec<f32>], frames: usize) {
+        let key = self.p.on(COMP_EXT_KEY).then_some(key);
+        self.run(io, key, frames);
     }
 
     fn latency(&self) -> usize {
@@ -424,7 +465,7 @@ impl Plugin for Compressor {
 
 // ---------------------------------------------------------------------------------------------
 
-static GATE_PARAMS: [ParamInfo; 14] = [
+static GATE_PARAMS: [ParamInfo; 15] = [
     lin("threshold", "Threshold", -80.0, 0.0, -40.0, Unit::Db),
     log("ratio", "Ratio", 1.0, 100.0, 100.0, Unit::Ratio),
     lin("range", "Range", 0.0, 80.0, 80.0, Unit::Db),
@@ -439,6 +480,7 @@ static GATE_PARAMS: [ParamInfo; 14] = [
     choice("sc_lf_type", "SC LF Type", &["Cut", "Band"], 0),
     log("sc_lf_freq", "SC LF Freq", 20.0, 20000.0, 100.0, Unit::Hz),
     toggle("sc_listen", "SC Listen", false),
+    toggle("ext_key", "External Key", false),
 ];
 
 const GATE_LOOKAHEAD_MS: f32 = 5.0;
@@ -450,6 +492,7 @@ const LF_ON: usize = 10;
 const LF_TYPE: usize = 11;
 const LF_FREQ: usize = 12;
 const SC_LISTEN: usize = 13;
+const GATE_EXT_KEY: usize = 14;
 /// Width of a side-chain filter of the gate set to Band.
 const KEY_BAND_Q: f32 = 1.0;
 /// How long a side-chain filter takes to a new frequency, and how many samples it keeps its shape on the way.
@@ -700,6 +743,52 @@ impl ExpanderGate {
         }
         self.gr
     }
+
+    /// Gates `io`, listening to `key` when given and to `io` otherwise.
+    fn run(&mut self, io: &mut [Vec<f32>], key: Option<&[Vec<f32>]>, frames: usize) {
+        let ch = self.ch.min(io.len());
+        let frames = frames_in(io, frames, ch);
+        let (hf, lf) = (key_way(&self.p, HF_ON, HF_TYPE), key_way(&self.p, LF_ON, LF_TYPE));
+        let (ahead, listen) = (usize::from(self.p.on(LOOKAHEAD)), usize::from(self.p.on(SC_LISTEN)));
+        let look = self.look;
+        let (mut max_gr, mut least_gr) = (0.0f32, f32::INFINITY);
+        for n in 0..frames {
+            self.hf.follow(hf);
+            self.lf.follow(lf);
+            self.ahead.follow(ahead);
+            self.listen.follow(listen);
+            let mut level = 0.0f32;
+            for (c, b) in io.iter().take(ch).enumerate() {
+                let Some(x) = b.get(n) else { continue };
+                let side = self.lf.next(c, self.hf.next(c, if key.is_some() { detected(io, key, c, n) } else { *x }));
+                level = level.max(side.abs());
+                if let Some([sound, heard]) = self.delay.get_mut(c) {
+                    sound.push(*x);
+                    heard.push(side);
+                }
+            }
+            for c in more_key(key, ch) {
+                level = level.max(self.lf.next(c, self.hf.next(c, detected(io, key, c, n))).abs());
+            }
+            let gr = self.tick(level);
+            max_gr = max_gr.max(gr);
+            least_gr = least_gr.min(gr);
+            let g = db_to_gain(-gr);
+            let (ahead, listen) = (self.ahead, self.listen);
+            for (b, [sound, heard]) in io.iter_mut().zip(&self.delay).take(ch) {
+                let Some(x) = b.get_mut(n) else { continue };
+                // Look-ahead delays what Listen plays too, so it stays in time with the other tracks.
+                let late = |line: &DelayLine| {
+                    let at = |on: usize| line.tap(1 + on * look);
+                    if ahead.fading() { ahead.mix(at(ahead.from), at(ahead.to)) } else { at(ahead.to) }
+                };
+                let pick = |on: usize| if on == 1 { late(heard) } else { late(sound) * g };
+                *x = if listen.fading() { listen.mix(pick(listen.from), pick(listen.to)) } else { pick(listen.to) };
+            }
+        }
+        self.gr_meter = max_gr;
+        self.least_meter = least_gr.min(max_gr);
+    }
 }
 
 impl Plugin for ExpanderGate {
@@ -708,8 +797,8 @@ impl Plugin for ExpanderGate {
     fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
         self.sr = sane_sr(sample_rate);
         self.ch = sane_channels(channels);
-        self.hf.prepare(self.sr, self.ch);
-        self.lf.prepare(self.sr, self.ch);
+        self.hf.prepare(self.sr, self.ch.max(KEY_CHANNELS));
+        self.lf.prepare(self.sr, self.ch.max(KEY_CHANNELS));
         self.look = ms_to_samples(GATE_LOOKAHEAD_MS, self.sr).round() as usize;
         self.delay = (0..self.ch)
             .map(|_| {
@@ -743,45 +832,12 @@ impl Plugin for ExpanderGate {
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        let ch = self.ch.min(io.len());
-        let frames = frames_in(io, frames, ch);
-        let (hf, lf) = (key_way(&self.p, HF_ON, HF_TYPE), key_way(&self.p, LF_ON, LF_TYPE));
-        let (ahead, listen) = (usize::from(self.p.on(LOOKAHEAD)), usize::from(self.p.on(SC_LISTEN)));
-        let look = self.look;
-        let (mut max_gr, mut least_gr) = (0.0f32, f32::INFINITY);
-        for n in 0..frames {
-            self.hf.follow(hf);
-            self.lf.follow(lf);
-            self.ahead.follow(ahead);
-            self.listen.follow(listen);
-            let mut level = 0.0f32;
-            for (c, b) in io.iter().take(ch).enumerate() {
-                let Some(x) = b.get(n) else { continue };
-                let key = self.lf.next(c, self.hf.next(c, *x));
-                level = level.max(key.abs());
-                if let Some([sound, heard]) = self.delay.get_mut(c) {
-                    sound.push(*x);
-                    heard.push(key);
-                }
-            }
-            let gr = self.tick(level);
-            max_gr = max_gr.max(gr);
-            least_gr = least_gr.min(gr);
-            let g = db_to_gain(-gr);
-            let (ahead, listen) = (self.ahead, self.listen);
-            for (b, [sound, heard]) in io.iter_mut().zip(&self.delay).take(ch) {
-                let Some(x) = b.get_mut(n) else { continue };
-                // Look-ahead delays what Listen plays too, so it stays in time with the other tracks.
-                let late = |line: &DelayLine| {
-                    let at = |on: usize| line.tap(1 + on * look);
-                    if ahead.fading() { ahead.mix(at(ahead.from), at(ahead.to)) } else { at(ahead.to) }
-                };
-                let pick = |on: usize| if on == 1 { late(heard) } else { late(sound) * g };
-                *x = if listen.fading() { listen.mix(pick(listen.from), pick(listen.to)) } else { pick(listen.to) };
-            }
-        }
-        self.gr_meter = max_gr;
-        self.least_meter = least_gr.min(max_gr);
+        self.run(io, None, frames);
+    }
+
+    fn process_keyed(&mut self, io: &mut [Vec<f32>], key: &[Vec<f32>], frames: usize) {
+        let key = self.p.on(GATE_EXT_KEY).then_some(key);
+        self.run(io, key, frames);
     }
 
     fn latency(&self) -> usize {
@@ -803,13 +859,16 @@ impl Plugin for ExpanderGate {
 
 // ---------------------------------------------------------------------------------------------
 
-static DEESS_PARAMS: [ParamInfo; 5] = [
+static DEESS_PARAMS: [ParamInfo; 6] = [
     log("freq", "Freq", 2000.0, 16000.0, 6000.0, Unit::Hz),
     lin("range", "Range", 0.0, 40.0, 10.0, Unit::Db),
     lin("threshold", "Threshold", -60.0, 0.0, -30.0, Unit::Db),
     toggle("listen", "Listen", false),
     toggle("hf_only", "HF Only", true),
+    toggle("ext_key", "External Key", false),
 ];
+
+const DEESS_EXT_KEY: usize = 5;
 
 pub static DEESS_INFO: PluginInfo = PluginInfo {
     id: "de_esser",
@@ -837,7 +896,8 @@ fn deess_shelf(freq: f32, gr: f32, sr: f32) -> Coeffs {
 
 /// Dynamic-EQ de-esser: a high-pass sidechain detects sibilance and a high shelf at `freq`
 /// dips by up to `range` dB while it exceeds the threshold. With HF Only off the whole sound dips
-/// instead. At rest the shelf is flat, so the signal passes untouched.
+/// instead. At rest the shelf is flat, so the signal passes untouched. With External Key on, a key
+/// input drives the detector, and is what Listen plays.
 pub struct DeEsser {
     p: Params,
     sr: f32,
@@ -915,8 +975,27 @@ impl DeEsser {
         self.quiet && self.shelf_gr == 0.0 && self.gain == 1.0 && gain_to_db(self.env) <= self.p.v(2) && set(&self.listen, 3) && set(&self.hf_only, 4)
     }
 
-    fn render(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        let ch = self.hp.len().min(io.len());
+    /// De-esses `io`, listening to `key` when given and to `io` otherwise.
+    fn run(&mut self, io: &mut [Vec<f32>], key: Option<&[Vec<f32>]>, frames: usize) {
+        let ch = self.shelf.len().min(io.len());
+        let silent = is_silent(io, frames, ch) && key_is_silent(key, frames);
+        if silent && self.at_rest() {
+            for _ in 0..frames_in(io, frames, ch) {
+                self.env = ballistic(self.env, 0.0, self.att, self.rel);
+            }
+            // Far below any threshold.
+            if self.env < 1.0e-20 {
+                self.env = 0.0;
+            }
+            self.gr_meter = 0.0;
+            return;
+        }
+        self.render(io, key, frames);
+        self.quiet = silent && self.hp.iter().chain(&self.shelf).all(Biquad::at_rest);
+    }
+
+    fn render(&mut self, io: &mut [Vec<f32>], key: Option<&[Vec<f32>]>, frames: usize) {
+        let ch = self.shelf.len().min(io.len());
         let frames = frames_in(io, frames, ch);
         let (thr, range, listen) = (self.p.v(2), self.p.v(1), usize::from(self.p.on(3)));
         let hf_only = usize::from(self.p.on(4));
@@ -933,9 +1012,14 @@ impl DeEsser {
                     };
                     let (Some(x), Some(heard), Some(dry)) = (b.get(n + i), heard.get_mut(i), dry.get_mut(i)) else { continue };
                     *dry = *x;
-                    let h = f.process_sample(*x);
+                    let h = f.process_sample(if key.is_some() { detected(io, key, c, n + i) } else { *x });
                     level = level.max(h.abs());
                     *heard = h;
+                }
+                for c in more_key(key, ch) {
+                    if let Some(f) = self.hp.get_mut(c) {
+                        level = level.max(f.process_sample(detected(io, key, c, n + i)).abs());
+                    }
                 }
                 self.env = ballistic(self.env, level, self.att, self.rel);
                 if !self.env.is_finite() {
@@ -981,7 +1065,7 @@ impl Plugin for DeEsser {
     fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
         self.sr = sane_sr(sample_rate);
         let ch = sane_channels(channels);
-        self.hp = vec![Biquad::default(); ch];
+        self.hp = vec![Biquad::default(); ch.max(KEY_CHANNELS)];
         self.shelf = vec![Biquad::default(); ch];
         self.heard = vec![[0.0; DEESS_CHUNK]; ch];
         self.dry = vec![[0.0; DEESS_CHUNK]; ch];
@@ -1004,21 +1088,12 @@ impl Plugin for DeEsser {
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        let ch = self.hp.len().min(io.len());
-        let silent = is_silent(io, frames, ch);
-        if silent && self.at_rest() {
-            for _ in 0..frames_in(io, frames, ch) {
-                self.env = ballistic(self.env, 0.0, self.att, self.rel);
-            }
-            // Far below any threshold.
-            if self.env < 1.0e-20 {
-                self.env = 0.0;
-            }
-            self.gr_meter = 0.0;
-            return;
-        }
-        self.render(io, frames);
-        self.quiet = silent && self.hp.iter().chain(&self.shelf).all(Biquad::at_rest);
+        self.run(io, None, frames);
+    }
+
+    fn process_keyed(&mut self, io: &mut [Vec<f32>], key: &[Vec<f32>], frames: usize) {
+        let key = self.p.on(DEESS_EXT_KEY).then_some(key);
+        self.run(io, key, frames);
     }
 
     fn gain_reduction_db(&self) -> f32 {
@@ -1453,12 +1528,12 @@ mod tests {
 
     #[test]
     fn a_compressor_resting_on_silence_does_not_change_the_sound() {
-        rests_like_the_full_render(Compressor::new, Compressor::render, Compressor::at_rest);
+        rests_like_the_full_render(Compressor::new, |p, io, n| p.render(io, None, n), Compressor::at_rest);
     }
 
     #[test]
     fn the_de_esser_rests_on_silence_and_sounds_as_if_it_never_did() {
-        rests_like_the_full_render(DeEsser::new, DeEsser::render, DeEsser::at_rest);
+        rests_like_the_full_render(DeEsser::new, |p, io, n| p.render(io, None, n), DeEsser::at_rest);
     }
 
     /// A call without samples before the first sound is no silence to rest on: Listen, turned on in the silence after it,
@@ -1470,7 +1545,7 @@ mod tests {
             p.prepare(48_000.0, 256, 1);
         }
         rests.process(&mut [vec![0.0; 256]], 0);
-        full.render(&mut [vec![0.0; 256]], 0);
+        full.render(&mut [vec![0.0; 256]], None, 0);
         for block in 0..8 {
             if block == 4 {
                 rests.set_param("listen", 1.0);
@@ -1480,7 +1555,7 @@ mod tests {
             let mut a = [(0..256).map(sound).collect::<Vec<f32>>()];
             let mut b = a.clone();
             rests.process(&mut a, 256);
-            full.render(&mut b, 256);
+            full.render(&mut b, None, 256);
             assert_eq!(a, b, "block {block}");
         }
     }

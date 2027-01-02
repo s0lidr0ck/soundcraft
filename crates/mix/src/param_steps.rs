@@ -4,6 +4,7 @@
 //! lie on the timeline, not in the block: every block size, playback and a bounce read the same
 //! values at the same samples.
 
+use super::key_input::KeyInput;
 use super::send_automation::Clock;
 use super::strip::{PluginSlot, apply_params_at};
 use soundcraft_model::{AutomationLane, Insert, Track};
@@ -56,7 +57,8 @@ pub(crate) struct Ran {
 
 /// Runs the plugin of slot `i` over a block of `buf`, whose sound `clock` places on the timeline;
 /// `apply_params` has set its parameters for the first sample. `steps` holds [`PARAM_STEP`] frames of at
-/// least as many channels.
+/// least as many channels. With a `key`, lined up with the block, the plugin listens to that.
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn run_plugin(
     slot: &mut PluginSlot,
     ins: &Insert,
@@ -65,6 +67,7 @@ pub(crate) fn run_plugin(
     (clock, frames, playing): (Clock, usize, bool),
     buf: &mut [Vec<f32>],
     steps: &mut [Vec<f32>],
+    mut key: Option<&mut KeyInput>,
 ) -> Ran {
     let (pos, end) = (clock.at(0), clock.at(frames));
     // While stopped the position stands still, and so do the lanes.
@@ -78,14 +81,14 @@ pub(crate) fn run_plugin(
         }
     }
     let (Some(steps), true) = (steps.get_mut(..buf.len()), stepped) else {
-        slot.process(buf, frames);
+        slot.process(buf, key.as_deref().map(KeyInput::block), frames);
         return Ran {
             latency: slot.plugin.latency(),
             gain_reduction_db: slot.plugin.gain_reduction_db(),
             least_reduction_db: slot.plugin.least_gain_reduction_db(),
         };
     };
-    // The block was lined up with the latency at its start (`note_insert_latency`).
+    // The block was lined up with the latency at its start (`note_latency`).
     let latency = slot.plugin.latency();
     let (mut gain_reduction_db, mut least) = (0.0f32, f32::INFINITY);
     let mut done = 0;
@@ -101,7 +104,7 @@ pub(crate) fn run_plugin(
                 d.copy_from_slice(s);
             }
         }
-        slot.process(steps, n);
+        slot.process(steps, key.as_deref_mut().map(|k| k.step(done, n)), n);
         gain_reduction_db = gain_reduction_db.max(slot.plugin.gain_reduction_db());
         least = least.min(slot.plugin.least_gain_reduction_db());
         for (step, c) in steps.iter().zip(buf.iter_mut()) {

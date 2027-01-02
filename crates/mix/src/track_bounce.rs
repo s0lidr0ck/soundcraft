@@ -65,6 +65,9 @@ fn builtin(ins: &soundcraft_model::Insert, instrument: bool) -> std::result::Res
     if ins.params.len() > info.params.len() || ins.params.iter().any(|(k, v)| !v.is_finite() || info.param(k).is_none()) {
         return Err("unknown or nonfinite plugin parameter".into());
     }
+    if ins.key.is_some() {
+        return Err("inserts with a key input are not supported by source-only Track Bounce yet: other tracks feed the key".into());
+    }
     if matches!(ins.plugin.as_str(), "pitch_shifter" | "maximizer")
         || (ins.plugin == "compressor" && ins.params.get("lookahead").is_some_and(|v| *v != 0.0))
     {

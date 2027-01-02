@@ -1,4 +1,4 @@
-//! Test-only VST3 plugin for soundcraft-vst3-host (twelve audio module classes):
+//! Test-only VST3 plugin for soundcraft-vst3-host (fourteen audio module classes):
 //!
 //! - "Fixture Gain" (`Fx`): stereo or mono in → out × gain, with a separate edit controller
 //!   (connected through IConnectionPoint, synced through the component state). Params: 7 "Gain"
@@ -57,6 +57,8 @@
 //!   starts at 1.0: a host that sends an untouched default silences it. Output channel 0 is the
 //!   processor's Volume, channel 1 its Expression. It loads both as LE f64 but saves no state, so the
 //!   controller is not synced at creation. It reports an editor edit of Volume to 0.75.
+//! - "Fixture Duck" (`Fx`): a stereo effect with an auxiliary input, its key (see `Duck`). State:
+//!   how deep the key ducks (one LE f64, 0..1, 1 at first).
 //!
 //! The module checks the host's module lifecycle the way real plugins depend on it (see "module
 //! lifecycle" below) and aborts the process when it is broken. With `VST3_FIXTURE_CRASH_IN` set,
@@ -89,6 +91,7 @@ const CC_SYNTH_CID: TUID = uid(0x5C0A1D0A, 0x11112222, 0x33334444, 0x55556666);
 const SYNTH_CH1_CID: TUID = uid(0x5C0A1D0B, 0x11112222, 0x33334444, 0x55556666);
 const CC_CID: TUID = uid(0x5C0A1D0C, 0x11112222, 0x33334444, 0x55556666);
 const KIT_SYNTH_CID: TUID = uid(0x5C0A1D0D, 0x11112222, 0x33334444, 0x55556666);
+const DUCK_CID: TUID = uid(0x5C0A1D0E, 0x11112222, 0x33334444, 0x55556666);
 
 fn copy_c8(src: &str, dst: &mut [c_char]) {
     for (d, s) in dst.iter_mut().zip(src.bytes().chain(std::iter::once(0))) {
@@ -1853,6 +1856,143 @@ impl IAudioProcessorTrait for Echo {
     }
 }
 
+// ---- duck ----------------------------------------------------------------------------------
+
+/// A stereo effect with an auxiliary input, its key. While that bus is active the output is half
+/// the input times one minus `depth` of the key's level: an active key bus is heard even when it is
+/// silent, as in plugins that listen to it instead of the track. While it isn't, the input passes.
+struct Duck {
+    keyed: AtomicBool,
+    /// The plugin's state (f64 bits).
+    depth: AtomicU64,
+    _live: Live,
+}
+
+impl Class for Duck {
+    type Interfaces = (IComponent, IAudioProcessor);
+}
+
+impl IPluginBaseTrait for Duck {
+    unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+        kResultOk
+    }
+    unsafe fn terminate(&self) -> tresult {
+        kResultOk
+    }
+}
+
+impl IComponentTrait for Duck {
+    unsafe fn getControllerClassId(&self, _class_id: *mut TUID) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn setIoMode(&self, _mode: IoMode) -> tresult {
+        kResultOk
+    }
+    unsafe fn getBusCount(&self, media: MediaType, dir: BusDirection) -> i32 {
+        match media == MediaTypes_::kAudio as MediaType {
+            true if dir == BusDirections_::kInput as BusDirection => 2,
+            true => 1,
+            false => 0,
+        }
+    }
+    unsafe fn getBusInfo(&self, media: MediaType, dir: BusDirection, index: i32, bus: *mut BusInfo) -> tresult {
+        if media != MediaTypes_::kAudio as MediaType || !(0..unsafe { self.getBusCount(media, dir) }).contains(&index) {
+            return kInvalidArgument;
+        }
+        audio_bus(bus, dir, if index == 0 { "Main" } else { "Key" });
+        if index == 1 {
+            // SAFETY: `bus` is valid for writes (`audio_bus` filled it in).
+            unsafe {
+                (*bus).busType = BusTypes_::kAux as BusType;
+                (*bus).flags = 0;
+            }
+        }
+        kResultOk
+    }
+    unsafe fn getRoutingInfo(&self, _i: *mut RoutingInfo, _o: *mut RoutingInfo) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn activateBus(&self, media: MediaType, dir: BusDirection, index: i32, state: TBool) -> tresult {
+        if (media, dir, index) == (MediaTypes_::kAudio as MediaType, BusDirections_::kInput as BusDirection, 1) {
+            self.keyed.store(state != 0, Ordering::Relaxed);
+        }
+        kResultOk
+    }
+    unsafe fn setActive(&self, _state: TBool) -> tresult {
+        kResultOk
+    }
+    unsafe fn setState(&self, state: *mut IBStream) -> tresult {
+        let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
+        let mut bytes = [0u8; 8];
+        let mut n = 0;
+        if unsafe { s.read(bytes.as_mut_ptr().cast(), 8, &mut n) } != kResultOk || n != 8 {
+            return kResultFalse;
+        }
+        let g = f64::from_le_bytes(bytes);
+        if !(0.0..=1.0).contains(&g) {
+            return kResultFalse;
+        }
+        self.depth.store(g.to_bits(), Ordering::Relaxed);
+        kResultOk
+    }
+    unsafe fn getState(&self, state: *mut IBStream) -> tresult {
+        let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
+        let mut bytes = f64::from_bits(self.depth.load(Ordering::Relaxed)).to_le_bytes();
+        let mut n = 0;
+        unsafe { s.write(bytes.as_mut_ptr().cast(), 8, &mut n) }
+    }
+}
+
+impl IAudioProcessorTrait for Duck {
+    unsafe fn setBusArrangements(&self, inputs: *mut SpeakerArrangement, n_in: i32, outputs: *mut SpeakerArrangement, n_out: i32) -> tresult {
+        if n_in != 2 || n_out != 1 {
+            return kResultFalse;
+        }
+        // SAFETY: the host passes arrays of `n_in` input and `n_out` output arrangements, valid
+        // for this call.
+        let (i, k, o) = unsafe { (*inputs, *inputs.add(1), *outputs) };
+        if [i, k, o] == [SpeakerArr::kStereo; 3] { kResultTrue } else { kResultFalse }
+    }
+    unsafe fn getBusArrangement(&self, _dir: BusDirection, _index: i32, _arr: *mut SpeakerArrangement) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn canProcessSampleSize(&self, size: i32) -> tresult {
+        if size == SymbolicSampleSizes_::kSample32 as i32 { kResultOk } else { kNotImplemented }
+    }
+    unsafe fn getLatencySamples(&self) -> u32 {
+        0
+    }
+    unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
+        kResultOk
+    }
+    unsafe fn setProcessing(&self, _state: TBool) -> tresult {
+        kResultOk
+    }
+    unsafe fn process(&self, data: *mut ProcessData) -> tresult {
+        // SAFETY: the host passes a valid `ProcessData` that outlives this call.
+        let d = unsafe { &*data };
+        if d.numInputs != 2 || d.numOutputs != 1 {
+            return kResultFalse;
+        }
+        let frames = d.numSamples.max(0) as usize;
+        // SAFETY: with two input busses and one output bus, `inputs` and `outputs` point at that
+        // many `AudioBusBuffers`, whose channel tables hold `numChannels` buffers of at least
+        // `numSamples` floats, valid for this call; the host keeps inputs and outputs apart.
+        let (ins, keys, outs) = unsafe { (channels(&*d.inputs, frames), channels(&*d.inputs.add(1), frames), channels(&*d.outputs, frames)) };
+        let depth = f64::from_bits(self.depth.load(Ordering::Relaxed)) as f32;
+        let keyed = self.keyed.load(Ordering::Relaxed);
+        for ((i, k), o) in ins.iter().zip(&keys).zip(outs) {
+            for ((x, k), y) in i.iter().zip(k.iter()).zip(o.iter_mut()) {
+                *y = if keyed { 0.5 * x * (1.0 - depth * k.abs()) } else { *x };
+            }
+        }
+        kResultOk
+    }
+    unsafe fn getTailSamples(&self) -> u32 {
+        0
+    }
+}
+
 // ---- factory -------------------------------------------------------------------------------
 
 struct Factory {
@@ -1863,7 +2003,7 @@ impl Class for Factory {
     type Interfaces = (IPluginFactory2,);
 }
 
-const CLASSES: [(TUID, &str, &str, &str); 14] = [
+const CLASSES: [(TUID, &str, &str, &str); 15] = [
     (GAIN_CID, "Audio Module Class", "Fixture Gain", "Fx"),
     (GAIN_CTRL_CID, "Component Controller Class", "Fixture Gain", ""),
     (SYNTH_CID, "Audio Module Class", "Fixture Synth", "Instrument|Synth"),
@@ -1878,6 +2018,7 @@ const CLASSES: [(TUID, &str, &str, &str); 14] = [
     (SYNTH_CH1_CID, "Audio Module Class", "Fixture Synth Channel 1", "Instrument|Synth"),
     (CC_CID, "Audio Module Class", "Fixture CC", "Fx"),
     (KIT_SYNTH_CID, "Audio Module Class", "Fixture Kit Synth", "Instrument|Synth"),
+    (DUCK_CID, "Audio Module Class", "Fixture Duck", "Fx"),
 ];
 
 impl IPluginFactoryTrait for Factory {
@@ -1972,6 +2113,9 @@ impl IPluginFactoryTrait for Factory {
             let played = [AtomicU64::new(1f64.to_bits()), AtomicU64::new(1f64.to_bits())];
             let shown = [AtomicU64::new(0), AtomicU64::new(0)];
             ComWrapper::new(Cc { played, shown, _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
+        } else if cid == DUCK_CID {
+            ComWrapper::new(Duck { keyed: AtomicBool::new(false), depth: AtomicU64::new(1f64.to_bits()), _live: Live::new(&OBJECTS) })
+                .to_com_ptr::<FUnknown>()
         } else if let Some((buses, channels)) = [(WIDE16_CID, (16, 64)), (WIDE32_CID, (32, 2)), (WIDE65B_CID, (65, 2)), (WIDE65_CID, (1, 65))]
             .into_iter()
             .find_map(|(c, layout)| (c == cid).then_some(layout))

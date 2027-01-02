@@ -122,7 +122,15 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
     track.mixer.inserts[0] = Some(soundcraft_model::Insert::new("gain"));
     let busses = HashMap::from([(
         bus,
-        BusBuf { fmt: ChannelFormat::Mono, buf: vec![vec![0.25; 16]], age: SignalAge::Known(u64::MAX), resting_age: SignalAge::Empty, fed: true },
+        BusBuf {
+            fmt: ChannelFormat::Mono,
+            buf: vec![vec![0.25; 16]],
+            age: SignalAge::Known(u64::MAX),
+            resting_age: SignalAge::Empty,
+            fed: true,
+            feeds_key: false,
+            arrival: 0,
+        },
     )]);
     let mut aux_strip = Strip::new();
     aux_strip.buf = vec![vec![0.0; 16]];
@@ -142,7 +150,15 @@ fn clips_around_a_punch_do_not_rest_while_the_bus_is_silent() {
     let mut s = Session::default();
     s.edit.set_flag(MONITOR_ARMED_INPUT, true);
     let bus = s.add_bus("Silent", ChannelFormat::Mono);
-    let silent = BusBuf { fmt: ChannelFormat::Mono, buf: vec![vec![0.0; 16]], age: SignalAge::Empty, resting_age: SignalAge::Empty, fed: false };
+    let silent = BusBuf {
+        fmt: ChannelFormat::Mono,
+        buf: vec![vec![0.0; 16]],
+        age: SignalAge::Empty,
+        resting_age: SignalAge::Empty,
+        fed: false,
+        arrival: 0,
+        feeds_key: false,
+    };
     let busses = HashMap::from([(bus, silent)]);
     let live = LiveInput {
         direct_monitor_available: false,

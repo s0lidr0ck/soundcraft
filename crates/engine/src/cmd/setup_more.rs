@@ -391,8 +391,8 @@ fn io_state(s: &Session) -> Value {
     json!({"busses": s.busses, "outputs": s.outputs})
 }
 
-/// Disconnect every track input, output and send that used bus `bid`. Returns the send slots it emptied, for the caller
-/// to mark with [`Engine::replace_send`].
+/// Disconnect every track input, output, send and key input that used bus `bid`. Returns the send slots it emptied, for the
+/// caller to mark with [`Engine::replace_send`].
 fn unroute_bus(s: &mut Session, bid: BusId) -> Vec<(soundcraft_model::TrackId, usize)> {
     let mut emptied = Vec::new();
     for t in &mut s.tracks {
@@ -408,6 +408,7 @@ fn unroute_bus(s: &mut Session, bid: BusId) -> Vec<(soundcraft_model::TrackId, u
                 emptied.push((t.id, slot));
             }
         }
+        super::mix::key_input::clear_keys(t, |key| key == bid);
     }
     emptied
 }
@@ -1230,10 +1231,11 @@ fn import_busses(s: &mut Session, donor: &Session, tracks: &[(TrackId, TrackId)]
     let mut blocked: std::collections::BTreeSet<u64> = Default::default();
     for mixer in ids.iter().filter_map(|id| donor.track(*id)).map(|t| &t.mixer) {
         let sends = mixer.sends.iter().flatten().map(|send| &send.target);
-        for route in [&mixer.input, &mixer.output].into_iter().chain(sends) {
-            if let Route::Bus(b) = route
-                && !folders.iter().any(|(_, own)| own == b)
-                && let Some(bus) = donor.bus(*b)
+        let routes = [&mixer.input, &mixer.output].into_iter().chain(sends);
+        let played = routes.filter_map(|route| if let Route::Bus(b) = route { Some(*b) } else { None });
+        for b in played.chain(mixer.inserts.iter().flatten().filter_map(|insert| insert.key)) {
+            if !folders.iter().any(|(_, own)| *own == b)
+                && let Some(bus) = donor.bus(b)
             {
                 if s.bus_by_name(&bus.name).is_none() && output_path(s, &bus.name) {
                     blocked.insert(b.0);
@@ -1296,6 +1298,18 @@ fn import_busses(s: &mut Session, donor: &Session, tracks: &[(TrackId, TrackId)]
                     *route = Route::None;
                 }
             }
+        }
+        for b in track.mixer.inserts.iter().flatten().filter_map(|insert| insert.key) {
+            if blocked.contains(&b.0)
+                && let Some(ob) = donor.bus(b)
+            {
+                missing.push(format!("{track_name}: bus `{}` has the name of an output path in this session", ob.name));
+            }
+        }
+        // An insert whose key bus isn't here listens to its own track again.
+        super::mix::key_input::clear_keys(track, |b| !busses.contains_key(&b.0));
+        for key in track.mixer.inserts.iter_mut().flatten().filter_map(|insert| insert.key.as_mut()) {
+            *key = busses.get(&key.0).copied().unwrap_or(*key);
         }
     }
 }
@@ -1362,6 +1376,49 @@ mod tests {
         assert!(!e.can_redo());
         assert!(e.undo());
         assert!(e.session().busses.iter().any(|b| b.name == "Drums"));
+    }
+
+    #[test]
+    fn deleting_a_key_bus_clears_the_key() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("setup.io", &json!({"action": "create_bus", "name": "Kick Key"})).unwrap();
+        e.execute("mix.send", &json!({"track": "Kick", "slot": 1, "bus": "Kick Key"})).unwrap();
+        e.execute("mix.insert_key", &json!({"track": "Bass", "slot": 0, "bus": "Kick Key"})).unwrap();
+        e.execute("mix.insert_key", &json!({"track": "Kick", "slot": 1, "bus": "Verb"})).unwrap();
+        e.execute("setup.io", &json!({"action": "delete_bus", "name": "Kick Key"})).unwrap();
+        let ins = |track: &str, slot: usize| e.session().track_by_name(track).unwrap().mixer.inserts[slot].clone().unwrap();
+        assert_eq!((ins("Bass", 0).key, ins("Bass", 0).params["ext_key"]), (None, 0.0));
+        // Another bus's key stays.
+        let verb = e.session().bus_by_name("Verb").unwrap().id;
+        assert_eq!((ins("Kick", 1).key, ins("Kick", 1).params["ext_key"]), (Some(verb), 1.0));
+    }
+
+    /// A key whose bus can't be made here (its name is that of an output path) is reported and taken off.
+    #[test]
+    fn an_imported_key_finds_its_bus_by_name_or_goes() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-import-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("donor.scraft").to_string_lossy().to_string();
+        let mut donor = Engine::default();
+        donor.execute("track.new", &json!({"name": "Bass", "format": "mono"})).unwrap();
+        donor.execute("mix.insert", &json!({"track": "Bass", "slot": 0, "plugin": "compressor"})).unwrap();
+        donor.execute("setup.io", &json!({"action": "create_bus", "name": "Kick Key"})).unwrap();
+        donor.execute("mix.insert_key", &json!({"track": "Bass", "slot": 0, "bus": "Kick Key"})).unwrap();
+        crate::io::save_session(&mut donor, &path).unwrap();
+        for blocked in [false, true] {
+            let mut e = Engine::default();
+            e.execute("setup.io", &json!({"action": "create_bus", "name": "Other"})).unwrap();
+            if blocked {
+                e.execute("setup.io", &json!({"action": "create_output", "name": "Kick Key", "first_channel": 2})).unwrap();
+            }
+            let r = e.execute("file.import_session_data", &json!({"path": path})).unwrap();
+            let ins = e.session().track_by_name("Bass").unwrap().mixer.inserts[0].clone().unwrap();
+            let bus = e.session().bus_by_name("Kick Key").map(|b| b.id);
+            assert_eq!((ins.key, bus.is_none()), (bus, blocked));
+            assert_eq!(ins.params["ext_key"], if blocked { 0.0 } else { 1.0 });
+            assert_eq!(r["missing"].as_array().unwrap().len(), usize::from(blocked), "{r}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

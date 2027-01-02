@@ -2889,6 +2889,8 @@ pub(crate) struct Side {
     old_values: Vec<Arc<soundcraft_mix::LiveValues>>,
     /// The own values of the instances that went, here and in the player before this one: Undo can bring a slot back.
     pub(crate) own_before: OwnValues,
+    /// Instances prepared for a key ([`soundcraft_mix::InstanceSpec::keyed`]).
+    keyed: HashSet<(TrackId, usize)>,
     garbage: Receiver<Vec<Box<dyn Plugin>>>,
     #[cfg(test)]
     old_sessions: Option<Receiver<Arc<Session>>>,
@@ -3090,6 +3092,7 @@ impl Side {
             captured: HashMap::new(),
             old_values: Vec::new(),
             own_before: OwnValues::default(),
+            keyed: HashSet::new(),
             garbage,
             #[cfg(test)]
             old_sessions: None,
@@ -3215,6 +3218,7 @@ impl Side {
         self.old_values.extend(self.values.remove(&key));
         self.captured.remove(&key);
         self.named.remove(&key);
+        self.keyed.remove(&key);
         if let Some(mut e) = self.editors.remove(&key) {
             e.close();
         }
@@ -3726,13 +3730,13 @@ impl Side {
     }
 
     /// Whether `key`'s instance is the one `prepare` keeps for a session that needs `spec` there
-    /// (plugin, channel count and state generation), or, with no `spec`, none: a slot the player
-    /// knows nothing of.
-    pub(crate) fn holds(&self, key: (TrackId, usize), spec: Option<(&str, usize, u64)>) -> bool {
+    /// (plugin, channel count, whether it is prepared for a key, and state generation), or, with
+    /// no `spec`, none: a slot the player knows nothing of.
+    pub(crate) fn holds(&self, key: (TrackId, usize), spec: Option<(&str, usize, bool, u64)>) -> bool {
         match (self.shadow.get(&key), spec) {
             (None, None) => true,
-            (Some((id, ch, _)), Some((want_id, want_ch, generation))) => {
-                id == want_id && *ch == want_ch && self.made_for.get(&key).copied().unwrap_or(0) == generation
+            (Some((id, ch, _)), Some((want_id, want_ch, keyed, generation))) => {
+                id == want_id && *ch == want_ch && self.keyed.contains(&key) == keyed && self.made_for.get(&key).copied().unwrap_or(0) == generation
             }
             _ => false,
         }
@@ -3979,10 +3983,11 @@ impl Side {
         instances
     }
 
-    /// `specs`, where a plugin to be made again only because its track has another width goes on from
-    /// its settings of now, which the stored state can be behind. Also the stored states those
-    /// replace (`None` for a slot with none), for a plugin that refuses the settings of now, and the
-    /// stored values that are in the settings of now.
+    /// `specs`, where a plugin to be made again only because its track has another width, or because it
+    /// has to be prepared for a key now (or no longer), goes on from its settings of now, which the
+    /// stored state can be behind. Also the stored states those replace (`None` for a slot with
+    /// none), for a plugin that refuses the settings of now, and the stored values that are in the
+    /// settings of now.
     fn with_live_settings(
         &mut self,
         mut specs: Vec<soundcraft_mix::InstanceSpec>,
@@ -3993,9 +3998,10 @@ impl Side {
         for spec in &mut specs {
             let key = (spec.track, spec.slot);
             let mut has = Vec::new();
-            let rewidened = self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch != spec.ch)
+            let same_key = self.keyed.contains(&key) == spec.keyed;
+            let refitted = self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && (*ch != spec.ch || !same_key))
                 && self.made_for.get(&key).copied().unwrap_or(0) == gens.get(&key).copied().unwrap_or(0);
-            if rewidened
+            if refitted
                 && !matches!(self.refused.get(&key), Some(Refused::Unopened(_)))
                 && let Some(live) = self.states.get_mut(&key)
                 && let Some(state) = read(key, &mut || read_state(live.as_mut(), self.values.get(&key), &mut has, false))
@@ -4044,7 +4050,8 @@ impl Side {
             let same_slot = self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch == spec.ch);
             let try_again = retry && self.shadow.get(&key).is_some_and(|(_, _, made)| !made);
             let same_made = self.made_for.get(&key).copied().unwrap_or(0) == generation && !self.waiting.contains(&key);
-            if same_rate && same_slot && !try_again && same_made && same_impulse {
+            let same_key = self.keyed.contains(&key) == spec.keyed;
+            if same_rate && same_slot && same_key && !try_again && same_made && same_impulse {
                 plan.keep.insert(key);
                 continue;
             }
@@ -4093,6 +4100,7 @@ impl Side {
                 key,
                 id: spec.id.clone(),
                 ch: spec.ch,
+                keyed: spec.keyed,
                 generation,
                 held: None,
                 impulse: impulse.map(Arc::downgrade),
@@ -4110,6 +4118,13 @@ impl Side {
             };
             if made.is_none() && was_live {
                 plan.failed.push(key);
+            }
+            if made.is_none()
+                && stored.contains_key(&key)
+                && let Some(live) = spec.state.clone()
+            {
+                // Its settings are still there to save, or to start it with when the key goes.
+                slot.state = Some(Box::new(move || Some(live.clone())));
             }
             log::debug!("plugin instance for {:?} slot {}: {} ({} ch, created: {})", spec.track, spec.slot, spec.id, spec.ch, made.is_some());
             if let Some(soundcraft_mix::NewInstance { mut plugin, refused_state, values }) = made {
@@ -4150,6 +4165,9 @@ impl Side {
         for slot in plan.handles {
             self.shadow.insert(slot.key, (slot.id, slot.ch, slot.active));
             self.made_for.insert(slot.key, slot.generation);
+            if slot.keyed {
+                self.keyed.insert(slot.key);
+            }
             if let Some(impulse) = slot.impulse {
                 self.impulses.insert(slot.key, impulse);
             }
@@ -4212,6 +4230,8 @@ struct PreparedSlot {
     key: (TrackId, usize),
     id: String,
     ch: usize,
+    /// Prepared for a key ([`soundcraft_mix::InstanceSpec::keyed`]).
+    keyed: bool,
     generation: u64,
     /// What a plugin that a MIDI input can change from the start held before that, on a frozen track.
     held: Option<Vec<u8>>,

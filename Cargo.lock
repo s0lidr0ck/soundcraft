@@ -7022,6 +7022,7 @@ dependencies = [
  "soundcraft-mix",
  "soundcraft-model",
  "soundcraft-time",
+ "soundcraft-vst3-host",
  "soundcraft-winmm-midi",
  "thread-priority",
  "web-time",

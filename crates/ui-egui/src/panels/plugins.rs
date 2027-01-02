@@ -13,15 +13,14 @@ struct Scrub {
 /// What a plugin window shows of its insert: everything but the hosted plugin's saved state, which
 /// can be large and which the window never reads, so drawing doesn't copy it every frame.
 pub(super) fn window_view(ins: &soundcraft_model::Insert) -> soundcraft_model::Insert {
-    soundcraft_model::Insert {
-        plugin: ins.plugin.clone(),
-        params: ins.params.clone(),
-        bypass: ins.bypass,
-        active: ins.active,
-        preset: ins.preset.clone(),
-        state: None,
-        sample: ins.sample,
-    }
+    let mut view = soundcraft_model::Insert::new(&ins.plugin);
+    view.params = ins.params.clone();
+    view.bypass = ins.bypass;
+    view.active = ins.active;
+    view.preset = ins.preset.clone();
+    view.sample = ins.sample;
+    view.key = ins.key;
+    view
 }
 
 /// Where a plugin window that would stand at `window` goes instead if it covers the Insert Plugin panel there: beside the
@@ -146,7 +145,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             Some(_) => 560.0,
             None => 540.0,
         } + beside;
-        let size = drawn.map_or(egui::vec2(width, 300.0), |(whole, _)| whole + egui::vec2(beside, 0.0));
+        let size = drawn.map_or(egui::vec2(width, 300.0), |(whole, _)| whole + egui::vec2(beside, key_row(app.engine.session(), at, &ins)));
         let look = drawn.map_or(crate::skin::Look::Stock, |_| app.ui.plugin_skins.of(&ins.plugin));
         let view = Contents { at, ins: &ins, info, role, focus_into, drawn, look, listed };
         if super::plugin_native::on(app, ctx) {
@@ -443,6 +442,10 @@ fn plugin_body(app: &mut SoundApp, ui: &mut Ui, body: &Body<'_>, popups: &mut Po
         }
         if instrument && ins.plugin == crate::sampler_window::SAMPLER {
             crate::sampler_window::sample_strip(app, ui, tid, ins);
+            ui.add_space(4.0);
+        }
+        if key_row(app.engine.session(), at, ins) > 0.0 {
+            key_input_menu(app, ui, tid, slot, ins, |layer| popups.push((layer, at)));
             ui.add_space(4.0);
         }
         if !instrument && ins.plugin == super::impulse_window::REVERB {
@@ -1135,6 +1138,46 @@ pub(super) fn load_preset_file(app: &mut SoundApp, ctx: &egui::Context, tid: Tra
             Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
         }
         app.ui.announce_status();
+    }
+}
+
+/// The height of the Key Input row in the insert's window, which a window drawn at a size of its own gets on top of it: 0
+/// without one. A master has nothing to key.
+fn key_row(s: &soundcraft_model::Session, (tid, slot): (TrackId, usize), ins: &soundcraft_model::Insert) -> f32 {
+    let takes = slot != soundcraft_mix::INSTRUMENT_SLOT
+        && (ins.key.is_some() || soundcraft_mix::takes_key(&ins.plugin))
+        && s.track(tid).is_some_and(|t| t.kind != soundcraft_model::TrackKind::Master);
+    if takes { 32.0 } else { 0.0 }
+}
+
+/// The key input (sidechain) of a dynamics insert: none, or one of the session's busses. A bus that
+/// already carries this track's signal is greyed out: keying from it would feed back.
+fn key_input_menu(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, ins: &soundcraft_model::Insert, popup: impl FnOnce(egui::LayerId)) {
+    let s = app.engine.session();
+    let none = crate::localization::text("No Key Input");
+    let current = ins.key.and_then(|b| s.bus(b)).map_or(none, |b| b.name.as_str()).to_string();
+    let busses: Vec<_> = s.busses.iter().map(|b| (b.id, b.name.clone(), !soundcraft_mix::key_feeds_back(s, tid, b.id))).collect();
+    let mut pick = None;
+    ui.horizontal(|ui| {
+        let label = ui.label(crate::localization::text("Key Input"));
+        let menu = egui::ComboBox::from_id_salt(("key", tid.0, slot)).width(180.0).truncate().selected_text(current).show_ui(ui, |ui| {
+            popup(ui.layer_id());
+            // The picked bus reads on the selection's fill in every theme.
+            ui.visuals_mut().selection.stroke.color = Tokens::current().on_selection;
+            if ui.selectable_label(ins.key.is_none(), none).clicked() {
+                pick = Some(json!(null));
+            }
+            for (id, name, ok) in &busses {
+                let bus = ui.add_enabled(*ok, egui::Button::selectable(ins.key == Some(*id), name.as_str()));
+                if bus.on_disabled_hover_text(crate::localization::text("This bus carries this track's own signal")).clicked() {
+                    pick = Some(json!(name));
+                }
+            }
+        });
+        menu.response.labelled_by(label.id).on_hover_text(crate::localization::text("The bus this plugin listens to instead of its own track"));
+    });
+    if let Some(bus) = pick {
+        let _ = app.run("mix.insert_key", json!({"track": tid.0, "slot": slot, "bus": bus}));
     }
 }
 

@@ -61,7 +61,11 @@ const SWITCHES: [(&str, &str); 6] = [
 fn every_parameter_turns_by_keyboard_as_an_undo_step() {
     let (mut h, track) = harness();
     let info = soundcraft_dsp::plugin_info("expander_gate").unwrap();
-    assert!(info.params.iter().all(|p| KNOBS.iter().chain(&SWITCHES).any(|(_, id)| *id == p.id)), "a parameter has no control");
+    // The Key Input menu switches External Key (key_input_menu.rs).
+    assert!(
+        info.params.iter().filter(|p| p.id != "ext_key").all(|p| KNOBS.iter().chain(&SWITCHES).any(|(_, id)| *id == p.id)),
+        "a parameter has no control"
+    );
     for (name, id) in KNOBS {
         let before = param(&h, track, id);
         // Away from the end the value starts at.

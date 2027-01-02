@@ -201,6 +201,15 @@ pub fn specs() -> Vec<CommandSpec> {
             send_transfer::send_transfer
         ),
         cmd!(
+            "mix.insert_key",
+            "Key Input",
+            [],
+            None,
+            "{track?, slot, bus: name | null}: the bus the key (sidechain) input of an insert listens to, for a Compressor/Limiter, Expander/Gate or De-Esser (a bus turns their External Key on, null turns it off) and for a hosted CLAP or VST3 plugin with a sidechain input. Refused when the bus carries the track's own signal",
+            has_selection,
+            key_input::insert_key
+        ),
+        cmd!(
             "mix.send",
             "Assign Send",
             [],
@@ -2128,9 +2137,13 @@ pub(crate) fn linked_inserts(s: &Session, t: TrackId, slot: usize, plugin: &str,
 /// invalid values are errors, not silent no-ops: a typo must not look like success.
 fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, slot) = track_plugin_slot(e, p, "mix.insert_params")?;
-    let obj = p.get("params").and_then(Value::as_object).cloned().ok_or_else(|| bad("mix.insert_params", "`params` must be an object"))?;
+    let mut obj = p.get("params").and_then(Value::as_object).cloned().ok_or_else(|| bad("mix.insert_params", "`params` must be an object"))?;
     let ins = plugin_ref(e.session(), t, slot, "mix.insert_params")?.clone();
     let preset = str_param(p, "preset").map(str::to_string);
+    if preset.is_some() {
+        // A preset is a sound: whether the insert listens to a key stays with its key bus.
+        obj.remove(key_input::EXT_KEY);
+    }
     let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| super::clap::unknown_plugin("mix.insert_params", &ins.plugin))?;
     // Keys first, including duplicates, so a later failure cannot store an earlier value.
     let bound = bind_param_values("mix.insert_params", info, &obj)?;
@@ -2483,6 +2496,10 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
         *sl = Some(ins);
     }
     let widened = widen_mono_aux(tr, wide);
+    if tr.kind == soundcraft_model::TrackKind::Master {
+        // A master fader's inserts have no key input (`mix.insert_key`).
+        key_input::clear_keys(tr, |_| true);
+    }
     tr.automation.retain(|l| !is_slot(l, to8));
     for mut l in lanes {
         if let AutoParam::Plugin { slot, .. } = &mut l.param {
@@ -3620,6 +3637,7 @@ fn copy_to_send(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 mod headphone_mix;
+pub(crate) mod key_input;
 mod linked_moves;
 use linked_moves::Control;
 pub(crate) use linked_moves::LinkedMoves;

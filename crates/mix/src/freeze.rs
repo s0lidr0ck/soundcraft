@@ -7,6 +7,7 @@
 //! named values ([`frozen_source`], [`set_frozen_late`]).
 
 use super::clips::Key;
+use super::key_input::{bus_writes, key_reads, keyed};
 use super::offline::{RangeRender, Tap};
 use super::send_automation::SignalAge;
 use super::strip::{PluginSlot, Strip, strip_channels};
@@ -123,29 +124,35 @@ pub(crate) fn play(audio: &SourceAudio, pos: Samples, frames: usize, buf: &mut [
     }
 }
 
-/// The tracks `track` sounds through and from: itself, what feeds the bus an aux or folder reads
-/// (and what feeds those), and the VCAs of the feeders.
+/// The tracks `track` sounds through and from: itself, what feeds the bus an aux or folder reads or
+/// the key input of an insert (and what feeds those), and the VCAs of the feeders.
 fn heard_through(s: &Session, track: TrackId) -> Vec<&Track> {
     let mut busses: Vec<BusId> = Vec::new();
     let mut found: Vec<&Track> = s.track(track).into_iter().collect();
     let mut next = 0;
     while let Some(&t) = found.get(next) {
         next += 1;
-        let Route::Bus(bus) = t.mixer.input else { continue };
-        if !reads_bus(t) || busses.contains(&bus) {
-            continue;
-        }
-        busses.push(bus);
-        for f in s.tracks.iter().filter(|f| !f.inactive) {
-            let feeds = f.mixer.output == Route::Bus(bus) || f.mixer.sends.iter().flatten().any(|x| x.target == Route::Bus(bus));
-            if feeds && !found.iter().any(|x| x.id == f.id) {
-                found.push(f);
+        for bus in read_busses(t) {
+            if busses.contains(&bus) {
+                continue;
+            }
+            busses.push(bus);
+            for f in s.tracks.iter().filter(|f| !f.inactive) {
+                if bus_writes(f).any(|b| b == bus) && !found.iter().any(|x| x.id == f.id) {
+                    found.push(f);
+                }
             }
         }
     }
     let vcas = found.iter().skip(1).filter_map(|t| t.mixer.vca).collect::<Vec<_>>();
     found.extend(s.tracks.iter().filter(|t| t.kind == TrackKind::Vca && vcas.contains(&t.id.0)));
     found
+}
+
+/// The busses a render of `t` has the sound of: an aux's or a folder's input and the key inputs of its inserts.
+fn read_busses(t: &Track) -> impl Iterator<Item = BusId> + '_ {
+    let input = if let Route::Bus(bus) = t.mixer.input { reads_bus(t).then_some(bus) } else { None };
+    input.into_iter().chain(key_reads(t))
 }
 
 fn plugin_lanes(t: &Track) -> impl Iterator<Item = &AutomationLane> {
@@ -171,13 +178,10 @@ pub fn same_freeze(a: &Session, b: &Session, track: TrackId) -> bool {
     ta.iter().all(|x| tb.iter().find(|y| y.id == x.id).is_some_and(|y| same_sound(a, x, b, y) && (x.id == track || same_mix(x, y))))
 }
 
-/// The busses the aux and folder tracks among `tracks` read, each with its format.
+/// The busses `tracks` read, each with its format.
 fn heard_busses(s: &Session, tracks: &[&Track]) -> Vec<(BusId, Option<soundcraft_model::ChannelFormat>)> {
-    let read = tracks.iter().filter(|t| reads_bus(t)).filter_map(|t| match t.mixer.input {
-        Route::Bus(id) => Some((id, s.busses.iter().find(|b| b.id == id).map(|b| b.format))),
-        _ => None,
-    });
-    let mut busses: Vec<_> = read.collect();
+    let read = tracks.iter().flat_map(|t| read_busses(t));
+    let mut busses: Vec<_> = read.map(|id| (id, s.busses.iter().find(|b| b.id == id).map(|b| b.format))).collect();
     busses.sort_by_key(|(id, _)| *id);
     busses
 }
@@ -388,7 +392,7 @@ impl FreezeRender {
     /// partway. Its track and its id.
     pub fn plugin_left_out(&self) -> Option<(TrackId, &str)> {
         let tracks = &self.session.tracks;
-        let read = |to: &Route| matches!(to, Route::Bus(_)) && tracks.iter().any(|t| !t.inactive && reads_bus(t) && t.mixer.input == *to);
+        let read = |to: &Route| matches!(to, Route::Bus(bus) if tracks.iter().any(|t| !t.inactive && read_busses(t).any(|b| b == *bus)));
         // A muted track still feeds its pre-fader sends.
         let sends = |t: &Track| t.mixer.sends.iter().flatten().any(|x| x.pre_fader && read(&x.target));
         let heard = |t: &&Track| !t.inactive && (t.id == self.track || !t.mixer.mute || sends(t));
@@ -449,16 +453,16 @@ impl FreezeRender {
     }
 }
 
-/// The tracks that feed an aux or folder, which a freeze of it holds the sound of.
+/// The tracks that feed an aux, a folder or a key input, which a freeze of it holds the sound of.
 pub fn feeds(s: &Session, track: TrackId) -> Vec<TrackId> {
     heard_through(s, track).iter().skip(1).map(|t| t.id).collect()
 }
 
 /// Whether a frozen `t` plays live all the same while the transport runs: a track that hears its input does, and an aux
-/// while a solo or a live input among its `feeds` may change what reaches it.
+/// or a track with a key input while a solo or a live input among its `feeds` may change what reaches it.
 fn plays_live(s: &Session, t: &Track, feeds: &[TrackId], any_solo: bool) -> bool {
     let hears_input = |t: &Track| t.mixer.record_arm || t.mixer.input_monitor || crate::plays_live_input(t);
-    hears_input(t) || (reads_bus(t) && any_solo) || feeds.iter().any(|id| s.track(*id).is_some_and(hears_input))
+    hears_input(t) || ((reads_bus(t) || keyed(t)) && any_solo) || feeds.iter().any(|id| s.track(*id).is_some_and(hears_input))
 }
 
 /// Whether `track` is heard by its render while the transport runs, and not by its plugins.

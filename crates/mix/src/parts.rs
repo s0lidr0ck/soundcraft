@@ -11,15 +11,16 @@
 
 use super::clips::{ClipFx, clip_fx_modules};
 use super::freeze;
-use super::instances::{INSTRUMENT_SLOT, PreparedInstance, create_instance_for, is_third_party, made_outside};
+use super::instances::{INSTRUMENT_SLOT, PreparedInstance, Setup, create_instance_for, is_third_party, made_outside};
+use super::key_input::{KeyInput, key_bus, upstream_busses};
 use super::lfe::LfeFeeds;
 use super::midi::sample_source;
 use super::routing::{FolderSolo, processing_order, structure_fingerprint};
 use super::send_automation::SignalAge;
 use super::settled::LiveValues;
 use super::strip::{AheadLine, BusBuf, DelayLine, PluginSlot, SendLines, SlotRoom, Strip, strip_channels};
-use super::{MAX_CHANNELS, MixEngine, Overlaps, SampleSource, StripMeter, main_channels, send_room};
-use soundcraft_model::{Bus, BusId, Insert, Session, SourceAudio, Track, TrackId};
+use super::{MAX_CHANNELS, MixEngine, Overlaps, SampleSource, StripMeter, main_channels, send_room, timed_by_keys};
+use soundcraft_model::{Bus, BusId, ChannelFormat, Insert, Session, SourceAudio, Track, TrackId};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::sync::Arc;
@@ -59,6 +60,8 @@ pub struct Parts {
     /// A pair of delay lines for each send of the tracks where they change, with room where a send needs it
     /// ([`send_room`]) and had none. Once placed (the flag): the ones they replaced.
     send_lines: Vec<(TrackId, SendLines, bool)>,
+    /// The key inputs of inserts that listen to a bus from now on.
+    keys: Vec<(TrackId, usize, KeyInput)>,
     larger: Option<Larger>,
     /// What each frozen track hears, see [`freeze::feeds`].
     frozen_feeds: Vec<(TrackId, Vec<TrackId>)>,
@@ -75,6 +78,7 @@ pub struct Parts {
     old_busses: Vec<BusBuf>,
     old_rooms: Vec<SlotRoom>,
     old_names: Vec<String>,
+    old_keys: Vec<KeyInput>,
 }
 
 /// Larger versions of the engine's own tables, empty. After the swap: the ones they replaced.
@@ -101,6 +105,7 @@ struct Larger {
     listen_back_stack: Vec<usize>,
     on_main: Vec<Option<usize>>,
     listen_on_main: Vec<Option<usize>>,
+    to_keys: Vec<BusId>,
 }
 
 /// Moves `map` into `larger` and swaps the two. Frees nothing, and allocates nothing when `larger` has the room.
@@ -323,6 +328,14 @@ impl Offered {
         keep(&mut self.offers, feeds, |p| &mut p.old_feeds);
     }
 
+    pub(crate) fn key(&mut self, t: TrackId, idx: usize, fits: impl Fn(&KeyInput) -> bool) -> Option<KeyInput> {
+        self.take(|p| &mut p.keys, |(track, i, key)| (*track, *i) == (t, idx) && fits(key)).map(|(_, _, key)| key)
+    }
+
+    pub(crate) fn hand_back_key(&mut self, key: KeyInput) {
+        keep(&mut self.offers, key, |p| &mut p.old_keys);
+    }
+
     pub(crate) fn hand_back_strip(&mut self, strip: Strip) {
         keep(&mut self.offers, strip, |p| &mut p.old_strips);
     }
@@ -369,6 +382,7 @@ impl MixEngine {
             swap_larger_vec(&mut self.listen.walk_back.stack, &mut l.listen_back_stack);
             swap_larger_vec(&mut self.on_main, &mut l.on_main);
             swap_larger_vec(&mut self.listen_on_main, &mut l.listen_on_main);
+            swap_larger_vec(&mut self.to_keys, &mut l.to_keys);
         }
         self.offered.clip_fx_current = true;
         self.offered.offers.push(parts);
@@ -406,6 +420,8 @@ pub struct PartsMaker {
     lfe: HashMap<TrackId, usize>,
     /// The audio each instrument's sample is, by its place: the engine holds it.
     samples: HashMap<TrackId, usize>,
+    /// The bus of each key input, with its format, the insert's channels, and whether its plugin is a hosted one.
+    keys: HashMap<(TrackId, usize), (BusId, ChannelFormat, usize, bool)>,
     room: Room,
 }
 
@@ -453,8 +469,10 @@ impl Room {
 }
 
 /// For each send of the track, which of its delay lines need room ([`send_room`]).
-fn waiting_sends(t: &Track) -> impl Iterator<Item = (bool, bool)> {
-    t.mixer.sends.iter().map(|x| send_room(t, x))
+/// `to_keys` are the busses that lead to a key input.
+fn waiting_sends(t: &Track, to_keys: &[BusId]) -> impl Iterator<Item = (bool, bool)> {
+    let timed = timed_by_keys(t, to_keys);
+    t.mixer.sends.iter().map(move |x| send_room(t, x, timed))
 }
 
 impl PartsMaker {
@@ -491,7 +509,10 @@ impl PartsMaker {
         let clip_fx = clip_effects(s);
         let outputs = Room::larger(self.room.outputs, s.outputs.len());
         // The structure doesn't tell in which slot a send is.
-        let send_lines_stay = s.tracks.iter().all(|t| self.send_lines.get(&t.id).is_some_and(|had| had.iter().copied().eq(waiting_sends(t))));
+        let mut to_keys = Vec::new();
+        upstream_busses(s, &mut to_keys);
+        let send_lines_stay =
+            s.tracks.iter().all(|t| self.send_lines.get(&t.id).is_some_and(|had| had.iter().copied().eq(waiting_sends(t, &to_keys))));
         let lfe = super::lfe_lowpass_hz(s) > 0.0;
         let needs_lfe = |had: &PartsMaker, t: &Track| lfe && !t.inactive && had.lfe.get(&t.id).is_none_or(|sends| *sends < t.mixer.sends.len());
         if same_engine
@@ -514,6 +535,7 @@ impl PartsMaker {
         now.main = main_ch;
         let main = (had.main != main_ch).then(|| vec![vec![0.0; max_block]; main_ch]);
         let (mut new_lfe, mut samples) = (Vec::new(), Vec::new());
+        let mut keys = Vec::new();
         for t in &s.tracks {
             let ch = strip_channels(t, main_ch);
             now.tracks.insert(t.id, ch);
@@ -536,7 +558,7 @@ impl PartsMaker {
                 });
                 new_clip_fx.push((t.id, made.collect()));
             }
-            let waits: Vec<(bool, bool)> = waiting_sends(t).collect();
+            let waits: Vec<(bool, bool)> = waiting_sends(t, &to_keys).collect();
             let had_lines = had.send_lines.get(&t.id).filter(|_| had_ch == Some(&ch));
             // As with the clip effects, a new track always sends them.
             if had_lines != Some(&waits) {
@@ -590,11 +612,20 @@ impl PartsMaker {
                 let had_it = had.slots.get(&(t.id, idx)).is_some_and(|(id, c)| *id == ins.plugin && *c == ch);
                 if !had_it
                     && built_in(idx, ins)
-                    && let Some(made) = create_instance_for(&ins.plugin, None, sample_rate, max_block, ch, false)
+                    && let Some(made) = create_instance_for(&ins.plugin, None, sample_rate, max_block, ch, Setup::default())
                 {
                     slots.push((t.id, idx, PluginSlot::new(ins, ch, made.plugin)));
                 }
                 now.slots.insert((t.id, idx), (ins.plugin.clone(), ch));
+                if let Some(b) = key_bus(s, t, ins).filter(|_| idx != INSTRUMENT_SLOT) {
+                    let third = is_third_party(&ins.plugin);
+                    let key = (b.id, b.format, ch, third);
+                    // A plugin the host made may be the first the slot gets.
+                    if had.keys.get(&(t.id, idx)) != Some(&key) || hosted.iter().any(|p| (p.track, p.slot) == (t.id, idx)) {
+                        keys.push((t.id, idx, KeyInput::new(b, max_block, ch, third)));
+                    }
+                    now.keys.insert((t.id, idx), key);
+                }
             }
         }
         for b in &s.busses {
@@ -627,6 +658,8 @@ impl PartsMaker {
             clip_fx: new_clip_fx,
             clip_fx_placed: false,
             send_lines,
+            old_keys: Vec::with_capacity(had.keys.len().saturating_add(keys.len())),
+            keys,
             larger,
             frozen_feeds,
             // Also the empty ones of the other tracks.
@@ -664,7 +697,15 @@ pub(crate) fn bus_channels(b: &Bus) -> usize {
 }
 
 pub(crate) fn new_bus(b: &Bus, max_block: usize) -> BusBuf {
-    BusBuf { fmt: b.format, buf: vec![vec![0.0; max_block]; bus_channels(b)], age: SignalAge::Empty, resting_age: SignalAge::Empty, fed: false }
+    BusBuf {
+        fmt: b.format,
+        buf: vec![vec![0.0; max_block]; bus_channels(b)],
+        age: SignalAge::Empty,
+        resting_age: SignalAge::Empty,
+        fed: false,
+        feeds_key: false,
+        arrival: 0,
+    }
 }
 
 impl Larger {
@@ -682,6 +723,7 @@ impl Larger {
             solo_muted: Vec::with_capacity(tracks),
             // One per aux at most, also for an aux whose bus is gone.
             aux_fed: Vec::with_capacity(busses.max(tracks)),
+            to_keys: Vec::with_capacity(busses),
             main_outputs: Vec::with_capacity(outputs),
             aux_fed_outputs: Vec::with_capacity(outputs),
             overlaps: Overlaps { spans: Vec::with_capacity(outputs), member: Vec::with_capacity(outputs) },

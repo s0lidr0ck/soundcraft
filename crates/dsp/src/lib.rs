@@ -464,6 +464,20 @@ pub trait Plugin: Send {
     /// for anything is not called. The default does nothing (built-ins have no editor edits to
     /// flush).
     fn flush(&mut self) {}
+    /// Whether `process_keyed` listens to its key. A hosted plugin knows once it is prepared.
+    fn takes_key(&self) -> bool {
+        takes_key(self.info().id)
+    }
+    /// Whether the host is going to play the plugin a key. Called before `prepare`: a VST3 plugin's
+    /// key bus can only be switched on while the plugin is set up, and stays off otherwise, as some
+    /// plugins listen to it instead of the track whenever it is on.
+    fn set_keyed(&mut self, _keyed: bool) {}
+    /// Like `process`, with a key (sidechain) signal: planar, any channel count, at least
+    /// `frames` long where it matters. Plugins with a key input ([`Plugin::takes_key`]) detect on
+    /// it (the built-in ones while their External Key is on); every other plugin ignores it.
+    fn process_keyed(&mut self, io: &mut [Vec<f32>], _key: &[Vec<f32>], frames: usize) {
+        self.process(io, frames);
+    }
     /// Processing latency in samples (for delay compensation).
     fn latency(&self) -> usize {
         0
@@ -792,6 +806,11 @@ pub fn create(id: &str) -> Option<Box<dyn Plugin>> {
 /// Looks up a plugin description by id.
 pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     plugins::REGISTRY.iter().copied().find(|i| i.id == id)
+}
+
+/// Whether a built-in plugin has a key (sidechain) input, see [`Plugin::process_keyed`].
+pub fn takes_key(id: &str) -> bool {
+    matches!(id, "compressor" | "expander_gate" | "de_esser")
 }
 
 /// Whether a plugin makes sound instead of processing its input (it ignores the input).

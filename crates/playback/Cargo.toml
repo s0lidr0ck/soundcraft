@@ -70,6 +70,8 @@ soundcraft-midi.workspace = true
 soundcraft-clap-host.workspace = true
 # Counts what a thread allocates and frees, for the test that the audio callback does neither.
 allocation-counter = "0.8.1"
+# And the test VST3 plugin (crates/vst3-host/tests/fixture).
+soundcraft-vst3-host.workspace = true
 
 [lints]
 workspace = true
